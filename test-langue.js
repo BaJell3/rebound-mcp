@@ -8,7 +8,12 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = __dirname;
-const pub = JSON.parse(fs.readFileSync(path.join(ROOT, 'publish.json'), 'utf8')).include;
+// publish.json only exists in the workshop; a public clone or the kit checks every file it has.
+const walk = d => fs.readdirSync(path.join(ROOT, d), { withFileTypes: true }).flatMap(e =>
+  e.name === '.git' || e.name === 'node_modules' ? [] : e.isDirectory() ? walk(path.posix.join(d, e.name)) : [path.posix.join(d, e.name)]);
+const pub = fs.existsSync(path.join(ROOT, 'publish.json'))
+  ? JSON.parse(fs.readFileSync(path.join(ROOT, 'publish.json'), 'utf8')).include
+  : walk('.').map(f => f.replace(/^\.\//, ''));
 const ALLOWED_FR = new Set(['interface/textes.json', 'LISEZ-MOI.txt']);
 const FR_CHARS = /[\u00e9\u00e8\u00e0\u00f9\u00e7\u00ea\u00e2\u00ee\u00f4\u00fb\u0153\u00ef\u00eb\u00fc\u00c9\u00c8\u00c0\u00d9\u00c7\u00ca\u00c2\u00ce\u00d4\u00db\u0152\u00cf\u00cb\u00dc\u00ab\u00bb]/;
 
