@@ -39,8 +39,9 @@ Fork of [mrkaylabs/easy-mcp](https://github.com/mrkaylabs/easy-mcp) (MIT). Same 
 
 Needs Node.js 18+.
 
+Clone this repository (or download it as a ZIP), then:
+
 ```
-git clone https://github.com/aznan-triks/easy-mcp.git
 cd easy-mcp
 node easy-mcp.js /path/to/your/project
 ```
