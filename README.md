@@ -2,7 +2,7 @@
 
 Let a web AI (Gemini Web, Claude Web, ChatGPT) work on a folder of your PC through the official custom MCP connector, with security fixes, an undo history, an isolated Docker sandbox and a live "watch the AI code" window.
 
-Fork of [mrkaylabs/easy-mcp](https://github.com/mrkaylabs/easy-mcp) (MIT). Same idea, one local Node server with no dependencies, plus the changes below. The Windows window and the guide are in French.
+Fork of [mrkaylabs/easy-mcp](https://github.com/mrkaylabs/easy-mcp) (MIT). Same idea, one local Node server with no dependencies, plus the changes below. The Windows window, tray icon, settings and installer are bilingual (French / English, auto-detected from Windows culture with a language selector in the window).
 
 ## What this fork adds
 
@@ -46,7 +46,7 @@ cd easy-mcp
 node easy-mcp.js /path/to/your/project
 ```
 
-Launched without a folder it refuses (upstream shared its own code). On Windows, `INSTALLER.cmd` sets up the window, shortcuts and the optional sandbox; `LISEZ-MOI.txt` is the step-by-step guide (French).
+Launched without a folder it refuses (upstream shared its own code). On Windows, `INSTALLER.cmd` sets up the window, shortcuts and the optional sandbox; `README-WINDOWS.txt` (English) and `LISEZ-MOI.txt` (French) are the step-by-step guides.
 
 Then paste the MCP link into your client: Gemini Web → `gemini.google.com/customize/connectors` → add a custom connector. Upstream documents tunnel modes (Cloudflare quick tunnel, or Tailscale Funnel for a fixed address) and options; they still apply.
 

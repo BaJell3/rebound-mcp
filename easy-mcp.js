@@ -84,8 +84,8 @@ const TUNNEL_MODE = NO_TUNNEL ? 'none' : args.includes('--funnel') ? 'funnel' : 
 const NO_OPEN = args.includes('--no-open');
 const projectArg = args.find(a => !a.startsWith('--') && a !== argValue('--port', '') && a !== argValue('--token', ''));
 const SKIP_JAIL = args.includes('--dangerously-skip-jail');
-// Sans dossier (ou dossier vide), on refuse : partager le dossier courant par défaut a exposé tout un coffre (2026-11-27).
-if (!SKIP_JAIL && !(projectArg && projectArg.trim())) { console.error('Easy MCP : indique le dossier à partager (glisse-le sur le raccourci ou choisis-le dans la fenêtre).'); process.exit(2); }
+// Refuse empty or missing folder: defaulting to cwd previously exposed an entire vault (2026-11-27).
+if (!SKIP_JAIL && !(projectArg && projectArg.trim())) { console.error('Easy MCP: specify the folder to share (drop it onto the shortcut or choose it in the window).'); process.exit(2); }
 const projectDir = path.resolve(projectArg || path.parse(process.cwd()).root);
 
 function openBrowser(url) {

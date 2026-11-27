@@ -1,7 +1,7 @@
-/* Les 6 thèmes (tirés des six maquettes HTML d'origine). Un thème = un bloc de variables + éventuellement une décoration (.deco i).
-   Ajouter un thème : un bloc ici + une ligne dans reglages\themes.json. Variables disponibles : voir :root dans app.css. */
+/* The 6 themes (adapted from the six original HTML mockups). One theme = one block of variables + optional decoration (.deco i).
+   Add a theme: one block here + one entry in reglages\themes.json. Available variables: see :root in app.css. */
 
-/* 1. Néon planétaire */
+/* 1. Planetary Neon */
 [data-theme="neon-planetaire"] {
   --fond: #030712;
   --fond-image: radial-gradient(circle at 82% 14%, rgba(0,240,255,.12), transparent 36%), radial-gradient(circle at 15% 85%, rgba(59,130,246,.12), transparent 40%), linear-gradient(rgba(0,240,255,.03) 1px, transparent 1px), linear-gradient(90deg, rgba(0,240,255,.03) 1px, transparent 1px);
@@ -18,7 +18,7 @@
   background: radial-gradient(circle at 30% 30%, rgba(0,240,255,.28), rgba(14,116,144,.08) 58%, transparent 72%); box-shadow: 0 0 80px rgba(0,240,255,.15), inset 0 0 40px rgba(0,240,255,.25); }
 [data-theme="neon-planetaire"] .deco i:nth-child(2) { display: block; top: -138px; right: -118px; width: 396px; height: 396px; border-radius: 50%; border: 1px solid rgba(0,240,255,.22); transform: rotate(-22deg) scaleY(.38); }
 
-/* 2. Réactif tech */
+/* 2. Tech Reactive */
 [data-theme="reactif-tech"] {
   --fond: #0b0e14; --fond-image: linear-gradient(rgba(255,255,255,.025) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.025) 1px, transparent 1px);
   --police: Inter, 'Segoe UI', system-ui, sans-serif; --police-titre: 'JetBrains Mono', Consolas, monospace;
@@ -43,7 +43,7 @@
 }
 [data-theme="unity-editor"] h1 { font-size: 20px; }
 
-/* 4. Serendale noir dégradé */
+/* 4. Serendale Dark Gradient */
 [data-theme="serendale"] {
   --fond: #000; --police: 'Plus Jakarta Sans', 'Segoe UI', system-ui, sans-serif;
   --titre-fond: linear-gradient(90deg, #ff2df7 0%, #f5a3b7 52%, #5b4bff 100%); --titre-remplissage: transparent;
@@ -68,7 +68,7 @@
   --off: #aeb9e1; --ok: #05c168; --attente: #fdb52a; --erreur: #ff5a65; --pastille-taille: 12px;
 }
 
-/* 6. BankDash (clair) */
+/* 6. BankDash (light) */
 [data-theme="bankdash"] {
   color-scheme: light;
   --fond: #f5f7fa; --texte: #343c6a; --doux: #718ebf; --police: Inter, 'Segoe UI', system-ui, sans-serif;

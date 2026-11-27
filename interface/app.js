@@ -1,11 +1,61 @@
-// Page d'Easy MCP : affichage seulement. Tout passe par l'API du serveur local (serveur.ps1). L'habillage est dans themes.css.
+// Easy MCP web page: display only. Everything goes through the local server API (serveur.ps1). Styling is in themes.css.
 const params = new URLSearchParams(location.search);
 const JETON = params.get('t') || sessionStorage.getItem('jeton') || '';
 sessionStorage.setItem('jeton', JETON);
-history.replaceState(null, '', location.pathname);   // le jeton ne reste pas dans l'adresse
+history.replaceState(null, '', location.pathname);   // keep token out of the address bar
 
 const $ = (s, r = document) => r.querySelector(s);
-const LIBELLES = { eteint: 'Éteint', allumage: 'Allumage en cours…', allume: 'Allumé', extinction: 'Extinction en cours…', nettoyage: 'Nettoyage…', erreur: 'Éteint (dernière opération en erreur)' };
+
+// ---- Languages ----
+let TEXTES = { fr: {}, en: {} };
+let langue = localStorage.getItem('langue') || 'en';
+function t(cle, vars = {}) {
+  const dict = TEXTES[langue] || TEXTES.en || {};
+  let s = dict[cle] ?? (TEXTES.en && TEXTES.en[cle]) ?? cle;
+  for (const [k, v] of Object.entries(vars)) s = s.replaceAll(`{${k}}`, String(v));
+  return s;
+}
+
+const ETAT_CLES = {
+  eteint: () => t('ui.state.eteint'),
+  allumage: () => t('ui.state.allumage'),
+  allume: () => t('ui.state.allume'),
+  extinction: () => t('ui.state.extinction'),
+  nettoyage: () => t('ui.state.nettoyage'),
+  erreur: () => t('ui.state.erreur'),
+};
+const RAISON_CLES = {
+  allumer: () => t('ui.reason.allumer'),
+  eteindre: () => t('ui.reason.eteindre'),
+  garder: () => t('ui.reason.garder'),
+  lien: () => t('ui.reason.lien'),
+  cle: () => t('ui.reason.cle'),
+  icone: () => t('ui.reason.icone'),
+};
+
+let dernierEtat = null, dernierMcp = null, arbreCoupeActuel = false, arbreLongueur = 0;
+function appliquerTextes() {
+  document.documentElement.lang = langue;
+  for (const el of document.querySelectorAll('[data-t]')) el.textContent = t(el.dataset.t);
+  for (const el of document.querySelectorAll('[data-t-title]')) el.title = t(el.dataset.tTitle);
+  for (const el of document.querySelectorAll('[data-t-placeholder]')) el.placeholder = t(el.dataset.tPlaceholder);
+  for (const el of document.querySelectorAll('[data-t-aria-label]')) el.setAttribute('aria-label', t(el.dataset.tAriaLabel));
+  $('#agrandir').textContent = document.body.classList.contains('plein') ? t('ui.studio.shrink') : t('ui.studio.expand');
+  $('#filmer').textContent = film ? t('ui.studio.stop_record') : t('ui.studio.record');
+  if (dernierEtat) afficherEtat(dernierEtat, true);
+  if (dernierMcp) afficherMcp(dernierMcp);
+  else $('#mcp-direct').dataset.vide = $('#mcp-direct').children.length ? '' : t('ui.studio.waiting');
+  if (!$('#ed-titre').classList.contains('actif')) $('#ed-titre').textContent = t('ui.studio.editor_idle');
+  $('#ap-titre').textContent = apercuEntree ? t('ui.studio.preview_file', { file: apercuEntree }) : t('ui.studio.preview');
+  const noteArbre = $('#arbre > p.doux');
+  if (noteArbre && arbreCoupeActuel) noteArbre.textContent = t('ui.studio.tree_truncated', { count: arbreLongueur });
+  if (!$('#parcourir-dos').disabled) $('#parcourir-dos').textContent = t('ui.launch.browse');
+  const selLang = $('#langue');
+  if (selLang && selLang.options.length === 2) {
+    selLang.options[0].text = t('ui.lang.fr');
+    selLang.options[1].text = t('ui.lang.en');
+  }
+}
 
 async function api(chemin, corps) {
   const r = await fetch('/api/' + chemin, {
@@ -19,30 +69,33 @@ async function api(chemin, corps) {
 
 let toastMinuteur;
 function toast(texte, erreur = false) {
-  const t = $('#toast'); t.textContent = texte; t.hidden = false; t.dataset.type = erreur ? 'erreur' : 'ok';
-  clearTimeout(toastMinuteur); toastMinuteur = setTimeout(() => { t.hidden = true; }, erreur ? 9000 : 5000);
+  const tEl = $('#toast'); tEl.textContent = texte; tEl.hidden = false; tEl.dataset.type = erreur ? 'erreur' : 'ok';
+  clearTimeout(toastMinuteur); toastMinuteur = setTimeout(() => { tEl.hidden = true; }, erreur ? 9000 : 5000);
 }
 
-// ---- Thème ----
+// ---- Theme ----
 function appliquerTheme(id) { document.body.dataset.theme = id; localStorage.setItem('theme', id); }
 const themeMemorise = localStorage.getItem('theme'); if (themeMemorise) appliquerTheme(themeMemorise);
 
-// ---- État ----
+// ---- Sandbox state ----
 let dernierMsg = -1;
-const RAISONS = { allumer: 'Déjà allumé (ou une opération est en cours).', eteindre: 'Rien à éteindre : le bac à sable est éteint.', garder: 'Disponible quand le bac à sable est allumé.', lien: 'Disponible quand le bac à sable est allumé.', cle: "Éteins d'abord le bac à sable.", icone: "L'icône est déjà lancée près de l'horloge." };
-function afficherEtat(e) {
+function afficherEtat(e, depuisTexte = false) {
+  dernierEtat = e;
   document.body.dataset.etat = e.etat;
-  $('#libelle').textContent = LIBELLES[e.etat] || e.etat;
-  const ul = $('#details'); ul.replaceChildren(...e.details.map(t => Object.assign(document.createElement('li'), { textContent: t })));
-  for (const b of document.querySelectorAll('[data-action]')) { b.disabled = !e.boutons[b.dataset.action]; b.title = b.disabled ? RAISONS[b.dataset.action] : ''; }
+  $('#libelle').textContent = ETAT_CLES[e.etat] ? ETAT_CLES[e.etat]() : e.etat;
+  const ul = $('#details'); ul.replaceChildren(...e.details.map(txt => Object.assign(document.createElement('li'), { textContent: txt })));
+  for (const b of document.querySelectorAll('[data-action]')) {
+    b.disabled = !e.boutons[b.dataset.action];
+    b.title = b.disabled && RAISON_CLES[b.dataset.action] ? RAISON_CLES[b.dataset.action]() : '';
+  }
   const a = $('#alerte');
-  a.hidden = e.etat !== 'erreur'; if (!a.hidden) a.textContent = e.msg.texte || 'La dernière opération a échoué : ouvre le journal.';
-  if (e.msg.n !== dernierMsg) { if (dernierMsg !== -1 && e.msg.texte) toast(e.msg.texte, e.msg.erreur); dernierMsg = e.msg.n; }
+  a.hidden = e.etat !== 'erreur'; if (!a.hidden) a.textContent = e.msg.texte || t('ui.alert.last_op_failed');
+  if (!depuisTexte && e.msg.n !== dernierMsg) { if (dernierMsg !== -1 && e.msg.texte) toast(e.msg.texte, e.msg.erreur); dernierMsg = e.msg.n; }
   $('#connexion').hidden = true;
 }
 async function sonder() { try { afficherEtat(await api('etat')); afficherMcp(await api('mcp')); } catch { $('#connexion').hidden = false; } }
 
-// ---- Vue en direct : un « agent » animé par appel en cours, puis les appels finis qui s'envolent ----
+// ---- Live view: one animated card per active call, then finished calls fade out ----
 const ICONES = { read_file: '📖', read_files: '📚', write_file: '✍️', write_files: '✍️', edit_file: '✏️', search_files: '🔎', find_files: '🧭', list_directory: '📂', batch: '⚡', execute_command: '⌨️', start_job: '🚀', git_commit: '📦', git_push: '☁️', git_status: '🌿', git_diff: '🌿', fetch_url: '🌐', delete_path: '🗑️', move_path: '🚚', undo_change: '↩️' };
 const vus = new Set();
 function carte(a, cls) { const d = document.createElement('div'); d.className = 'agent ' + cls;
@@ -52,11 +105,11 @@ function afficherDirect(m) {
   const neufs = (m.derniers || []).filter(a => { const k = a.heure + a.outil + a.cible + a.ms; if (vus.has(k)) return false; vus.add(k); return true; }).slice(0, 6).map(a => carte(a, a.ok ? 'fini' : 'rate'));
   z.querySelectorAll('.agent.actif').forEach(e => e.remove());
   z.prepend(...actifs, ...neufs); while (z.children.length > 14) z.lastChild.remove();
-  z.dataset.vide = z.children.length ? '' : 'Gemini attend ta demande…';
-  $('#zone-studio').classList.toggle('travaille', actifs.length > 0 || enJeu); // halo et étoile façon Gemini
+  z.dataset.vide = z.children.length ? '' : t('ui.studio.waiting');
+  $('#zone-studio').classList.toggle('travaille', actifs.length > 0 || enJeu); // Gemini-style halo and star
 }
 
-// ---- Onglets, plein écran dans la fenêtre, film ----
+// ---- Tabs, in-window fullscreen, recording ----
 function ouvrirOnglet(nom) {
   for (const b of document.querySelectorAll('[data-onglet]')) b.setAttribute('aria-selected', b.dataset.onglet === nom);
   for (const p of document.querySelectorAll('[data-panneau]')) p.hidden = p.dataset.panneau !== nom;
@@ -64,31 +117,31 @@ function ouvrirOnglet(nom) {
 }
 for (const b of document.querySelectorAll('[data-onglet]')) b.addEventListener('click', () => ouvrirOnglet(b.dataset.onglet));
 ouvrirOnglet(localStorage.getItem('onglet') || 'studio');
-function pleinEcran(oui) { document.body.classList.toggle('plein', oui); $('#agrandir').textContent = oui ? '✕ Réduire' : '⛶ Agrandir'; }
+function pleinEcran(oui) { document.body.classList.toggle('plein', oui); $('#agrandir').textContent = oui ? t('ui.studio.shrink') : t('ui.studio.expand'); }
 $('#agrandir').addEventListener('click', () => pleinEcran(!document.body.classList.contains('plein')));
 addEventListener('keydown', e => { if (e.key === 'Escape' && document.body.classList.contains('plein') && !film) pleinEcran(false); });
-// Film : Windows/Edge demande quoi partager (cette fenêtre est proposée d'abord) ; la vidéo part dans les téléchargements.
+// Recording: Windows/Edge asks what to share (this window is offered first); the video saves to Downloads.
 let film = null, pleinAvantFilm = false;
 async function filmer() {
   if (film) { film.stop(); return; }
   let flux; try { flux = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30, displaySurface: 'browser' }, audio: false, preferCurrentTab: true, selfBrowserSurface: 'include' }); }
-  catch (e) { return toast('Film annulé : ' + e.message, true); }
+  catch (e) { return toast(t('ui.studio.record_cancelled', { err: e.message }), true); }
   const morceaux = [], type = MediaRecorder.isTypeSupported('video/webm;codecs=vp9') ? 'video/webm;codecs=vp9' : 'video/webm';
   film = new MediaRecorder(flux, { mimeType: type, videoBitsPerSecond: 8e6 });
   film.ondataavailable = e => { if (e.data.size) morceaux.push(e.data); };
   film.onstop = () => {
-    flux.getTracks().forEach(t => t.stop()); film = null; document.body.classList.remove('filme'); pleinEcran(pleinAvantFilm); $('#filmer').textContent = '⏺ Filmer';
+    flux.getTracks().forEach(tr => tr.stop()); film = null; document.body.classList.remove('filme'); pleinEcran(pleinAvantFilm); $('#filmer').textContent = t('ui.studio.record');
     const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob(morceaux, { type: 'video/webm' })), download: `easy-mcp-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-')}.webm` });
-    a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); toast('Vidéo enregistrée dans tes téléchargements.');
+    a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); toast(t('ui.studio.record_saved'));
   };
-  flux.getVideoTracks()[0].addEventListener('ended', () => film && film.stop()); // partage arrêté depuis la barre de Windows
-  pleinAvantFilm = document.body.classList.contains('plein'); film.start(1000); document.body.classList.add('filme'); $('#filmer').textContent = '⏹ Arrêter le film'; pleinEcran(true);
+  flux.getVideoTracks()[0].addEventListener('ended', () => film && film.stop()); // sharing stopped from Windows bar
+  pleinAvantFilm = document.body.classList.contains('plein'); film.start(1000); document.body.classList.add('filme'); $('#filmer').textContent = t('ui.studio.stop_record'); pleinEcran(true);
 }
 $('#filmer').addEventListener('click', filmer);
-// ---- Studio : arbre vivant, code tapé en direct, terminal qui défile (données : /api/scene ; logique : scene-logique.js) ----
+// ---- Studio: live file tree, live typed code, scrolling terminal (data: /api/scene; logic: scene-logique.js) ----
 const { diffLignes, fenetre, surligner, choisirEntree, reperes } = window.SceneLogique;
 const ANIME = !matchMedia('(prefers-reduced-motion: reduce)').matches;
-const FRAPPE_MS = 3500, CONTEXTE = 40, TERMINAL_MAX = 400, RATTRAPAGE = 8; // au-delà de RATTRAPAGE événements en attente : sans animation
+const FRAPPE_MS = 3500, CONTEXTE = 40, TERMINAL_MAX = 400, RATTRAPAGE = 8; // above RATTRAPAGE queued events: skip animation
 const pause = ms => new Promise(r => setTimeout(r, ms));
 let sceneDepuis = 0, sceneVue = false, attente = [], enJeu = false, racine = null, rafraichirArbre = false;
 const centrer = (boite, el) => { boite.scrollTop = el.offsetTop - boite.clientHeight / 2; };
@@ -102,7 +155,7 @@ function ajouterFichier(chemin, neuf) {
   const parts = chemin.split('/'); let n = racine;
   for (const p of parts.slice(0, -1)) {
     if (!n.enfants.has(p)) { const d = document.createElement('details'); d.append(Object.assign(document.createElement('summary'), { textContent: '📁 ' + p })); insererTrie(n, p, { el: d, enfants: new Map() }); }
-    n = n.enfants.get(p); if (!n.enfants) return null; // un fichier porte ce nom : chemin incohérent, rien à montrer
+    n = n.enfants.get(p); if (!n.enfants) return null; // a file uses this name: inconsistent path, skip
   }
   const nom = parts.at(-1); if (n.enfants.has(nom)) return n.enfants.get(nom);
   const f = { el: Object.assign(document.createElement('div'), { className: 'f' + (neuf ? ' neuf' : ''), textContent: nom, title: chemin }), enfants: null };
@@ -113,9 +166,10 @@ function construireArbre(liste, coupe) {
   racine = { el: document.createElement('div'), enfants: new Map() };
   for (const c of [...liste].sort((x, y) => x.localeCompare(y))) ajouterFichier(c, false);
   $('#arbre').replaceChildren(racine.el);
-  if (coupe) $('#arbre').append(Object.assign(document.createElement('p'), { className: 'doux', textContent: `… (${liste.length} premiers fichiers)` }));
+  arbreCoupeActuel = !!coupe; arbreLongueur = liste.length;
+  if (coupe) $('#arbre').append(Object.assign(document.createElement('p'), { className: 'doux', textContent: t('ui.studio.tree_truncated', { count: liste.length }) }));
 }
-// Met en lumière un chemin : ouvre ses dossiers, le centre, rejoue l'animation (lu, ecrit, neuf, parti).
+// Highlights a path: opens parent folders, centers it, replays animation (lu, ecrit, neuf, parti).
 function marquer(chemin, effet) {
   if (!racine || chemin.startsWith('@')) return;
   let n = trouver(chemin);
@@ -130,15 +184,15 @@ function marquer(chemin, effet) {
 
 const ligneCode = (o, ext) => { const d = document.createElement('div'); d.className = 'l' + (o.type === '+' ? ' plus' : o.type === '-' ? ' moins' : o.type === '…' ? ' saut' : '');
   d.dataset.n = o.type === '-' ? '−' : o.type === '…' ? '' : o.n;
-  if (o.type === '…') d.textContent = `⋯ ${o.saute} ligne(s) sans changement`; else if (o.type !== '+') d.innerHTML = surligner(o.t, ext);
+  if (o.type === '…') d.textContent = t('ui.studio.skipped_lines', { count: o.saute }); else if (o.type !== '+') d.innerHTML = surligner(o.t, ext);
   return d; };
 async function jouerEcrit(e, vite) {
   marquer(e.chemin, e.existe ? 'ecrit' : 'parti');
   const titre = $('#ed-titre'), code = $('#ed-code'), boite = $('#editeur'), ext = e.chemin.split('.').pop().toLowerCase();
-  titre.textContent = `${e.outil} → ${e.chemin}${e.existe ? '' : ' (supprimé)'}`; titre.className = 'onglet actif';
+  titre.textContent = `${e.outil} → ${e.chemin}${e.existe ? '' : t('ui.studio.deleted_tag')}`; titre.className = 'onglet actif';
   if (e.avant === null && e.apres === null) {
-    code.replaceChildren(Object.assign(document.createElement('div'), { className: 'l saut', textContent: e.erreur ? `Contenu non lu : ${e.erreur}` : e.existe ? 'Dossier, fichier binaire, trop gros ou de secrets : contenu non montré.' : 'Supprimé.' }));
-    if (e.existe) rafraichirArbre = true; // dossier créé ou déplacé : son contenu arrive par l'arbre
+    code.replaceChildren(Object.assign(document.createElement('div'), { className: 'l saut', textContent: e.erreur ? t('ui.studio.unreadable', { err: e.erreur }) : e.existe ? t('ui.studio.not_shown') : t('ui.studio.deleted_body') }));
+    if (e.existe) rafraichirArbre = true; // folder created or moved: contents arrive via tree refresh
     return;
   }
   const ops = fenetre(diffLignes(e.avant ?? '', e.apres ?? ''), CONTEXTE);
@@ -159,21 +213,21 @@ async function jouerEcrit(e, vite) {
   curseur.remove();
   const restantes = [...code.children]; poserReperes(restantes.map(el => el.classList.contains('plus') ? '+' : ' '), restantes);
 }
-// Barre des changements à droite du code : une marque par ligne changée ; un clic y amène.
+// Change markers bar on the right of the editor: one mark per changed line; click scrolls to it.
 function poserReperes(types, els) {
   $('#reperes').replaceChildren(...reperes(types).map(r => { const i = Math.round(r.pos * types.length), m = document.createElement('i');
     m.className = r.t === '+' ? 'plus' : 'moins'; m.style.top = (r.pos * 100) + '%';
     m.addEventListener('click', () => { if (els[i] && els[i].isConnected) centrer($('#editeur'), els[i]); }); return m; }));
 }
 
-// ---- Aperçu du site : la page du projet, rechargée à chaque écriture, bordée de bleu quand Gemini y touche ----
+// ---- Site preview: the project's page, reloaded on every write, outlined in blue when touched ----
 let apercuBase = '', apercuEntree = '';
 const EXT_SITE = /\.(html?|css|m?js|json|svg|png|jpe?g|gif|webp)$/i;
 function afficherApercu(recharger) {
   const ap = $('#apercu'), actif = !!(apercuBase && apercuEntree);
   ap.hidden = !actif; $('#studio').classList.toggle('avec-apercu', actif);
   if (!actif) return;
-  $('#ap-titre').textContent = 'Aperçu → ' + apercuEntree;
+  $('#ap-titre').textContent = t('ui.studio.preview_file', { file: apercuEntree });
   const src = apercuBase + apercuEntree.split('/').map(encodeURIComponent).join('/');
   if (recharger || !$('#ap-cadre').src.startsWith(src)) $('#ap-cadre').src = src + '?v=' + Date.now();
 }
@@ -185,7 +239,7 @@ function apercuApresEcriture(e) {
   const ap = $('#apercu'); ap.classList.remove('controle'); void ap.offsetWidth; ap.classList.add('controle');
 }
 async function jouerCmd(e, vite) {
-  const t = $('#terminal'), ajout = (texte, cls) => { const d = Object.assign(document.createElement('div'), { className: cls || '', textContent: texte }); t.append(d); while (t.childElementCount > TERMINAL_MAX) t.firstChild.remove(); t.scrollTop = t.scrollHeight; return d; };
+  const term = $('#terminal'), ajout = (texte, cls) => { const d = Object.assign(document.createElement('div'), { className: cls || '', textContent: texte }); term.append(d); while (term.childElementCount > TERMINAL_MAX) term.firstChild.remove(); term.scrollTop = term.scrollHeight; return d; };
   const invite = ajout('', 'invite' + (e.ok ? '' : ' rate')), cmd = '$ ' + e.commande;
   if (vite) invite.textContent = cmd;
   else for (let i = 1; i <= cmd.length; i += Math.max(1, Math.ceil(cmd.length / 40))) { invite.textContent = cmd.slice(0, i); await pause(16); }
@@ -207,49 +261,54 @@ async function jouerScene() {
 async function sonderScene() {
   const s = await api(`scene?depuis=${sceneDepuis}${!racine || rafraichirArbre ? '&arbre=1' : ''}`);
   if (s.absent || s.erreur) { racine = null; sceneDepuis = 0; sceneVue = false; if (apercuBase) { apercuBase = ''; afficherApercu(false); } return; }
-  if (s.seq < sceneDepuis) { sceneDepuis = 0; sceneVue = false; racine = null; return; } // Easy MCP relancé : tout reprendre au prochain passage
+  if (s.seq < sceneDepuis) { sceneDepuis = 0; sceneVue = false; racine = null; return; } // Easy MCP restarted: re-sync on next poll
   if (s.arbre) { construireArbre(s.arbre, s.arbreCoupe); rafraichirArbre = false; if (!apercuEntree || !s.arbre.includes(apercuEntree)) apercuEntree = choisirEntree(s.arbre); }
   if (s.arbre || s.apercu !== apercuBase) { apercuBase = s.apercu; afficherApercu(false); }
   if (s.apercuErreur) $('#ap-titre').textContent = s.apercuErreur;
   sceneDepuis = s.seq;
-  if (!sceneVue) { sceneVue = true; return; } // à l'ouverture, on ne rejoue pas le passé
+  if (!sceneVue) { sceneVue = true; return; } // do not replay past events on open
   attente.push(...s.evenements);
   if (!enJeu) jouerScene();
 }
-// ---- Easy MCP en marche (remplace son ancien tableau de bord) ----
-const li = (t, cls) => Object.assign(document.createElement('li'), { textContent: t, className: cls || '' });
+// ---- Running Easy MCP (replaces the old dashboard) ----
+const li = (txt, cls) => Object.assign(document.createElement('li'), { textContent: txt, className: cls || '' });
 function afficherMcp(m) {
+  dernierMcp = m;
   document.body.dataset.mcp = m.enMarche ? 'oui' : 'non';
-  if (!m.enMarche) { $('#mcp-resume').textContent = m.erreur || 'Easy MCP ne tourne pas : onglet « Lancer ».'; return; }
-  $('#mcp-resume').textContent = `${m.dossier} · ${m.appels} appel(s) · ${m.minutes} min`; $('#mcp-resume').title = m.dossier;
-  $('#mcp-details').replaceChildren(li('Dossier vu par Gemini : ' + m.dossier), li('Passage par Internet : ' + m.tunnel + (m.tunnelErreur ? ' — erreur : ' + m.tunnelErreur : '')),
-    li(m.lien ? 'Lien MCP prêt (bouton « Copier le lien MCP »)' : 'Pas encore de lien public'), li(`En marche depuis ${m.minutes} min · ${m.appels} appel(s), ${m.erreurs} erreur(s)`));
+  if (!m.enMarche) { $('#mcp-resume').textContent = m.erreur || t('ui.bar.mcp_stopped_hint'); return; }
+  $('#mcp-resume').textContent = t('ui.bar.mcp_summary', { folder: m.dossier, calls: m.appels, min: m.minutes }); $('#mcp-resume').title = m.dossier;
+  $('#mcp-details').replaceChildren(
+    li(t('ui.session.folder', { dir: m.dossier })),
+    li(t('ui.session.tunnel', { mode: m.tunnel }) + (m.tunnelErreur ? t('ui.session.tunnel_error', { err: m.tunnelErreur }) : '')),
+    li(m.lien ? t('ui.session.link_ready') : t('ui.session.link_pending')),
+    li(t('ui.session.uptime', { min: m.minutes, calls: m.appels, errs: m.erreurs }))
+  );
   const etats = { readOnly: m.lectureSeule, disableShell: !m.shell, skipJail: m.horsDossier };
-  for (const c of document.querySelectorAll('[data-mcp]')) if (document.activeElement !== c) c.checked = c.dataset.inverse ? !etats[c.dataset.mcp] : etats[c.dataset.mcp];
-  $('#mcp-taches').replaceChildren(...(m.taches.length ? m.taches.map(t => { const l = li(t.commande + ' '); const b = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Arrêter' });
-    b.addEventListener('click', async () => { const r = await api('mcp-arreter', { id: t.id }).catch(e => ({ ok: false, message: e.message })); toast(r.message, !r.ok); }); l.append(b); return l; }) : [li('Aucune.', 'doux')]));
-  $('#mcp-changements').replaceChildren(...(m.changements.length ? m.changements.map(c => { const l = li(`${c.heure} #${c.id} ${c.resume}${c.annule ? ' (annulé)' : ' '}`, c.annule ? 'doux' : '');
-    if (!c.annule) { const b = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Annuler' });
+  for (const c of document.querySelectorAll('input[data-mcp]')) if (document.activeElement !== c) c.checked = c.dataset.inverse ? !etats[c.dataset.mcp] : etats[c.dataset.mcp];
+  $('#mcp-taches').replaceChildren(...(m.taches.length ? m.taches.map(job => { const l = li(job.commande + ' '); const b = Object.assign(document.createElement('button'), { type: 'button', textContent: t('ui.session.stop_job') });
+    b.addEventListener('click', async () => { const r = await api('mcp-arreter', { id: job.id }).catch(e => ({ ok: false, message: e.message })); toast(r.message, !r.ok); }); l.append(b); return l; }) : [li(t('ui.session.none'), 'doux')]));
+  $('#mcp-changements').replaceChildren(...(m.changements.length ? m.changements.map(c => { const l = li(`${c.heure} #${c.id} ${c.resume}${c.annule ? t('ui.session.undone') : ' '}`, c.annule ? 'doux' : '');
+    if (!c.annule) { const b = Object.assign(document.createElement('button'), { type: 'button', textContent: t('ui.session.undo') });
       b.addEventListener('click', async () => { const r = await api('mcp-annuler', { id: c.id }).catch(e => ({ ok: false, message: e.message })); toast(r.message, !r.ok); }); l.append(b); }
-    return l; }) : [li('Aucun pour l\'instant.', 'doux')]));
+    return l; }) : [li(t('ui.session.none_yet'), 'doux')]));
   afficherDirect(m);
-  $('#mcp-appels').replaceChildren(...(m.derniers.length ? m.derniers.map(a => li(`${a.heure} ${a.ok ? '✓' : '✗'} ${a.outil} (${a.ms} ms)`, a.ok ? '' : 'refuse')) : [li('Aucun pour l\'instant.', 'doux')]));
+  $('#mcp-appels').replaceChildren(...(m.derniers.length ? m.derniers.map(a => li(`${a.heure} ${a.ok ? '✓' : '✗'} ${a.outil} (${a.ms} ms)`, a.ok ? '' : 'refuse')) : [li(t('ui.session.none_yet'), 'doux')]));
 }
-for (const c of document.querySelectorAll('[data-mcp]')) c.addEventListener('change', async () => {
-  if (c.dataset.mcp === 'skipJail' && c.checked && !confirm('Gemini pourra lire, écrire et lancer des commandes partout sur cette machine. Continuer ?')) { c.checked = false; return; }
+for (const c of document.querySelectorAll('input[data-mcp]')) c.addEventListener('change', async () => {
+  if (c.dataset.mcp === 'skipJail' && c.checked && !confirm(t('ui.session.skip_jail_confirm'))) { c.checked = false; return; }
   const r = await api('mcp-reglage', { [c.dataset.mcp]: c.dataset.inverse ? !c.checked : c.checked }).catch(e => ({ ok: false, message: e.message }));
   toast(r.message, !r.ok); sonder();
 });
 
-// ---- Boîte « Parcourir » : le serveur l'ouvre dans un processus à part, la page attend le choix ----
+// ---- Browse dialog: opened by the server in a separate process, page polls for result ----
 async function choisirChemin(type, depart) {
   const { id } = await api('parcourir', { type, depart });
   for (;;) { await new Promise(r => setTimeout(r, 400)); const r = await api('parcourir-resultat', { id }); if (r.fini) return r.chemin; }
 }
 async function parcourirVers(bouton, champ, type) {
-  bouton.disabled = true; bouton.textContent = 'Choisis dans la fenêtre…';
+  bouton.disabled = true; bouton.textContent = t('ui.launch.browsing');
   try { const c = await choisirChemin(type, champ.value); if (c) { champ.value = c; champ.dispatchEvent(new Event('change')); } } catch (e) { toast(e.message, true); }
-  bouton.disabled = false; bouton.textContent = 'Parcourir…';
+  bouton.disabled = false; bouton.textContent = t('ui.launch.browse');
 }
 
 // ---- Actions ----
@@ -262,16 +321,16 @@ document.addEventListener('click', async ev => {
 });
 $('#parcourir-dos').addEventListener('click', ev => parcourirVers(ev.currentTarget, $('#dos'), 'dossier'));
 
-// ---- Mémoire : dossier choisi et place de la fenêtre, retenus d'une ouverture à l'autre ----
-const memoriser = corps => api('memoire', corps).catch(e => toast('Mémoire non enregistrée : ' + e.message, true));
+// ---- Window state: selected folder and window bounds persisted across sessions ----
+const memoriser = corps => api('memoire', corps).catch(e => toast(t('ui.msg.memory_failed', { err: e.message }), true));
 $('#dos').addEventListener('change', () => memoriser({ dossier: $('#dos').value }));
 let fenetreMinuteur;
 const noterFenetre = () => { clearTimeout(fenetreMinuteur); fenetreMinuteur = setTimeout(() => memoriser({ fenetre: { largeur: outerWidth, hauteur: outerHeight, x: screenX, y: screenY } }), 800); };
 addEventListener('resize', noterFenetre);
-let derniereplace = `${screenX},${screenY}`;   // aucun évènement quand on déplace la fenêtre : on regarde de temps en temps
+let derniereplace = `${screenX},${screenY}`;   // no event on window move: poll periodically
 setInterval(() => { const p = `${screenX},${screenY}`; if (p !== derniereplace) { derniereplace = p; noterFenetre(); } }, 2000);
 
-// ---- Réglages (formulaire généré depuis la liste de champs du serveur) ----
+// ---- Settings (form built from server field list) ----
 function champ(c) {
   let el;
   if (c.type === 'oui-non') { el = Object.assign(document.createElement('input'), { type: 'checkbox', checked: c.valeur === 'True' }); el.className = 'interrupteur'; }
@@ -288,7 +347,7 @@ function construireFormulaire(champs) {
     const lib = Object.assign(document.createElement('label'), { textContent: c.libelle }); const el = champ(c); lib.htmlFor = el.id;
     l.append(lib, el);
     if (c.type === 'dossier' || c.type === 'fichier') {
-      const p = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Parcourir…' });
+      const p = Object.assign(document.createElement('button'), { type: 'button', textContent: t('ui.launch.browse') });
       p.addEventListener('click', () => parcourirVers(p, el, c.type));
       l.append(p);
     } else l.append(document.createElement('span'));
@@ -299,33 +358,52 @@ function construireFormulaire(champs) {
   }
 }
 
-// ---- Enregistrement automatique : chaque champ part dès qu'il change ; une saisie refusée reste affichée sous le champ ----
+// ---- Auto-save: each field saves on change; invalid input stays highlighted under the field ----
 function etatSauve(texte, erreur = false) { const s = $('#sauve'); s.textContent = texte; s.dataset.type = erreur ? 'erreur' : 'ok'; }
 async function enregistrerChamp(el, ligne) {
   const err = ligne.querySelector('.erreur-champ');
-  etatSauve('Enregistrement…');
+  etatSauve(t('ui.settings.saving'));
   try {
     const r = await api('reglages', { [el.dataset.cle]: el.type === 'checkbox' ? (el.checked ? 'True' : 'False') : el.value });
     err.hidden = r.ok; ligne.classList.toggle('refuse', !r.ok);
     if (r.ok) { etatSauve('✓ ' + r.message + ' (' + new Date().toLocaleTimeString().slice(0, 5) + ')'); }
-    else { err.textContent = r.erreurs.join(' — '); etatSauve('Non enregistré : corrige le champ en rouge.', true); }
-  } catch (e) { etatSauve('Non enregistré : ' + e.message, true); }
+    else { err.textContent = r.erreurs.join(' — '); etatSauve(t('ui.settings.save_error'), true); }
+  } catch (e) { etatSauve(t('ui.settings.save_failed', { err: e.message }), true); }
 }
 
-// ---- Démarrage ----
-let themeBranche = false;
+// ---- Startup ----
+let themeBranche = false, langueBranche = false;
 async function chargerConfig() {
   const cfg = await api('config');
+  if (cfg.langue) { langue = cfg.langue; localStorage.setItem('langue', langue); }
+  const selLang = $('#langue'); selLang.replaceChildren();
+  selLang.add(new Option(t('ui.lang.fr'), 'fr', false, langue === 'fr'));
+  selLang.add(new Option(t('ui.lang.en'), 'en', false, langue === 'en'));
+  if (!langueBranche) {
+    langueBranche = true;
+    selLang.addEventListener('change', async () => {
+      langue = selLang.value; localStorage.setItem('langue', langue); appliquerTextes();
+      try { await api('langue', { langue }); await Promise.all([chargerConfig(), sonder()]); }
+      catch (e) { toast(e.message, true); }
+    });
+  }
   const sel = $('#theme'); sel.replaceChildren();
-  for (const t of cfg.themes) sel.add(new Option(t.nom, t.id, false, t.id === cfg.theme));
+  for (const th of cfg.themes) sel.add(new Option(th.nom, th.id, false, th.id === cfg.theme));
   appliquerTheme(cfg.theme);
   if (!themeBranche) { themeBranche = true; sel.addEventListener('change', () => { appliquerTheme(sel.value); api('theme', { id: sel.value }).catch(e => toast(e.message, true)); }); }
   $('#recents').replaceChildren(...cfg.recents.map(r => new Option(r)));
   $('#dos').value = cfg.dossier || cfg.recents[0] || '';
   construireFormulaire(cfg.champs);
+  appliquerTextes();
 }
 (async () => {
-  try { await chargerConfig(); await sonder(); setInterval(sonder, 3000); setInterval(async () => { try { afficherDirect(await api('mcp')); } catch {} }, 800);
-    let sondeScene = false; setInterval(async () => { if (sondeScene) return; sondeScene = true; try { await sonderScene(); } catch (e) { $('#ed-titre').textContent = 'Vue en direct interrompue : ' + e.message; } finally { sondeScene = false; } }, 700); }
-  catch (e) { $('#connexion').hidden = false; $('#connexion').textContent = 'Impossible de joindre le serveur local : ' + e.message; }
+  try {
+    TEXTES = await fetch('/textes.json').then(r => r.json());
+    await chargerConfig(); await sonder(); setInterval(sonder, 3000);
+    setInterval(async () => { try { afficherDirect(await api('mcp')); } catch {} }, 800);
+    let sondeScene = false;
+    setInterval(async () => { if (sondeScene) return; sondeScene = true; try { await sonderScene(); } catch (e) { $('#ed-titre').textContent = t('ui.studio.live_interrupted', { err: e.message }); } finally { sondeScene = false; } }, 700);
+  } catch (e) {
+    $('#connexion').hidden = false; $('#connexion').textContent = t('ui.banner.connect_failed', { err: e.message });
+  }
 })();

@@ -1,10 +1,10 @@
-// Test of the hardened Easy MCP (durci branch): local server, no tunnel, dummy project.
+// Test of the hardened Easy MCP: local server, no tunnel, disposable project.
 const { spawn } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path'), assert = require('assert');
 const SERVER = path.join(__dirname, 'server.js');
 const PORT = 9497, TOKEN = 'a'.repeat(48);
 const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-test-'));
-fs.mkdirSync(path.join(proj, '.git')); fs.writeFileSync(path.join(proj, 'hello.txt'), 'bonjour');
+fs.mkdirSync(path.join(proj, '.git')); fs.writeFileSync(path.join(proj, 'hello.txt'), 'hello');
 const registre = path.join(proj, 'registre.json');
 fs.writeFileSync(registre, JSON.stringify({ outils: [
   { nom: 'OutilCite', type: 'script', sert_a: 'x', quand: 'y', mots: 'z', appel: 'a' },
@@ -27,41 +27,41 @@ const call = async (name, args) => { const r = await rpc('tools/call', { name, a
   for (let i = 0; i < 50 && !log.includes(String(PORT)); i++) await new Promise(r => setTimeout(r, 100));
   await new Promise(r => setTimeout(r, 300));
   const res = [];
-  const ok = (n, c) => { res.push((c ? 'OK   ' : 'ECHEC') + ' ' + n); };
+  const ok = (n, c) => { res.push((c ? 'OK   ' : 'FAIL ') + ' ' + n); };
   // 1. OAuth bypass closed
   const reg = await fetch(`${B}/oauth/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ redirect_uris: ['https://x.example/cb'], token_endpoint_auth_method: 'none' }) });
-  ok(`OAuth register refusé sans jeton (HTTP ${reg.status})`, reg.status === 401);
+  ok(`OAuth register refused without token (HTTP ${reg.status})`, reg.status === 401);
   // 2. bad token refused, good token works
-  ok('mauvais jeton refusé', (await rpc('initialize', {}, 'b'.repeat(48))).status === 401);
+  ok('bad token refused', (await rpc('initialize', {}, 'b'.repeat(48))).status === 401);
   const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
-  ok(`bon jeton accepté (HTTP ${init.status})`, init.status === 200);
+  ok(`valid token accepted (HTTP ${init.status})`, init.status === 200);
   const ins = init.body?.result?.instructions || '';
-  ok('consigne : dossier Drive IA-Projets/<projet>', ins.includes('IA-Projets/' + path.basename(proj)));
-  ok('consigne : AGENTS.md + outils citables, pas les internes', ins.includes('AGENTS.md') && ins.includes('OutilCite') && ins.includes('CarnetCite') && !ins.includes('OutilInterne'));
+  ok('instructions: Drive folder IA-Projets/<project>', ins.includes('IA-Projets/' + path.basename(proj)));
+  ok('instructions: AGENTS.md + public tools, not internal ones', ins.includes('AGENTS.md') && ins.includes('OutilCite') && ins.includes('CarnetCite') && !ins.includes('OutilInterne'));
   await rpc('notifications/initialized', {});
-  ok('lecture fichier', (await call('read_file', { path: 'hello.txt' })).includes('bonjour'));
+  ok('read file', (await call('read_file', { path: 'hello.txt' })).includes('hello'));
   { const a = JSON.parse(fs.readFileSync(path.join(proj, '.easy-mcp', `activite-${PORT}.json`), 'utf8'));
-    ok('fichier d\'activité : PID du serveur + dernier appel', a.pid === srv.pid && Date.now() - Date.parse(a.dernierAppel) < 10000 && a.tachesEnCours === 0); }
+    ok('activity file: server PID + last call', a.pid === srv.pid && Date.now() - Date.parse(a.dernierAppel) < 10000 && a.tachesEnCours === 0); }
   // 3. jail + git internals
-  ok('sortie du dossier refusée', /escapes/.test(await call('read_file', { path: '../x' })));
-  ok('.GIT/CONFIG refusé', /blocked/i.test(await call('write_file', { path: '.GIT/CONFIG', content: 'x' })));
-  ok('.git/commondir refusé', /blocked/i.test(await call('write_file', { path: '.git/commondir', content: 'x' })));
-  { const g = await call('write_file', { path: '.gitattributes', content: 'x' }); console.log('GA', g); ok('.gitattributes refusé', /blocked/i.test(g)); }
-  ok('flux ADS refusé', /not allowed/.test(await call('write_file', { path: 'hello.txt::$DATA', content: 'x' })));
-  { const w = await call('write_file', { path: 'a.txt', content: 'x' }); console.log('W', w); ok('écriture normale (premier changement du projet, sans erreur)', fs.existsSync(path.join(proj, 'a.txt')) && /#1/.test(w) && /"isError":false/.test(w)); }
+  ok('folder escape refused', /escapes/.test(await call('read_file', { path: '../x' })));
+  ok('.GIT/CONFIG refused', /blocked/i.test(await call('write_file', { path: '.GIT/CONFIG', content: 'x' })));
+  ok('.git/commondir refused', /blocked/i.test(await call('write_file', { path: '.git/commondir', content: 'x' })));
+  { const g = await call('write_file', { path: '.gitattributes', content: 'x' }); console.log('GA', g); ok('.gitattributes refused', /blocked/i.test(g)); }
+  ok('ADS stream refused', /not allowed/.test(await call('write_file', { path: 'hello.txt::$DATA', content: 'x' })));
+  { const w = await call('write_file', { path: 'a.txt', content: 'x' }); console.log('W', w); ok('normal write (first project change, no error)', fs.existsSync(path.join(proj, 'a.txt')) && /#1/.test(w) && /"isError":false/.test(w)); }
   // 4. shell off by default
-  ok('shell coupé par défaut', /Shell is off/.test(await call('execute_command', { command: 'echo hi' })));
+  ok('shell off by default', /Shell is off/.test(await call('execute_command', { command: 'echo hi' })));
   // 5. fetch_url private blocked
-  ok('fetch_url ::ffff:7f00:1 refusé', /Blocked|private/i.test(await call('fetch_url', { url: 'https://[::ffff:7f00:1]/' })));
+  ok('fetch_url ::ffff:7f00:1 refused', /Blocked|private/i.test(await call('fetch_url', { url: 'https://[::ffff:7f00:1]/' })));
   // 6. dashboard requires token, framing denied
-  ok('tableau de bord sans jeton refusé', (await fetch(`${B}/`)).status === 401);
+  ok('dashboard refused without token', (await fetch(`${B}/`)).status === 401);
   const d = await fetch(`${B}/?token=${TOKEN}`);
-  ok('tableau de bord avec jeton + X-Frame-Options', d.status === 200 && d.headers.get('x-frame-options') === 'DENY');
+  ok('dashboard with token + X-Frame-Options', d.status === 200 && d.headers.get('x-frame-options') === 'DENY');
   // 7. bad %-escape no longer crashes
   const bad = await fetch(`${B}/mcp/%ZZ`).catch(e => ({ status: 'err' }));
   await new Promise(r => setTimeout(r, 300));
-  ok(`%ZZ -> HTTP ${bad.status}, serveur vivant`, bad.status === 400 && srv.exitCode === null);
-  // 8. interrupteur retenu : « lecture seule » enregistré dans la config → relancé en lecture seule
+  ok(`%ZZ -> HTTP ${bad.status}, server alive`, bad.status === 400 && srv.exitCode === null);
+  // 8. persisted toggle: read-only saved in config -> relaunched in read-only mode
   srv.kill();
   const cfg = path.join(proj, '.easy-mcp', 'config.json');
   fs.mkdirSync(path.dirname(cfg), { recursive: true });
@@ -73,8 +73,8 @@ const call = async (name, args) => { const r = await rpc('tools/call', { name, a
   const admin = (html.match(/'X-Easy-Mcp-Admin': '([0-9a-f]{64})'/) || html.match(/([0-9a-f]{64})/) || [])[1];
   const s2 = await fetch(`${B2}/api/settings`, { headers: { 'X-Easy-Mcp-Admin': admin, Authorization: `Bearer ${TOKEN}` } }).then(r => r.json()).catch(e => ({ erreur: e.message }));
   srv2.kill();
-  ok(`lecture seule retenue au relancement (${JSON.stringify(s2)})`, s2.readOnly === true);
+  ok(`read-only persisted on relaunch (${JSON.stringify(s2)})`, s2.readOnly === true);
   console.log(res.join('\n'));
   fs.rmSync(proj, { recursive: true, force: true });
-  process.exit(res.some(r => r.startsWith('ECHEC')) ? 1 : 0);
-})().catch(e => { console.log('ERREUR', e, '\nLOG:', log); srv.kill(); process.exit(2); });
+  process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
+})().catch(e => { console.log('ERROR', e, '\nLOG:', log); srv.kill(); process.exit(2); });

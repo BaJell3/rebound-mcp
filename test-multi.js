@@ -1,9 +1,9 @@
-// durci: one instance per project (Windows). Launches A, B, then A again, no tunnel.
+// hardened: one instance per project (Windows). Launches A, B, then A again, no tunnel.
 const { spawn } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path');
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-home-'));
 const mk = n => { const d = path.join(home, n); fs.mkdirSync(d); return d; };
-const A = mk('projet A'), B = mk('projetB'); // one with a space, one without
+const A = mk('project A'), B = mk('projectB'); // one with a space, one without
 const procs = [];
 function launch(dir) {
   return new Promise((resolve, reject) => {
@@ -18,17 +18,17 @@ function launch(dir) {
 const alive = async port => { try { return (await fetch(`http://127.0.0.1:${port}/mcp`)).status === 401; } catch { return false; } };
 const wait = ms => new Promise(r => setTimeout(r, ms));
 (async () => {
-  const res = []; const ok = (n, c) => res.push((c ? 'OK   ' : 'ECHEC') + ' ' + n);
+  const res = []; const ok = (n, c) => res.push((c ? 'OK   ' : 'FAIL ') + ' ' + n);
   const a1 = await launch(A); await wait(800);
   const b = await launch(B); await wait(800);
-  ok(`A (${a1.port}) et B (${b.port}) sur deux ports`, a1.port !== b.port);
-  ok('A et B répondent ensemble', await alive(a1.port) && await alive(b.port));
+  ok(`A (${a1.port}) and B (${b.port}) on separate ports`, a1.port !== b.port);
+  ok('A and B both respond', await alive(a1.port) && await alive(b.port));
   const a2 = await launch(A); await wait(1200);
-  ok(`relance de A : nouvelle instance (${a2.port}) répond`, await alive(a2.port));
-  ok('B toujours vivant', await alive(b.port));
-  ok('ancienne instance de A arrêtée', a1.p.exitCode !== null || a2.port === a1.port);
+  ok(`relaunch A: new instance (${a2.port}) responds`, await alive(a2.port));
+  ok('B still alive', await alive(b.port));
+  ok('old instance of A stopped', a1.p.exitCode !== null || a2.port === a1.port);
   console.log(res.join('\n'));
   procs.forEach(p => { try { p.kill(); } catch {} });
   await wait(500); fs.rmSync(home, { recursive: true, force: true });
-  process.exit(res.some(r => r.startsWith('ECHEC')) ? 1 : 0);
-})().catch(e => { console.log('ERREUR', e.message); procs.forEach(p => { try { p.kill(); } catch {} }); process.exit(2); });
+  process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
+})().catch(e => { console.log('ERROR', e.message); procs.forEach(p => { try { p.kill(); } catch {} }); process.exit(2); });

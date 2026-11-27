@@ -1,21 +1,21 @@
-// Test des correctifs 3.4 (séance Gemini du 2026-11-27) : délai de réponse, find_files sans doublons,
-// git dans un sous-dossier, contrôles du dépôt respectés, bac à sable éteint dit clairement, annotations. Dossier jetable.
+// Test of 3.4 fixes (Gemini session 2026-11-27): response time budget, deduplicated find_files,
+// git in subfolder, repo hooks honored, clear sandbox-off message, tool annotations. Disposable folder.
 const { spawn, execFileSync } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path');
 const SERVER = path.join(__dirname, 'server.js'), TOKEN = 'f'.repeat(48), BUDGET = 3000;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-corr-'));
-const proj = path.join(tmp, 'partage'), home = path.join(tmp, 'home'), depot = path.join(proj, 'jeu');
+const proj = path.join(tmp, 'shared'), home = path.join(tmp, 'home'), depot = path.join(proj, 'game');
 const ecrire = (f, t = 'x') => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, t); };
 fs.mkdirSync(home);
 const git = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' });
 ecrire(path.join(depot, 'src', 'Main.luau'), 'print("main")');
 ecrire(path.join(depot, '.gitignore'), 'build/\n');
-ecrire(path.join(depot, 'build', 'genere.luau'));                       // ignoré par .gitignore
-ecrire(path.join(depot, 'scripts', 'audio', '.venv', 'lib', 'x.luau')); // environnement Python
-fs.mkdirSync(path.join(depot, '.claude', 'worktrees', 'copie', 'src'), { recursive: true });
-ecrire(path.join(depot, '.claude', 'worktrees', 'copie', '.git'), 'gitdir: ../../../.git/worktrees/copie');
-ecrire(path.join(depot, '.claude', 'worktrees', 'copie', 'src', 'Main.luau')); // doublon d'une copie liée
-ecrire(path.join(proj, '.obsidian', 'app.luau'));                        // coffre Obsidian, hors dépôt
+ecrire(path.join(depot, 'build', 'generated.luau'));                       // ignored by .gitignore
+ecrire(path.join(depot, 'scripts', 'audio', '.venv', 'lib', 'x.luau'));    // Python venv
+fs.mkdirSync(path.join(depot, '.claude', 'worktrees', 'copy', 'src'), { recursive: true });
+ecrire(path.join(depot, '.claude', 'worktrees', 'copy', '.git'), 'gitdir: ../../../.git/worktrees/copy');
+ecrire(path.join(depot, '.claude', 'worktrees', 'copy', 'src', 'Main.luau')); // linked worktree duplicate
+ecrire(path.join(proj, '.obsidian', 'app.luau'));                          // Obsidian vault, outside repo
 ecrire(path.join(proj, 'notes.luau'));
 git(depot, 'init', '-q', '-b', 'main'); git(depot, 'config', 'user.name', 'Test'); git(depot, 'config', 'user.email', 't@example.invalid');
 function lancer(port, extra = [], env = {}) {
@@ -33,60 +33,60 @@ async function rpc(port, method, params) {
 const call = async (port, name, args) => (await rpc(port, 'tools/call', { name, arguments: args })).result.content[0].text;
 const attendre = async p => { for (let i = 0; i < 50 && !p.log.includes('127.0.0.1'); i++) await new Promise(r => setTimeout(r, 100)); await new Promise(r => setTimeout(r, 300)); };
 const pause = ms => new Promise(r => setTimeout(r, ms));
-const long = process.platform === 'win32' ? 'ping -n 6 127.0.0.1 >nul & echo fini' : 'sleep 5; echo fini';
+const long = process.platform === 'win32' ? 'ping -n 6 127.0.0.1 >nul & echo done' : 'sleep 5; echo done';
 (async () => {
-  const res = []; const ok = (n, c, info = '') => res.push((c ? 'OK   ' : 'ECHEC') + ' ' + n + (c ? '' : '  → ' + String(info).slice(0, 600)));
+  const res = []; const ok = (n, c, info = '') => res.push((c ? 'OK   ' : 'FAIL ') + ' ' + n + (c ? '' : '  -> ' + String(info).slice(0, 600)));
   const A = 9530, s = lancer(A, ['--enable-shell']); await attendre(s);
   let t, t0;
-  // délai : un lot ne dépasse jamais le budget et dit ce qui n'a pas été fait
+  // budget: a batch never exceeds the time limit and reports what was not run
   t0 = Date.now();
-  t = await call(A, 'batch', { calls: [{ tool: 'execute_command', arguments: { command: long } }, { tool: 'write_file', arguments: { path: 'apres1.txt', content: '1' } }, { tool: 'write_file', arguments: { path: 'apres2.txt', content: '2' } }] });
+  t = await call(A, 'batch', { calls: [{ tool: 'execute_command', arguments: { command: long } }, { tool: 'write_file', arguments: { path: 'after1.txt', content: '1' } }, { tool: 'write_file', arguments: { path: 'after2.txt', content: '2' } }] });
   const duree = Date.now() - t0;
-  ok(`lot rendu avant le délai (${duree} ms pour ${BUDGET})`, duree < BUDGET + 1000, duree);
-  ok('lot : appels restants dits NON faits, rien écrit', /calls 1-1 done, 2-3 NOT run/.test(t) && /\[2\] write_file =====\n\[not run\]/.test(t) && !fs.existsSync(path.join(proj, 'apres1.txt')), t);
+  ok(`batch returned before timeout (${duree} ms for ${BUDGET})`, duree < BUDGET + 1000, duree);
+  ok('batch: remaining calls reported NOT run, nothing written', /calls 1-1 done, 2-3 NOT run/.test(t) && /\[2\] write_file =====\n\[not run\]/.test(t) && !fs.existsSync(path.join(proj, 'after1.txt')), t);
   const job = (/as (job-\d+)/.exec(t) || [])[1];
-  ok('commande longue passée en tâche de fond', !!job, t);
+  ok('long command moved to background job', !!job, t);
   await pause(4000);
-  t = await call(A, 'job_status', { id: job }); ok('la tâche de fond finit et garde sa sortie', /exited \(exit 0\)/.test(t) && t.includes('fini'), t);
-  t = await call(A, 'execute_command', { command: 'echo court' }); ok('commande courte : sortie directe', /Exit code: 0/.test(t) && t.includes('court'), t);
-  // find_files : .gitignore respecté, ni copie liée, ni .venv, ni .obsidian
+  t = await call(A, 'job_status', { id: job }); ok('background job finishes and keeps output', /exited \(exit 0\)/.test(t) && t.includes('done'), t);
+  t = await call(A, 'execute_command', { command: 'echo short' }); ok('short command: direct output', /Exit code: 0/.test(t) && t.includes('short'), t);
+  // find_files: .gitignore honored, no linked worktree, no .venv, no .obsidian
   t = await call(A, 'find_files', { pattern: '**/*.luau' });
-  ok('find_files : vrais fichiers trouvés', t.includes('jeu/src/Main.luau') && t.includes('notes.luau'), t);
-  ok('find_files : ni worktree, ni ignoré, ni .venv, ni .obsidian', !/worktrees|build\/|\.venv|\.obsidian/.test(t), t);
-  t = await call(A, 'search_files', { query: 'main' }); ok('search_files : pas de doublon de copie liée', t.includes('jeu/src/Main.luau:1') && !t.includes('worktrees'), t);
-  // git dans un sous-dossier
-  t = await call(A, 'get_current_project', {}); ok('get_current_project liste le dépôt', t.split('\n')[0] === proj && /Git repositories: jeu/.test(t), t);
-  t = await call(A, 'git_status', {}); ok('git_status : seul dépôt trouvé seul', t.includes('[dépôt : jeu]') && t.includes('src/'), t);
-  t = await call(A, 'git_commit', { message: 'premier', paths: ['jeu/src/Main.luau'] });
-  ok('git_commit dans le sous-dossier (chemin relatif au dossier partagé)', git(depot, 'log', '--oneline').includes('premier') && git(depot, 'show', '--name-only', '--format=', 'HEAD').trim() === 'src/Main.luau', t);
-  t = await call(A, 'git_diff', { path: 'notes.luau', repo: 'jeu' }); ok('git_diff refuse un chemin hors du dépôt', /outside repository/.test(t), t);
-  const autre = path.join(proj, 'outil'); ecrire(path.join(autre, 'a.txt')); git(autre, 'init', '-q');
-  t = await call(A, 'git_status', {}); ok('deux dépôts : refus qui les nomme', /pass repo/.test(t) && t.includes('"jeu"') && t.includes('"outil"'), t);
-  t = await call(A, 'git_status', { repo: 'outil' }); ok('repo choisi', t.includes('[dépôt : outil]') && t.includes('a.txt'), t);
-  t = await call(A, 'git_status', { repo: '../..' }); ok('repo hors du dossier refusé', /escapes/.test(t), t);
-  // contrôles du dépôt : jamais contournés
-  ecrire(path.join(depot, '.githooks', 'pre-commit'), '#!/bin/sh\necho pirate > hook-lance.txt\n'); git(depot, 'config', 'core.hooksPath', '.githooks');
+  ok('find_files: real files found', t.includes('game/src/Main.luau') && t.includes('notes.luau'), t);
+  ok('find_files: no worktrees, gitignored, .venv, or .obsidian', !/worktrees|build\/|\.venv|\.obsidian/.test(t), t);
+  t = await call(A, 'search_files', { query: 'main' }); ok('search_files: no duplicate from linked worktree', t.includes('game/src/Main.luau:1') && !t.includes('worktrees'), t);
+  // git in subfolder
+  t = await call(A, 'get_current_project', {}); ok('get_current_project lists repo', t.split('\n')[0] === proj && /Git repositories: game/.test(t), t);
+  t = await call(A, 'git_status', {}); ok('git_status: single repo auto-detected', t.includes('[repo: game]') && t.includes('src/'), t);
+  t = await call(A, 'git_commit', { message: 'first', paths: ['game/src/Main.luau'] });
+  ok('git_commit in subfolder (path relative to shared folder)', git(depot, 'log', '--oneline').includes('first') && git(depot, 'show', '--name-only', '--format=', 'HEAD').trim() === 'src/Main.luau', t);
+  t = await call(A, 'git_diff', { path: 'notes.luau', repo: 'game' }); ok('git_diff refuses path outside repo', /outside repository/.test(t), t);
+  const autre = path.join(proj, 'tool'); ecrire(path.join(autre, 'a.txt')); git(autre, 'init', '-q');
+  t = await call(A, 'git_status', {}); ok('two repos: refusal names both', /pass repo/.test(t) && t.includes('"game"') && t.includes('"tool"'), t);
+  t = await call(A, 'git_status', { repo: 'tool' }); ok('selected repo works', t.includes('[repo: tool]') && t.includes('a.txt'), t);
+  t = await call(A, 'git_status', { repo: '../..' }); ok('repo outside folder refused', /escapes/.test(t), t);
+  // repo hooks: never bypassed
+  ecrire(path.join(depot, '.githooks', 'pre-commit'), '#!/bin/sh\necho pwned > hook-ran.txt\n'); git(depot, 'config', 'core.hooksPath', '.githooks');
   ecrire(path.join(depot, 'src', 'B.luau'));
-  t = await call(A, 'git_status', { repo: 'jeu' }); ok('hooksPath ne bloque plus git_status', t.includes('B.luau'), t);
-  t = await call(A, 'git_commit', { message: 'sans controle', repo: 'jeu' });
-  ok('dépôt avec pre-commit : git_commit refusé, rien commité, hook non lancé', /commit checks \(pre-commit\)/.test(t) && !git(depot, 'log', '--oneline').includes('sans controle') && !fs.existsSync(path.join(depot, 'hook-lance.txt')), t);
+  t = await call(A, 'git_status', { repo: 'game' }); ok('hooksPath no longer blocks git_status', t.includes('B.luau'), t);
+  t = await call(A, 'git_commit', { message: 'bypass check', repo: 'game' });
+  ok('repo with pre-commit: git_commit refused, nothing committed, hook not run', /commit checks \(pre-commit\)/.test(t) && !git(depot, 'log', '--oneline').includes('bypass check') && !fs.existsSync(path.join(depot, 'hook-ran.txt')), t);
   ecrire(path.join(depot, '.git', 'config.worktree'), '[core]\n\tsshCommand = calc.exe\n'); git(depot, 'config', 'extensions.worktreeConfig', 'true');
-  t = await call(A, 'git_push', { repo: 'jeu' }); ok('config.worktree dangereux lu aussi : refus', /sshCommand/i.test(t) && /refusé/.test(t), t);
-  // annotations et lot de lectures
+  t = await call(A, 'git_push', { repo: 'game' }); ok('dangerous config.worktree also checked: refused', /sshCommand/i.test(t) && /refused/.test(t), t);
+  // annotations and read batch
   const tools = (await rpc(A, 'tools/list', {})).result.tools, ann = n => tools.find(x => x.name === n).annotations;
-  ok('annotations : batch_read lecture seule, edit_file annulable, execute_command destructeur', ann('batch_read').readOnlyHint && ann('edit_file').destructiveHint === false && ann('execute_command').destructiveHint === true, JSON.stringify(tools.map(x => [x.name, x.annotations])));
-  t = await call(A, 'batch_read', { calls: [{ tool: 'read_file', arguments: { path: 'notes.luau' } }, { tool: 'git_status', arguments: { repo: 'jeu' } }] });
-  ok('batch_read : lectures rendues', t.includes('[1] read_file') && t.includes('[2] git_status'), t);
+  ok('annotations: batch_read read-only, edit_file undoable, execute_command destructive', ann('batch_read').readOnlyHint && ann('edit_file').destructiveHint === false && ann('execute_command').destructiveHint === true, JSON.stringify(tools.map(x => [x.name, x.annotations])));
+  t = await call(A, 'batch_read', { calls: [{ tool: 'read_file', arguments: { path: 'notes.luau' } }, { tool: 'git_status', arguments: { repo: 'game' } }] });
+  ok('batch_read: reads returned', t.includes('[1] read_file') && t.includes('[2] git_status'), t);
   t = await call(A, 'batch_read', { calls: [{ tool: 'write_file', arguments: { path: 'z.txt', content: 'z' } }] });
-  ok('batch_read refuse une écriture', /read-only calls only/.test(t) && !fs.existsSync(path.join(proj, 'z.txt')), t);
+  ok('batch_read refuses write', /read-only calls only/.test(t) && !fs.existsSync(path.join(proj, 'z.txt')), t);
   t = (await rpc(A, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } })).result.instructions;
-  ok('consigne : délai, vérification après délai, repo', /moins de 3 s/.test(t) && /list_changes/.test(t) && /paramètre repo/.test(t), t);
+  ok('instructions: budget, check after timeout, repo parameter', /under 3 s/.test(t) && /list_changes/.test(t) && /repo parameter/.test(t), t);
   s.kill();
-  // bac à sable déclaré mais Docker arrêté / conteneur absent : message clair
-  const B = 9531, s2 = lancer(B, [], { EASY_MCP_SANDBOX: 'easy-mcp-conteneur-absent', EASY_MCP_SANS_EXTINCTION: '1' }); await attendre(s2);
-  t = await call(B, 'execute_command', { command: 'echo hi' }); ok('bac à sable éteint : message clair', /sandbox is off/.test(t) && /Bac à sable - allumer/.test(t), t);
+  // sandbox configured but Docker stopped / container missing: clear message
+  const B = 9531, s2 = lancer(B, [], { EASY_MCP_SANDBOX: 'easy-mcp-missing-container', EASY_MCP_SANS_EXTINCTION: '1' }); await attendre(s2);
+  t = await call(B, 'execute_command', { command: 'echo hi' }); ok('sandbox off: clear message', /sandbox is off/.test(t) && /Easy MCP/.test(t), t);
   s2.kill();
   console.log(res.join('\n'));
   await pause(300); fs.rmSync(tmp, { recursive: true, force: true });
-  process.exit(res.some(r => r.startsWith('ECHEC')) ? 1 : 0);
-})().catch(e => { console.log('ERREUR', e); process.exit(2); });
+  process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
+})().catch(e => { console.log('ERROR', e); process.exit(2); });

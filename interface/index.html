@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="fr">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -10,110 +10,111 @@
 <body data-theme="neon-planetaire" data-etat="eteint" data-mcp="non">
 <div class="deco" aria-hidden="true"><i></i><i></i><i></i></div>
 <main>
-  <!-- Barre du haut : l'essentiel toujours visible -->
+  <!-- Top bar: essentials always visible -->
   <header class="barre">
     <h1>Easy MCP</h1>
-    <div class="etat" id="etat" title="Bac à sable"><span class="pastille"></span><strong id="libelle">Éteint</strong></div>
-    <p class="resume doux" id="mcp-resume">Easy MCP ne tourne pas.</p>
+    <div class="etat" id="etat" data-t-title="ui.bar.sandbox_title" title="Sandbox"><span class="pastille"></span><strong id="libelle" data-t="ui.state.eteint">Off</strong></div>
+    <p class="resume doux" id="mcp-resume" data-t="ui.bar.mcp_stopped">Easy MCP is not running.</p>
     <div class="boutons-barre">
-      <button type="button" data-action="lien">Copier le lien MCP</button>
-      <button type="button" data-action="eteindre">Éteindre</button>
-      <label class="theme"><span>Thème</span><select id="theme"></select></label>
+      <button type="button" data-action="lien" data-t="ui.btn.copy_link">Copy MCP link</button>
+      <button type="button" data-action="eteindre" data-t="ui.btn.stop">Stop</button>
+      <label class="theme"><span data-t="ui.bar.theme">Theme</span><select id="theme"></select></label>
+      <label class="theme"><span data-t="ui.bar.language">Language</span><select id="langue"></select></label>
     </div>
   </header>
 
-  <div id="connexion" class="bandeau" hidden>Connexion perdue : la fenêtre ne reçoit plus l'état. Relance le raccourci « Easy MCP ».</div>
+  <div id="connexion" class="bandeau" hidden data-t="ui.banner.disconnected">Connection lost: the window is no longer receiving status updates. Relaunch the "Easy MCP" shortcut.</div>
   <div class="alerte" id="alerte" hidden></div>
 
   <nav class="onglets" role="tablist">
-    <button type="button" role="tab" data-onglet="studio">Studio</button>
-    <button type="button" role="tab" data-onglet="seance">Séance</button>
-    <button type="button" role="tab" data-onglet="lancer">Lancer</button>
-    <button type="button" role="tab" data-onglet="reglages">Réglages</button>
+    <button type="button" role="tab" data-onglet="studio" data-t="ui.tab.studio">Studio</button>
+    <button type="button" role="tab" data-onglet="seance" data-t="ui.tab.session">Session</button>
+    <button type="button" role="tab" data-onglet="lancer" data-t="ui.tab.launch">Launch</button>
+    <button type="button" role="tab" data-onglet="reglages" data-t="ui.tab.settings">Settings</button>
   </nav>
 
-  <!-- Studio : Gemini au travail -->
+  <!-- Studio: live AI coding view -->
   <section class="panneau" data-panneau="studio">
-    <p class="sans-mcp doux vide">Easy MCP ne tourne pas : ouvre l'onglet « Lancer ».</p>
+    <p class="sans-mcp doux vide" data-t="ui.studio.no_mcp">Easy MCP is not running: open the "Launch" tab.</p>
     <div class="si-mcp zone-studio" id="zone-studio">
       <div class="outils-studio">
         <span class="etoile" aria-hidden="true">✦</span>
         <div class="direct" id="mcp-direct"></div>
-        <button type="button" id="filmer" title="Filme cette fenêtre en vidéo (Windows demande quoi partager)">⏺ Filmer</button>
-        <button type="button" id="agrandir" title="Le studio prend toute la fenêtre (Échap pour revenir)">⛶ Agrandir</button>
+        <button type="button" id="filmer" data-t="ui.studio.record" data-t-title="ui.studio.record_title" title="Record this window as video (Windows asks what to share)">⏺ Record</button>
+        <button type="button" id="agrandir" data-t="ui.studio.expand" data-t-title="ui.studio.expand_title" title="Expand Studio to fill the window (Esc to exit)">⛶ Expand</button>
       </div>
       <div class="studio" id="studio">
-        <div class="arbre" id="arbre" aria-label="Fichiers du projet"></div>
+        <div class="arbre" id="arbre" data-t-aria-label="ui.studio.tree_label" aria-label="Project files"></div>
         <div class="cadre-editeur">
-          <div class="editeur" id="editeur"><div class="onglet" id="ed-titre">Le fichier que Gemini modifie s'ouvre ici.</div><div id="ed-code"></div></div>
+          <div class="editeur" id="editeur"><div class="onglet" id="ed-titre" data-t="ui.studio.editor_idle">The file Gemini edits opens here.</div><div id="ed-code"></div></div>
           <div class="reperes" id="reperes" aria-hidden="true"></div>
         </div>
         <div class="apercu" id="apercu" hidden>
-          <div class="onglet" id="ap-titre">Aperçu</div>
-          <iframe id="ap-cadre" title="Aperçu du site" sandbox="allow-scripts allow-same-origin allow-forms"></iframe>
+          <div class="onglet" id="ap-titre" data-t="ui.studio.preview">Preview</div>
+          <iframe id="ap-cadre" data-t-title="ui.studio.preview_title" title="Site preview" sandbox="allow-scripts allow-same-origin allow-forms"></iframe>
         </div>
-        <div class="terminal" id="terminal" aria-label="Commandes de Gemini"></div>
+        <div class="terminal" id="terminal" data-t-aria-label="ui.studio.terminal_label" aria-label="Gemini commands"></div>
       </div>
     </div>
   </section>
 
-  <!-- Séance : réglages de la séance en cours et historique -->
+  <!-- Session: active session toggles and history -->
   <section class="panneau" data-panneau="seance" hidden>
-    <p class="sans-mcp doux vide">Easy MCP ne tourne pas : ouvre l'onglet « Lancer ».</p>
+    <p class="sans-mcp doux vide" data-t="ui.studio.no_mcp">Easy MCP is not running: open the "Launch" tab.</p>
     <div class="si-mcp grille-2">
       <div class="carte">
-        <h2>Séance</h2>
+        <h2 data-t="ui.session.title">Session</h2>
         <ul class="details" id="mcp-details"></ul>
-        <div class="ligne"><label for="mcp-lecture">Lecture seule</label><input type="checkbox" class="interrupteur" id="mcp-lecture" data-mcp="readOnly"><span></span><p class="aide doux">Gemini lit sans rien modifier.</p></div>
-        <div class="ligne"><label for="mcp-shell">Commandes (shell)</label><input type="checkbox" class="interrupteur" id="mcp-shell" data-mcp="disableShell" data-inverse="1"><span></span><p class="aide doux">Toujours actif dans le bac à sable (isolé).</p></div>
-        <div class="ligne"><label for="mcp-hors">Sortir du dossier</label><input type="checkbox" class="interrupteur" id="mcp-hors" data-mcp="skipJail"><span></span><p class="aide doux">Dangereux : Gemini accède à toute la machine. Valable pour cette séance seulement.</p></div>
-        <h3>Tâches en cours</h3><ul class="details" id="mcp-taches"></ul>
+        <div class="ligne"><label for="mcp-lecture" data-t="ui.session.read_only">Read-only</label><input type="checkbox" class="interrupteur" id="mcp-lecture" data-mcp="readOnly"><span></span><p class="aide doux" data-t="ui.session.read_only_help">Gemini reads without modifying anything.</p></div>
+        <div class="ligne"><label for="mcp-shell" data-t="ui.session.shell">Commands (shell)</label><input type="checkbox" class="interrupteur" id="mcp-shell" data-mcp="disableShell" data-inverse="1"><span></span><p class="aide doux" data-t="ui.session.shell_help">Always enabled inside the sandbox (isolated).</p></div>
+        <div class="ligne"><label for="mcp-hors" data-t="ui.session.skip_jail">Leave folder</label><input type="checkbox" class="interrupteur" id="mcp-hors" data-mcp="skipJail"><span></span><p class="aide doux" data-t="ui.session.skip_jail_help">Dangerous: Gemini can access the whole computer. Applies to this session only.</p></div>
+        <h3 data-t="ui.session.jobs">Running jobs</h3><ul class="details" id="mcp-taches"></ul>
       </div>
       <div class="carte">
-        <h2>Historique</h2>
-        <h3>Derniers changements de fichiers</h3><ul class="details" id="mcp-changements"></ul>
-        <h3>Derniers appels de Gemini</h3><ul class="details" id="mcp-appels"></ul>
+        <h2 data-t="ui.session.history">History</h2>
+        <h3 data-t="ui.session.changes">Recent file changes</h3><ul class="details" id="mcp-changements"></ul>
+        <h3 data-t="ui.session.calls">Recent Gemini calls</h3><ul class="details" id="mcp-appels"></ul>
       </div>
     </div>
   </section>
 
-  <!-- Lancer : choisir le dossier, allumer, actions du bac à sable -->
+  <!-- Launch: choose folder, start, sandbox actions -->
   <section class="panneau" data-panneau="lancer" hidden>
     <div class="grille-2">
       <div class="carte" id="dossier">
-        <h2>Dossier partagé avec Gemini</h2>
+        <h2 data-t="ui.launch.folder_title">Folder shared with Gemini</h2>
         <div class="ligne">
-          <label for="dos">Dossier</label>
+          <label for="dos" data-t="ui.launch.folder_label">Folder</label>
           <div class="champ-liste"><input id="dos" type="text" list="recents" autocomplete="off"><datalist id="recents"></datalist></div>
-          <button type="button" id="parcourir-dos">Parcourir…</button>
-          <p class="aide doux">Gemini ne voit que ce dossier. Le dossier de travail (premier de la liste) est le seul synchronisé avec Drive.</p>
+          <button type="button" id="parcourir-dos" data-t="ui.launch.browse">Browse…</button>
+          <p class="aide doux" data-t="ui.launch.folder_help">Gemini only sees this folder. The working folder (first in the list) is the only one synced with Drive.</p>
         </div>
         <div class="boutons">
-          <button type="button" class="principal" data-action="allumer">Allumer le bac à sable</button>
-          <button type="button" data-action="simple">Lancer Easy MCP simple</button>
+          <button type="button" class="principal" data-action="allumer" data-t="ui.launch.start_sandbox">Start sandbox</button>
+          <button type="button" data-action="simple" data-t="ui.launch.start_simple">Start Easy MCP (no sandbox)</button>
         </div>
       </div>
       <div class="carte">
-        <h2>Bac à sable</h2>
+        <h2 data-t="ui.launch.sandbox_title">Sandbox</h2>
         <ul class="details" id="details"></ul>
         <div class="boutons">
-          <button type="button" data-action="garder">Garder allumé 1 h</button>
-          <button type="button" data-action="cle">Changer la clé…</button>
-          <button type="button" data-action="journal">Journal</button>
-          <button type="button" data-action="icone">Lancer l'icône</button>
+          <button type="button" data-action="garder" data-t="ui.launch.keep_1h">Keep running 1 h</button>
+          <button type="button" data-action="cle" data-t="ui.launch.rotate_key">Rotate key…</button>
+          <button type="button" data-action="journal" data-t="ui.launch.log">Log</button>
+          <button type="button" data-action="icone" data-t="ui.launch.tray">Launch tray icon</button>
         </div>
-        <p class="aide doux" style="margin-top:10px">Les boutons grisés ne servent pas dans l'état actuel : passe la souris dessus pour savoir pourquoi.</p>
+        <p class="aide doux" style="margin-top:10px" data-t="ui.launch.disabled_hint">Greyed-out buttons are unavailable in the current state: hover over them to see why.</p>
       </div>
     </div>
   </section>
 
-  <!-- Réglages -->
+  <!-- Settings -->
   <section class="panneau" data-panneau="reglages" hidden>
     <div class="carte" id="reglages">
       <form id="formulaire" autocomplete="off"></form>
       <div class="pied">
-        <span id="sauve" class="doux" role="status">Chaque changement est enregistré tout seul.</span>
-        <button type="button" data-action="restaurer">Revenir aux réglages de l'ouverture</button>
+        <span id="sauve" class="doux" role="status" data-t="ui.settings.auto_save">Changes are saved automatically.</span>
+        <button type="button" data-action="restaurer" data-t="ui.settings.restore">Restore initial settings</button>
       </div>
     </div>
   </section>

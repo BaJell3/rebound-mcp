@@ -1,7 +1,7 @@
 @echo off
-rem durci: without a folder, upstream exposed this tool's own folder (the AI could rewrite server.js).
+rem hardened: without a folder, upstream exposed this tool's own folder (the AI could rewrite server.js).
 if "%~1"=="" (
-  echo Glisse un dossier de projet sur ce raccourci pour le partager avec Gemini.
+  echo Drop a project folder onto this shortcut to share it with Gemini.
   pause
   exit /b 1
 )

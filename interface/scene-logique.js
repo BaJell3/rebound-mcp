@@ -1,9 +1,9 @@
-// Logique du studio « Gemini en direct », sans affichage : différence de lignes, coloration du code, lignes à montrer.
-// Chargée par la page (script classique) et par node (test-scene.js).
+// Studio "Gemini Live" logic (no DOM): line diff, syntax highlighting, visible window.
+// Loaded by the page (classic script) and by Node (test-scene.js).
 (function (racine) {
-  const LCS_MAX = 250000; // shortcut: au-delà (cases n×m), le milieu changé s'affiche tout retiré puis tout ajouté ; passer à Myers si ça gêne
+  const LCS_MAX = 250000; // shortcut: above this n*m grid size, the changed middle is shown as all-removed then all-added; switch to Myers if needed
 
-  // Opérations ligne à ligne pour passer de avant à apres : { type: ' ' | '-' | '+', t, n } (n = numéro dans apres).
+  // Line-by-line operations from avant to apres: { type: ' ' | '-' | '+', t, n } (n = 1-based line number in apres).
   function diffLignes(avant, apres) {
     const a = avant === '' ? [] : avant.split('\n'), b = apres === '' ? [] : apres.split('\n');
     let debut = 0; while (debut < a.length && debut < b.length && a[debut] === b[debut]) debut++;
@@ -16,7 +16,7 @@
       let i = 0, j = 0;
       while (i < ma.length || j < mb.length) {
         if (i < ma.length && j < mb.length && ma[i] === mb[j]) { milieu.push([' ', mb[j]]); i++; j++; }
-        else if (i < ma.length && (j >= mb.length || L[(i + 1) * w + j] >= L[i * w + j + 1])) milieu.push(['-', ma[i++]]); // retraits d'abord
+        else if (i < ma.length && (j >= mb.length || L[(i + 1) * w + j] >= L[i * w + j + 1])) milieu.push(['-', ma[i++]]); // removals first
         else milieu.push(['+', mb[j++]]);
       }
     } else { for (const t of ma) milieu.push(['-', t]); for (const t of mb) milieu.push(['+', t]); }
@@ -27,7 +27,7 @@
     return ops;
   }
 
-  // Garde les lignes à moins de `autour` d'un changement ; chaque trou devient { type: '…', saute }.
+  // Keep lines within `autour` of a change; each gap becomes { type: '…', saute }.
   function fenetre(ops, autour) {
     const proche = new Uint8Array(ops.length);
     ops.forEach((o, i) => { if (o.type !== ' ') for (let k = Math.max(0, i - autour); k <= Math.min(ops.length - 1, i + autour); k++) proche[k] = 1; });
@@ -46,7 +46,7 @@
     const c = COMMENTAIRE[ext] || '//';
     return regexCache[c] ||= new RegExp(`(${c.replace(/[/]/g, '\\/')}.*$|"(?:[^"\\\\]|\\\\.)*"?|'(?:[^'\\\\]|\\\\.)*'?|\`[^\`]*\`?|\\b\\d[\\d._]*\\b|[A-Za-z_]\\w*)`, 'g');
   }
-  // HTML coloré d'une ligne ; tout texte passe par echappe (le contenu vient des fichiers de Gemini).
+  // Syntax-highlighted HTML for one line; all text goes through echappe (content comes from AI-edited files).
   function surligner(ligne, ext) {
     let out = '', i = 0;
     for (const m of ligne.matchAll(jetons(ext))) {
@@ -57,14 +57,14 @@
     return out + echappe(ligne.slice(i));
   }
 
-  // Page à montrer dans l'aperçu : le .html le moins profond, index.html d'abord ; '' s'il n'y en a pas.
+  // Entry page for site preview: shallowest .html, preferring index.html; '' if none.
   function choisirEntree(liste) {
     const pages = liste.filter(c => /\.html?$/i.test(c) && !/(^|\/)(node_modules|\.git)\//.test(c));
     const rang = c => [c.split('/').length, /(^|\/)index\.html?$/i.test(c) ? 0 : 1, c];
     pages.sort((x, y) => { const a = rang(x), b = rang(y); return a[0] - b[0] || a[1] - b[1] || a[2].localeCompare(b[2]); });
     return pages[0] || '';
   }
-  // Marques de la barre des changements : position (0 à 1) et sorte de chaque ligne changée, à partir des sortes des lignes affichées.
+  // Change markers for scrollbar: position (0 to 1) and kind of each changed line.
   const reperes = types => types.map((t, i) => ({ t, pos: i / Math.max(1, types.length) })).filter(r => r.t === '+' || r.t === '-');
 
   const api = { diffLignes, fenetre, surligner, echappe, choisirEntree, reperes };

@@ -1,9 +1,9 @@
-// Test réel du mode bac à sable : Easy MCP local (sans tunnel) avec EASY_MCP_SANDBOX vers un conteneur déjà lancé
-// par bac-a-sable/boite.ps1 (Start-Conteneurs). Usage : node test-bac-a-sable.js <conteneur> <dossier de travail>
+// Live sandbox test: local Easy MCP (no tunnel) with EASY_MCP_SANDBOX pointing to a container started
+// by bac-a-sable/boite.ps1 (Start-Conteneurs). Usage: node test-bac-a-sable.js <container> <working folder>
 const { spawn, execFileSync } = require('child_process');
 const fs = require('fs'), path = require('path');
 const [CONT, WORK] = process.argv.slice(2);
-if (!CONT || !WORK) { console.log('usage: node test-bac-a-sable.js <conteneur> <dossier>'); process.exit(2); }
+if (!CONT || !WORK) { console.log('usage: node test-bac-a-sable.js <container> <folder>'); process.exit(2); }
 const DOCKER = fs.existsSync('C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe') ? 'C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe' : 'docker';
 const PORT = 9498, TOKEN = 'c'.repeat(48);
 const srv = spawn(process.execPath, [path.join(__dirname, 'server.js'), WORK, '--port', String(PORT)], {
@@ -22,39 +22,39 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
 (async () => {
   for (let i = 0; i < 50 && !log.includes(String(PORT)); i++) await wait(100);
   await wait(300);
-  const res = []; const ok = (n, c, info = '') => res.push(`${c ? 'OK   ' : 'ECHEC'} ${n}${c ? '' : '  -> ' + info.slice(0, 300)}`);
+  const res = []; const ok = (n, c, info = '') => res.push(`${c ? 'OK   ' : 'FAIL '} ${n}${c ? '' : '  -> ' + info.slice(0, 300)}`);
   await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
   await rpc('notifications/initialized', {});
   const tools = JSON.stringify(await rpc('tools/list', {}));
-  ok('fetch_url absent de la liste', !tools.includes('"fetch_url"'), tools);
-  ok('description Linux du shell', tools.includes('Linux sandbox'), tools);
+  ok('fetch_url omitted from tool list', !tools.includes('"fetch_url"'), tools);
+  ok('Linux sandbox tool description', tools.includes('Linux sandbox'), tools);
   let r = await call('execute_command', { command: 'uname -s; id -u; pwd; echo err >&2; exit 4' });
-  ok('commande dans le conteneur (Linux, root, /travail, code 4)', /Exit code: 4/.test(r) && /Linux/.test(r) && /\/travail/.test(r) && /err/.test(r), r);
+  ok('command runs inside container (Linux, root, /travail, exit 4)', /Exit code: 4/.test(r) && /Linux/.test(r) && /\/travail/.test(r) && /err/.test(r), r);
   r = await call('execute_command', { command: 'echo "$EASY_MCP_TOKEN|$EASY_MCP_SANDBOX"' });
-  ok('jeton absent de l\'environnement de la boîte', !r.includes(TOKEN) && !r.includes(CONT) && r.includes('|'), r);
-  await call('write_file', { path: 'depuis-mcp.txt', content: 'salut' });
-  ok('fichier écrit par MCP vu dans la boîte', inBox('cat /travail/depuis-mcp.txt').includes('salut'));
-  r = await call('execute_command', { command: 'echo boite > /travail/depuis-boite.txt' });
-  ok('fichier écrit dans la boîte vu par MCP', (await call('read_file', { path: 'depuis-boite.txt' })).includes('boite'));
-  r = await call('execute_command', { command: 'sleep 40; echo trop-tard', timeout_ms: 2000 });
+  ok('token stripped from container environment', !r.includes(TOKEN) && !r.includes(CONT) && r.includes('|'), r);
+  await call('write_file', { path: 'from-mcp.txt', content: 'hello' });
+  ok('file written via MCP visible inside container', inBox('cat /travail/from-mcp.txt').includes('hello'));
+  r = await call('execute_command', { command: 'echo box > /travail/from-box.txt' });
+  ok('file written in container readable via MCP', (await call('read_file', { path: 'from-box.txt' })).includes('box'));
+  r = await call('execute_command', { command: 'sleep 40; echo too-late', timeout_ms: 2000 });
   await wait(4000);
-  ok('délai dépassé : commande tuée dans la boîte', /timed out/.test(r) && !inBox('ps -eo args').includes('sleep 40'), r + ' | ' + inBox('ps -eo args'));
+  ok('timeout kills command inside container', /timed out/.test(r) && !inBox('ps -eo args').includes('sleep 40'), r + ' | ' + inBox('ps -eo args'));
   r = await call('start_job', { command: 'while true; do date >> /tmp/j.log; sleep 1; done' });
   const job = (r.match(/job-\d+/) || [])[0];
   await wait(3000);
-  ok('tâche longue tourne', Number(inBox('wc -l < /tmp/j.log').trim()) >= 2, inBox('cat /tmp/j.log'));
+  ok('background job runs', Number(inBox('wc -l < /tmp/j.log').trim()) >= 2, inBox('cat /tmp/j.log'));
   await call('stop_job', { id: job });
   await wait(4000);
   const n1 = inBox('wc -l < /tmp/j.log').trim(); await wait(2000); const n2 = inBox('wc -l < /tmp/j.log').trim();
-  ok('stop_job arrête la tâche dans la boîte', n1 === n2, `${n1} -> ${n2}`);
-  ok('aucun zombie', !/ Z /.test(inBox('ps -eo stat,args | grep -v "ps -eo"').replace(/^/gm, ' ')), inBox('ps -eo stat,pid,args'));
+  ok('stop_job kills job inside container', n1 === n2, `${n1} -> ${n2}`);
+  ok('no zombie processes', !/ Z /.test(inBox('ps -eo stat,args | grep -v "ps -eo"').replace(/^/gm, ' ')), inBox('ps -eo stat,pid,args'));
   r = await call('execute_command', { command: 'cd /travail && git init -q depot && cd depot && echo a > a && git status --short', timeout_ms: 30000 });
-  ok('git dans la boîte', /\?\? a/.test(r), r);
+  ok('git inside container', /\?\? a/.test(r), r);
   r = await call('execute_command', { command: 'apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq jq >/dev/null 2>&1 && echo \'{"x":1}\' | jq .x', timeout_ms: 300000 });
-  ok('apt-get install dans la boîte', /Exit code: 0\\n\\n1"/.test(r), r);
-  r = await call('execute_command', { command: 'timeout 5 bash -c "</dev/tcp/host.docker.internal/9498" && echo HOTE-JOINT || echo hote-refuse' });
-  ok('hôte injoignable depuis la boîte', /hote-refuse/.test(r), r);
+  ok('apt-get install inside container', /Exit code: 0\\n\\n1"/.test(r), r);
+  r = await call('execute_command', { command: 'timeout 5 bash -c "</dev/tcp/host.docker.internal/9498" && echo HOST-OPEN || echo host-denied' });
+  ok('host unreachable from container', /host-denied/.test(r), r);
   console.log(res.join('\n'));
-  fs.rmSync(path.join(WORK, 'depuis-mcp.txt'), { force: true }); fs.rmSync(path.join(WORK, 'depuis-boite.txt'), { force: true }); fs.rmSync(path.join(WORK, 'depot'), { recursive: true, force: true });
-  srv.kill(); process.exit(res.some(x => x.startsWith('ECHEC')) ? 1 : 0);
-})().catch(e => { console.log('ERREUR', e, '\nLOG:', log); srv.kill(); process.exit(2); });
+  fs.rmSync(path.join(WORK, 'from-mcp.txt'), { force: true }); fs.rmSync(path.join(WORK, 'from-box.txt'), { force: true }); fs.rmSync(path.join(WORK, 'depot'), { recursive: true, force: true });
+  srv.kill(); process.exit(res.some(x => x.startsWith('FAIL')) ? 1 : 0);
+})().catch(e => { console.log('ERROR', e, '\nLOG:', log); srv.kill(); process.exit(2); });

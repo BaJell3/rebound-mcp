@@ -1,7 +1,7 @@
-/* Structure de la page, entièrement pilotée par des variables : themes.css donne les valeurs de chaque thème. */
+/* Page layout, driven entirely by CSS variables: themes.css defines each theme's values. */
 :root {
   --fond: #030712; --fond-image: none; --texte: #e2e8f0; --doux: #94a3b8;
-  --police: 'Segoe UI', system-ui, sans-serif; --taille: 15px; --titre-fond: none;   /* --police-titre, --titre-couleur, --btn-texte, --trait : facultatifs (repli sur --police, --texte, --carte-bord) */
+  --police: 'Segoe UI', system-ui, sans-serif; --taille: 15px; --titre-fond: none;   /* --police-titre, --titre-couleur, --btn-texte, --trait: optional (fallback to --police, --texte, --carte-bord) */
   --carte-fond: #080f20; --carte-bord: #1f2937; --carte-rayon: 14px; --carte-ombre: none; --carte-flou: 0px; --carte-marge: 18px;
   --h2-marge: 0 0 12px; --h2-pad: 0; --h2-fond: transparent; --h2-bord: none;
   --champ-fond: #030917; --champ-bord: #243044; --champ-rayon: 8px; --champ-focus: #38bdf8;
@@ -15,7 +15,7 @@ html { color-scheme: dark light; }
 body { margin: 0; background: var(--fond); background-image: var(--fond-image); background-attachment: fixed; color: var(--texte); font: var(--taille)/1.45 var(--police); min-height: 100vh; overflow-x: hidden; position: relative; }
 main { position: relative; z-index: 1; max-width: 1500px; margin: 0 auto; padding: 14px 18px 60px; }
 
-/* Barre du haut, onglets, panneaux */
+/* Top bar, tabs, panels */
 .barre { display: flex; align-items: center; gap: 10px 18px; flex-wrap: wrap; padding: 10px 14px; background: var(--carte-fond); border: 1px solid var(--carte-bord); border-radius: var(--carte-rayon); box-shadow: var(--carte-ombre); backdrop-filter: blur(var(--carte-flou)); }
 .barre h1 { font-size: 21px; margin: 0; }
 .barre .etat strong { font-size: 15px; }
@@ -81,7 +81,7 @@ h2 + .boutons { margin-top: 0; }
 [hidden] { display: none !important; }
 @media (max-width: 700px) { .ligne { grid-template-columns: 1fr; } .ligne .aide { grid-column: 1; } }
 
-/* Enregistrement automatique */
+/* Auto-save */
 .erreur-champ { grid-column: 1 / -1; margin: 4px 0 0; color: #ff6b6b; font-weight: 600; }
 .ligne.refuse input, .ligne.refuse select { outline: 2px solid #ff6b6b; }
 #sauve[data-type=erreur] { color: #ff6b6b; font-weight: 600; }
@@ -91,7 +91,7 @@ li.refuse { color: #ff6b6b; }
 #mcp-taches button { margin-left: 8px; }
 
 
-/* Gemini en direct */
+/* Gemini Live */
 .direct{display:flex;flex-wrap:wrap;gap:.5rem;min-height:4.5rem;padding:.5rem;border-radius:12px;background:linear-gradient(120deg,#6a5cff22,#00d4ff22,#ff5ca822);background-size:300% 300%;animation:fond 8s ease infinite;position:relative}
 .direct:empty::after{content:attr(data-vide);opacity:.6;margin:auto;animation:souffle 2s ease-in-out infinite}
 .agent{display:flex;flex-direction:column;align-items:center;min-width:6.5rem;max-width:11rem;padding:.4rem .6rem;border-radius:10px;background:#ffffff14;border:1px solid #ffffff30;animation:entree .45s cubic-bezier(.2,1.4,.4,1) both;overflow:hidden}
@@ -109,7 +109,7 @@ li.refuse { color: #ff6b6b; }
 @keyframes souffle{50%{opacity:.25}}
 @media (prefers-reduced-motion:reduce){.direct,.agent,.agent .ico{animation:none!important}}
 
-/* Studio : arbre vivant, code tapé en direct, terminal qui défile (couleurs de code réglables par thème : --code-*) */
+/* Studio: live file tree, live typed code, scrolling terminal (syntax colors configurable per theme: --code-*) */
 .zone-studio{position:relative}
 .outils-studio{display:flex;align-items:center;gap:8px}
 .outils-studio .direct{flex:1;min-height:3.6rem}
@@ -119,12 +119,12 @@ li.refuse { color: #ff6b6b; }
 .studio{display:grid;grid-template-columns:210px 1fr;grid-template-rows:max(300px,calc(100vh - 360px)) 170px;min-height:0;gap:8px;margin-top:10px;position:relative;border-radius:calc(var(--champ-rayon) + 4px)}
 .studio.avec-apercu{grid-template-columns:200px 1fr 1fr}
 .studio>*{min-height:0;min-width:0}
-/* Halo façon Gemini : bordure en dégradé qui tourne tant que Gemini travaille */
+/* Gemini-style halo: rotating gradient border while Gemini is working */
 @property --angle{syntax:'<angle>';inherits:false;initial-value:0deg}
 .studio::before{content:'';position:absolute;inset:-3px;border-radius:inherit;padding:3px;background:conic-gradient(from var(--angle),var(--halo-1,#6a5cff),var(--halo-2,#00d4ff),var(--halo-3,#ff5ca8),var(--halo-1,#6a5cff));-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;opacity:0;transition:opacity .5s;pointer-events:none;filter:blur(1px)}
 .travaille .studio::before{opacity:1;animation:halo 3s linear infinite}
 @keyframes halo{to{--angle:360deg}}
-/* Plein écran dans la fenêtre (pas celui de Windows) */
+/* In-window fullscreen (not OS fullscreen) */
 body.plein{overflow:hidden}
 body.plein .zone-studio{position:fixed;inset:0;z-index:20;padding:12px;background:var(--fond);background-image:var(--fond-image)}
 body.plein .studio{grid-template-rows:1fr 26vh;height:calc(100vh - 100px)}

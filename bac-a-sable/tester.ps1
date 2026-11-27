@@ -1,15 +1,15 @@
-# Test complet sans tunnel : Docker, boîte + garde, preuve d'isolement, test du relais (test-bac-a-sable.js), puis nettoyage.
+# Full sandbox test without tunnel: Docker, box + guard, isolation proof, relay test (test-bac-a-sable.js), then cleanup.
 param([switch]$GarderDocker)
 . (Join-Path $PSScriptRoot 'boite.ps1')
-# Dossier jetable : le test écrit et efface des fichiers, jamais dans le vrai dossier de travail (synchronisé avec Drive).
+# Disposable folder: test writes and deletes files, never inside the real working folder (Drive-synced).
 $Cfg.dossierTravail = Join-Path $env:TEMP 'bac-a-sable-test'
 $code = 1
 try {
   Start-MoteurDocker
   Start-Conteneurs
-  Write-Etape 'Isolement'
+  Write-Etape 'Isolation'
   Test-Isolement
-  Write-Etape 'Relais Easy MCP'
+  Write-Etape 'Easy MCP relay'
   & node (Join-Path (Split-Path $Racine) 'test-bac-a-sable.js') $Cfg.conteneurTravail $Cfg.dossierTravail
   $code = $LASTEXITCODE
 } catch { Write-Host $_.Exception.Message -ForegroundColor Red }

@@ -1,32 +1,32 @@
-﻿# Allume le bac à sable : synchro tirée, Docker, garde + travail, preuve d'isolement, Easy MCP, Funnel.
-# -Dossier : dossier partagé pour cet allumage (défaut : dossierTravail de config.json). La synchro Drive ne vaut que
-# pour le dossier de travail configuré (miroir qui efface : jamais sur un dossier de projet quelconque).
+﻿# Starts the sandbox: pull Drive sync, Docker, guard + work container, isolation check, Easy MCP, Funnel.
+# -Dossier: shared folder for this run (default: dossierTravail in config.json). Drive sync only applies
+# to the configured working folder (mirror deletes files: never run on an arbitrary project folder).
 param([switch]$SansPause, [string]$Dossier)
 . (Join-Path $PSScriptRoot 'boite.ps1')
 $echec = $false
 try {
-  if ((Get-Etat) -and (Get-NetTCPConnection -LocalPort $Cfg.port -State Listen -ErrorAction SilentlyContinue)) { Stop-AvecErreur 'le bac à sable semble déjà allumé (lance d''abord « éteindre »).' }
+  if ((Get-Etat) -and (Get-NetTCPConnection -LocalPort $Cfg.port -State Listen -ErrorAction SilentlyContinue)) { Stop-AvecErreur 'the sandbox appears to be already running (run stop first).' }
   $dossierConfig = [IO.Path]::GetFullPath($Cfg.dossierTravail).TrimEnd('\')
   if ($Dossier) {
     $d = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($Dossier)).TrimEnd('\')
-    if (-not (Test-Path -LiteralPath $d -PathType Container)) { Stop-AvecErreur "dossier introuvable : $d" }
+    if (-not (Test-Path -LiteralPath $d -PathType Container)) { Stop-AvecErreur "folder not found: $d" }
     $Cfg.dossierTravail = $d
   }
   $synchro = [IO.Path]::GetFullPath($Cfg.dossierTravail).TrimEnd('\') -eq $dossierConfig
-  Write-Etape '1/5 Synchro depuis Drive'
-  if ($synchro) { Sync-Drive 'avant' } else { Write-Host "  Dossier choisi ($($Cfg.dossierTravail)) : pas de synchro Drive (réservée au dossier de travail configuré)." -ForegroundColor Yellow }
-  Write-Etape '1 bis Outils du projet (rokit.toml, pwsh) pour /outils/bin'
-  # Échec dit en rouge sans bloquer l'allumage : la boîte marche, seuls ces outils manqueront (Gemini le verra).
+  Write-Etape '1/5 Sync from Drive'
+  if ($synchro) { Sync-Drive 'pull' } else { Write-Host "  Selected folder ($($Cfg.dossierTravail)): skipping Drive sync (reserved for configured working folder)." -ForegroundColor Yellow }
+  Write-Etape '1b Project tools (rokit.toml, pwsh) for /outils/bin'
+  # Failure prints in red without blocking startup: the box still works, only those tools will be missing.
   try { & (Join-Path $Racine 'outils-projet.ps1') -Dossier $Cfg.dossierTravail -Cible $Cfg.outils }
-  catch { Write-Host "  Outils du projet non préparés : $($_.Exception.Message)" -ForegroundColor Red }
+  catch { Write-Host "  Project tools not prepared: $($_.Exception.Message)" -ForegroundColor Red }
   Write-Etape '2/5 Docker'
   Start-MoteurDocker
-  Write-Etape '3/5 Boîte et garde réseau'
+  Write-Etape '3/5 Sandbox and network guard'
   Start-Conteneurs
-  Write-Etape '4/5 Preuve d''isolement'
+  Write-Etape '4/5 Isolation proof'
   Test-Isolement
   Write-Etape '5/5 Easy MCP + Funnel'
-  if (-not (Test-Path $Tailscale)) { Stop-AvecErreur 'Tailscale est introuvable.' }
+  if (-not (Test-Path $Tailscale)) { Stop-AvecErreur 'Tailscale not found.' }
   $env:Path = "$(Split-Path $Tailscale);$env:Path"
   $env:EASY_MCP_SANDBOX = $Cfg.conteneurTravail
   $node = (Get-Command node -ErrorAction Stop).Source
@@ -38,15 +38,15 @@ try {
     $st = & $Tailscale funnel status 2>$null | Out-String
     if ($st -match '(https://\S+\.ts\.net)' -and (Get-NetTCPConnection -LocalPort $Cfg.port -State Listen -ErrorAction SilentlyContinue)) { $lien = $Matches[1] }
   }
-  if (-not $lien) { Stop-AvecErreur 'Funnel ou Easy MCP n''a pas démarré (lance « tailscale funnel status » pour voir pourquoi).' }
+  if (-not $lien) { Stop-AvecErreur 'Funnel or Easy MCP did not start (run "tailscale funnel status" to inspect).' }
   $jeton = (Get-Content (Join-Path $HOME '.easy-mcp\token') -Raw).Trim()
   Set-Clipboard "$lien/mcp/$jeton"
-  Write-Host "`nBac à sable allumé. Lien MCP copié dans le presse-papiers (déjà collé dans Gemini si la clé n'a pas changé)." -ForegroundColor Green
-  Write-Host 'Pour tout arrêter : bouton « Éteindre » de la fenêtre « Easy MCP ».'
+  Write-Host "`nSandbox running. MCP link copied to clipboard (already active in Gemini if the key has not changed)." -ForegroundColor Green
+  Write-Host 'To stop everything: click "Stop" in the "Easy MCP" window.'
 } catch {
   $echec = $true
   Write-Host "`n$($_.Exception.Message)" -ForegroundColor Red
-  Write-Host 'Le démarrage a échoué ; lance « éteindre » pour tout nettoyer.' -ForegroundColor Red
+  Write-Host 'Startup failed; run stop to clean up.' -ForegroundColor Red
 }
-if (-not $SansPause) { Read-Host "`nEntrée pour fermer cette fenêtre" }
+if (-not $SansPause) { Read-Host "`nPress Enter to close this window" }
 if ($echec) { exit 1 }

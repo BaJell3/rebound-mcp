@@ -1,10 +1,10 @@
 {
   "themes": [
-    { "id": "neon-planetaire", "nom": "Néon planétaire" },
-    { "id": "reactif-tech", "nom": "Réactif tech" },
+    { "id": "neon-planetaire", "nom": "Planetary Neon" },
+    { "id": "reactif-tech", "nom": "Tech Reactive" },
     { "id": "unity-editor", "nom": "Unity Editor" },
-    { "id": "serendale", "nom": "Serendale noir dégradé" },
+    { "id": "serendale", "nom": "Serendale Dark Gradient" },
     { "id": "dashdark-x", "nom": "DashDark X" },
-    { "id": "bankdash", "nom": "BankDash (clair)" }
+    { "id": "bankdash", "nom": "BankDash (light)" }
   ]
 }

@@ -1,4 +1,4 @@
-# Mesure que le plafond tient : 16 boucles de calcul + 8 Go demandés dans la boîte ; attendu ≈ 400 % de processeur au plus, mémoire ≤ 6 Go.
+# Stress test: 16 busy loops + 8 GB allocated inside the box; expected <= ~400% CPU, memory <= 6 GB.
 param([switch]$GarderDocker)
 . (Join-Path $PSScriptRoot 'boite.ps1')
 try {
@@ -9,9 +9,9 @@ try {
   Start-Sleep 12
   1..10 | ForEach-Object { & $Docker stats --no-stream --format '{{.Name}} CPU={{.CPUPerc}} MEM={{.MemUsage}}' $Cfg.conteneurTravail; Start-Sleep 4 }
   $alive = & $Docker exec $Cfg.conteneurTravail sh -c 'ps -eo args | grep -c "^node -e"'
-  Write-Host "Processus gourmand encore vivant : $alive ; noyau : $(& $Docker exec $Cfg.conteneurTravail sh -c 'cat /sys/fs/cgroup/memory.events 2>/dev/null | tr ''\n'' '' ''')"
+  Write-Host "Memory-hog process still alive: $alive; kernel: $(& $Docker exec $Cfg.conteneurTravail sh -c 'cat /sys/fs/cgroup/memory.events 2>/dev/null | tr ''\n'' '' ''')"
   $oom = & $Docker inspect -f '{{.State.OOMKilled}}' $Cfg.conteneurTravail
-  Write-Host "Conteneur tué pour mémoire : $oom (le processus gourmand peut être tué seul, sans tuer la boîte)"
+  Write-Host "Container OOMKilled: $oom (the hog process can be killed alone without killing the box)"
   $nproc = & $Docker exec $Cfg.conteneurTravail nproc
-  Write-Host "nproc vu dans la boîte : $nproc"
+  Write-Host "nproc seen inside box: $nproc"
 } finally { Remove-Conteneurs }
