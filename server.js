@@ -72,6 +72,19 @@ let READ_ONLY = args.includes('--read-only') || process.env.EASY_MCP_READ_ONLY =
 let SKIP_JAIL = args.includes('--dangerously-skip-jail') || process.env.EASY_MCP_SKIP_JAIL === '1';
 let projectRoot = path.resolve(process.env.EASY_MCP_PROJECT || args.find(a => !a.startsWith('--')) || process.cwd());
 let publicUrl = (process.env.EASY_MCP_PUBLIC_URL || '').replace(/\/+$/, '');
+// durci: OAuth off by default — upstream /oauth/authorize hands a code to any
+// registered client without checking TOKEN, so anyone with the URL got access.
+// The token-in-path link (/mcp/<token>) needs no OAuth. EASY_MCP_OAUTH=1 restores it.
+const OAUTH_ENABLED = args.includes('--allow-oauth') || process.env.EASY_MCP_OAUTH === '1';
+// Sandbox mode (bac à sable): every command runs inside this Docker container
+// (`docker exec`), never on the host. The project folder is mounted there at
+// SANDBOX_DIR. Env only: a positional value would be taken for the project.
+const SANDBOX = (process.env.EASY_MCP_SANDBOX || '').trim();
+if (SANDBOX && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(SANDBOX)) { console.error('Invalid EASY_MCP_SANDBOX container name'); process.exit(1); }
+const SANDBOX_DIR = process.env.EASY_MCP_SANDBOX_DIR || '/travail';
+const DOCKER = process.env.EASY_MCP_DOCKER
+  || (process.platform === 'win32' && fs.existsSync('C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe')
+    ? 'C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe' : 'docker');
 
 // ---------------------------------------------------------------------------
 // Tunnel manager — Cloudflare quick tunnel (default) or Tailscale Funnel
@@ -84,7 +97,43 @@ function saveConfig(patch) {
   try {
     fs.mkdirSync(easyMcpHome, { recursive: true });
     fs.writeFileSync(configFile, JSON.stringify({ ...loadConfig(), ...patch }, null, 2) + '\n');
-  } catch {}
+  } catch (e) { console.error(`Réglage non enregistré (${configFile}) : ${e.message}`); }
+}
+// Interrupteurs du tableau de bord retenus d'un lancement à l'autre ; option ou variable de lancement passe devant.
+{ const c = loadConfig();
+  if (!args.includes('--enable-shell') && !process.env.EASY_MCP_ENABLE_SHELL && typeof c.disableShell === 'boolean') DISABLE_SHELL = c.disableShell;
+  if (!args.includes('--read-only') && !process.env.EASY_MCP_READ_ONLY && typeof c.readOnly === 'boolean') READ_ONLY = c.readOnly; }
+if (SANDBOX) DISABLE_SHELL = false; // commands are confined to the container
+// Gemini web abandonne un appel resté sans réponse 20 s (DEADLINE_EXCEEDED, séance du 2026-11-27) : chaque réponse part avant ce délai
+// (batch s'arrête et dit ce qui n'a pas été fait, execute_command passe en tâche de fond, les recherches s'arrêtent). Clé budgetAppelMs.
+const BUDGET_MS = Number(process.env.EASY_MCP_BUDGET_MS || loadConfig().budgetAppelMs) || 15000;
+// Consigne envoyée à la connexion (champ MCP « instructions ») : le client web n'a ni hook ni accès hors du dossier,
+// il ne connaît donc les outils de l'auteur que par elle. Registre relu à chaque connexion.
+const REGISTRE = process.env.EASY_MCP_REGISTRE || loadConfig().registre || '';
+function serverInstructions() {
+  const lines = ["Avant toute tâche, lis AGENTS.md à la racine du dossier partagé s'il existe, puis les fichiers qu'il indique.",
+    "Ton nombre d'appels d'outils par réponse est limité : regroupe-les avec batch (jusqu'à 50 appels en un, lectures en parallèle), read_files pour plusieurs fichiers, et search_files / find_files plutôt que d'ouvrir les fichiers un par un.",
+    "Lectures groupées : batch_read (lectures seules, en parallèle, sans demande de confirmation) ; écritures regroupées dans un seul batch (l'utilisateur confirme chaque écriture : une confirmation pour tout le lot).",
+    `Chaque réponse part en moins de ${Math.round(BUDGET_MS / 1000)} s : un lot trop long s'arrête et liste les appels NON faits (renvoie-les) ; une commande plus longue continue en tâche de fond (job_status).`,
+    "Si un appel a échoué par délai dépassé de ton côté, il a pu s'exécuter quand même : vérifie avec list_changes (fichiers), git_status ou list_jobs avant de le renvoyer.",
+    "Dépôt git dans un sous-dossier : paramètre repo des outils git (get_current_project liste les dépôts du dossier).",
+    "Chaque écriture, déplacement ou suppression est gardé : list_changes les liste, undo_change revient en arrière (dis-le à l'utilisateur après une erreur).",
+    "Les chemins hors de ce dossier te sont inaccessibles, sauf les dossiers prêtés en lecture seule, lus par @nom/chemin (list_directory sur « @ » les liste) : pour un outil ci-dessous, propose-le à l'utilisateur, qui le lance."];
+  if (Object.keys(LECTURE).length) lines.push('Dossiers en lecture seule : ' + Object.keys(LECTURE).map(n => '@' + n).join(', ') + '.');
+  // Copie Drive tenue par Gemini lui-même (son accès Google Drive) : relue à chaque connexion, vide = pas de consigne.
+  const drive = (process.env.EASY_MCP_DRIVE ?? loadConfig().driveGemini ?? 'IA-Projets').trim();
+  if (drive) lines.push(`Google Drive : tiens à jour, avec ton accès Drive, le dossier « ${drive}/${path.basename(projectRoot)} » à la racine du Drive de ce compte (crée-le s'il manque). À la fin de chaque tâche, recopies-y les notes d'état du projet (NEXT_SESSION.md, DECISIONS.md, notes modifiées) pour les retrouver quand ce PC est éteint. Si tu ne peux pas écrire sur Drive, dis-le à l'utilisateur.`);
+  if (!REGISTRE) return lines.join('\n');
+  try {
+    const outils = JSON.parse(fs.readFileSync(REGISTRE, 'utf8')).outils || [];
+    lines.push('', "Outils et carnets de l'auteur (s'en servir au moment dit, sans attendre qu'il le demande) :");
+    for (const o of outils.filter(o => o.type === 'carnet' || o.mots || (o.projets || []).length))
+      lines.push(`- ${o.nom} : ${o.sert_a}. Quand : ${o.quand}. Appel : ${o.appel}.`);
+  } catch (err) {
+    console.error(`Registre des outils illisible (${REGISTRE}) : ${err.message}`);
+    lines.push('', `Registre des outils illisible (${err.message}) : le dire à l'utilisateur.`);
+  }
+  return lines.join('\n');
 }
 let tunnelMode = process.env.EASY_MCP_TUNNEL || loadConfig().tunnel || 'cloudflare';
 if (!['cloudflare', 'funnel', 'none'].includes(tunnelMode)) tunnelMode = 'cloudflare';
@@ -94,9 +143,19 @@ let tunnelError = '';
 function cloudflaredPath() {
   return path.join(easyMcpHome, 'bin', process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared');
 }
+// durci: Windows — le binaire doit porter une signature Authenticode valide de Cloudflare, Inc., qu'il soit
+// déjà là ou fraîchement téléchargé ; sinon il est refusé (et un téléchargement refusé est effacé).
+function verifyCloudflared(bin) {
+  if (process.platform !== 'win32') return;  // shortcut: hors Windows pas de vérification, ajouter une empreinte SHA256 publiée si besoin
+  const lit = bin.replace(/'/g, "''");
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    `$s = Get-AuthenticodeSignature -LiteralPath '${lit}'; "$($s.Status)|$($s.SignerCertificate.Subject)"`], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  const out = (r.stdout || '').trim();
+  if (!/^Valid\|.*O="?Cloudflare, Inc\./.test(out)) throw new Error(`cloudflared refusé : signature non valide ou pas de Cloudflare (${out || r.error?.message || 'vérification impossible'}) — ${bin}`);
+}
 function ensureCloudflared() {
   const bin = cloudflaredPath();
-  if (fs.existsSync(bin)) return Promise.resolve(bin);
+  if (fs.existsSync(bin)) { try { verifyCloudflared(bin); } catch (e) { return Promise.reject(e); } return Promise.resolve(bin); }
   const base = 'https://github.com/cloudflare/cloudflared/releases/latest/download/';
   const name = process.platform === 'win32' ? 'cloudflared-windows-amd64.exe'
     : process.platform === 'darwin' ? (process.arch === 'arm64' ? 'cloudflared-darwin-arm64.tgz' : 'cloudflared-darwin-amd64.tgz')
@@ -122,6 +181,7 @@ function ensureCloudflared() {
           } else {
             fs.renameSync(tmp, bin);
           }
+          try { verifyCloudflared(bin); } catch (e) { fs.rmSync(bin, { force: true }); return reject(e); }
           if (process.platform !== 'win32') fs.chmodSync(bin, 0o755);
           resolve(bin);
         } catch (e) { reject(e); }
@@ -143,7 +203,12 @@ async function startTunnel(mode) {
   tunnelError = '';
   if (mode === 'none') { tunnelMode = 'none'; return; }
   if (mode === 'funnel') {
-    try { spawnSync('tailscale', ['funnel', '--bg', String(PORT)], { stdio: 'ignore', timeout: 20000 }); } catch {}
+    // durci: sortie gardée — Funnel pas activé sur le tailnet ou tailscale absent du PATH se disent au lieu d'un échec muet.
+    const fr = spawnSync('tailscale', ['funnel', '--bg', String(PORT)], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+    const fout = ((fr.stdout || '') + (fr.stderr || '')).trim();
+    const funnelProblem = fr.error?.code === 'ENOENT' ? 'tailscale introuvable dans le PATH de ce processus (relancer après installation de Tailscale)'
+      : fr.error?.code === 'ETIMEDOUT' ? `tailscale funnel attend une action : ${fout || 'activer Funnel sur le tailnet'}`
+      : fr.status !== 0 ? `tailscale funnel a échoué (code ${fr.status}) : ${fout}` : '';
     let dns = '';
     try {
       const st = spawnSync('tailscale', ['status', '--json'], { encoding: 'utf8', timeout: 15000 });
@@ -156,6 +221,7 @@ async function startTunnel(mode) {
       return;
     }
     tunnelMode = 'funnel';
+    if (funnelProblem) { tunnelError = funnelProblem; console.error(funnelProblem); return; }
     publicUrl = 'https://' + dns;
     console.log(`MCP link:  ${publicUrl}/mcp/${TOKEN}`);
     return;
@@ -204,11 +270,54 @@ const recentProjects = [...new Set([projectRoot, ...loadRecents()])].slice(0, 10
 
 let totalCalls = 0;
 let totalErrors = 0;
-const recentCalls = []; // { ts, tool, ok, ms }
-function recordCall(tool, ok, ms) {
+const recentCalls = []; // { ts, tool, ok, ms, cible }
+const activeCalls = new Map(); let activeSeq = 0; // appels en cours (vue en direct)
+// Fichier d'activité lu par le superviseur du bac à sable (extinction après inactivité) : réécrit à chaque appel
+// et toutes les 60 s tant qu'une tâche tourne ; écriture atomique (temporaire puis renommage).
+const activityFile = path.join(os.homedir(), '.easy-mcp', `activite-${PORT}.json`);
+let lastCallAt = null;
+function writeActivity() {
+  const running = [...jobs.values()].filter(j => j.status === 'running').length;
+  const data = JSON.stringify({ pid: process.pid, dernierAppel: lastCallAt, tachesEnCours: running, ecritLe: new Date().toISOString() });
+  try {
+    fs.mkdirSync(path.dirname(activityFile), { recursive: true });
+    fs.writeFileSync(activityFile + '.tmp', data);
+    fs.renameSync(activityFile + '.tmp', activityFile);
+  } catch (err) { console.error(`Fichier d'activité non écrit (${activityFile}) : ${err.message}`); }
+}
+setInterval(() => { if ([...jobs.values()].some(j => j.status === 'running')) writeActivity(); }, 60000).unref();
+// durci: la fenêtre « Easy MCP » (interface/serveur.ps1) pilote ce serveur à la place du tableau de bord : elle lit ici
+// le secret d'administration, rangé à côté du jeton (même protection : le profil de l'utilisateur). Effacé à l'arrêt.
+const adminFile = path.join(os.homedir(), '.easy-mcp', `admin-${PORT}.json`);
+function writeAdminFile() {
+  try { fs.writeFileSync(adminFile, JSON.stringify({ pid: process.pid, port: PORT, admin: ADMIN_SECRET }), { mode: 0o600 }); }
+  catch (err) { console.error(`Fichier d'administration non écrit (${adminFile}) : ${err.message}`); }
+}
+process.on('exit', () => { try { fs.unlinkSync(adminFile); } catch {} });   // déjà absent : rien à faire
+// Easy MCP fermé = bac à sable éteint : à la sortie (fenêtre noire fermée = SIGHUP, Ctrl+C…), lance l'extinction complète
+// détachée. Un arrêt forcé (taskkill /F, celui d'eteindre.ps1) ne passe pas ici : l'icône ou la fenêtre « Easy MCP » nettoient alors.
+process.on('exit', () => {
+  if (!SANDBOX || process.platform !== 'win32' || process.env.EASY_MCP_SANS_EXTINCTION) return;
+  const script = process.env.EASY_MCP_SCRIPT_EXTINCTION || path.join(__dirname, 'bac-a-sable', 'eteindre.ps1'); // variable : tests seulement
+  if (!fs.existsSync(script)) return;
+  // Un enfant détaché meurt quand même avec la console fermée (mesuré 2026-11-27) : Windows le crée par WMI, hors de la console.
+  // Synchrone, sous 4 s : la fermeture de la console laisse ~5 s.
+  try {
+    const cmd = `"pwsh.exe" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "${script}" -SansPause`.replace(/'/g, "''");
+    const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      `$r = Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{ CommandLine = '${cmd}' }; exit $r.ReturnValue`], { windowsHide: true, timeout: 4000 });
+    if (r.status !== 0) console.error(`Extinction du bac à sable non lancée (code ${r.status}${r.error ? ', ' + r.error.message : ''}) : l'icône ou la fenêtre Easy MCP nettoieront.`);
+  }
+  catch (err) { console.error(`Extinction du bac à sable non lancée : ${err.message}`); }
+});
+for (const s of ['SIGINT', 'SIGTERM', 'SIGBREAK', 'SIGHUP']) process.on(s, () => process.exit(0));
+
+function recordCall(tool, ok, ms, cible = '') {
+  lastCallAt = new Date().toISOString();
+  writeActivity();
   totalCalls++;
   if (!ok) totalErrors++;
-  recentCalls.unshift({ ts: new Date().toISOString(), tool, ok, ms });
+  recentCalls.unshift({ ts: new Date().toISOString(), tool, ok, ms, cible });
   if (recentCalls.length > 100) recentCalls.length = 100;
 }
 
@@ -225,15 +334,54 @@ function realpathOrAncestor(abs) {
     cur = parent;
   }
 }
+// Dossiers prêtés en lecture seule (compétences, fiches communes…) : config « lecture » { nom: chemin } ou EASY_MCP_LECTURE (JSON).
+// Gemini y accède par « @nom/chemin » ; aucun outil d'écriture ne les accepte (resolveInProject refuse « @ »).
+const LECTURE = (() => {
+  let l = {};
+  try { l = process.env.EASY_MCP_LECTURE ? JSON.parse(process.env.EASY_MCP_LECTURE) : (loadConfig().lecture || {}); }
+  catch (e) { console.error(`Dossiers en lecture illisibles : ${e.message}`); }
+  return Object.fromEntries(Object.entries(l).filter(([n, d]) => /^[\w.-]+$/.test(n) && typeof d === 'string' && fs.existsSync(d)).map(([n, d]) => [n, path.resolve(d)]));
+})();
+const SECRET_NAME = /^\.env|^\.netrc$|^\.npmrc$|^\.pypirc$|^id_(rsa|ed25519|ecdsa)|\.(pem|key|p12|pfx|kdbx)$|secret|credential|(^|[._-])tokens?(\.(json|txt)|$)|password|cookie/i;
+function resolveRead(p) {
+  const m = /^@([^/\\]*)(?:[/\\](.*))?$/.exec(String(p || ''));
+  if (!m) return resolveInProject(p);
+  if (!m[1]) throw new Error(`Dossiers en lecture : ${Object.keys(LECTURE).map(n => '@' + n).join(', ') || 'aucun'}`);
+  const root = LECTURE[m[1]];
+  if (!root) throw new Error(`Dossier en lecture inconnu : @${m[1]} (connus : ${Object.keys(LECTURE).map(n => '@' + n).join(', ') || 'aucun'})`);
+  return jailIn(root, m[2] || '.', p);
+}
 function resolveInProject(p) {
+  if (/^@/.test(String(p || ''))) throw new Error(`Read-only folder: ${p} (the @ folders can be read, never written)`);
   const abs = path.resolve(projectRoot, String(p || '.'));
-  if (SKIP_JAIL) return abs; // --dangerously-skip-jail: any path on the machine
-  const root = realpathOrAncestor(projectRoot);
+  if (SKIP_JAIL) return abs;
+  return jailIn(projectRoot, p);
+}
+function jailIn(rootDir, p, shown = p) {
+  const abs = path.resolve(rootDir, String(p || '.'));
+  p = shown;
+  // durci: Windows alternate data streams (file::$DATA) and 8.3 short names (DIR~1).
+  if (process.platform === 'win32' && (abs.slice(2).includes(':') || /[\\/][^\\/]*~\d/.test(abs))) {
+    throw new Error(`Path not allowed (stream or short name): ${p}`);
+  } // --dangerously-skip-jail: any path on the machine
+  const lecture = rootDir !== projectRoot;
+  const root = lecture ? rootDir : realpathOrAncestor(projectRoot);
   const rel = path.relative(root, abs);
   if (rel.startsWith('..') || path.isAbsolute(rel)) {
     throw new Error(`Path escapes project folder: ${p}`);
   }
   // Symlink escape: the real location must also stay inside the project.
+  if (lecture) {
+    // Fichiers de secrets jamais prêtés, même dans un dossier prêté.
+    if (rel.split(path.sep).some(seg => SECRET_NAME.test(seg))) throw new Error(`Fichier de secrets jamais prêté : ${p}`);
+    // Liens : seuls ceux posés à la racine du dossier prêté sont suivis (les compétences sont des liens vers ~/.agents/skills),
+    // et rien plus loin ne peut ressortir de leur cible.
+    const real = realpathOrAncestor(abs);
+    const first = rel ? path.join(rootDir, rel.split(path.sep)[0]) : rootDir;
+    const inside = base => { const r = path.relative(base, real); return !r.startsWith('..') && !path.isAbsolute(r); };
+    if (!inside(realpathOrAncestor(rootDir)) && !inside(realpathOrAncestor(first))) throw new Error(`Path escapes project folder (lien vers l'extérieur) : ${p}`);
+    return abs;
+  }
   const real = realpathOrAncestor(abs);
   const realRel = path.relative(root, real);
   if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
@@ -245,16 +393,127 @@ function resolveInProject(p) {
 // execution back in through git itself (config keys, hooks). Block those.
 function assertNotGitInternal(abs) {
   if (!DISABLE_SHELL) return;
-  const rel = path.relative(realpathOrAncestor(projectRoot), realpathOrAncestor(abs)).split(path.sep).join('/');
-  if (rel === '.gitmodules' || rel === '.git/config' || rel.startsWith('.git/hooks/')) {
+  // durci: case-insensitive (NTFS) and any .git segment — upstream compared
+  // exact strings, so .GIT/CONFIG or .git/commondir slipped through.
+  // Also check the lexical path: realpathOrAncestor() of a not-yet-existing
+  // file returns its parent, so upstream let a new .gitmodules through.
+  const norm = r => r.split(path.sep).join('/').toLowerCase();
+  const rels = [norm(path.relative(realpathOrAncestor(projectRoot), realpathOrAncestor(abs))), norm(path.relative(projectRoot, abs))];
+  if (rels.some(rel => { const segs = rel.split('/');
+    return rel === '.gitmodules' || rel === '.gitattributes' || segs.includes('.git') || segs.some(s => /^git~\d/.test(s)); })) {
     throw new Error('Writing git internals is blocked while the shell is disabled');
   }
 }
 function relOf(abs) {
+  for (const [n, d] of Object.entries(LECTURE)) { const r = path.relative(d, abs); if (!r.startsWith('..') && !path.isAbsolute(r) && path.relative(projectRoot, abs).startsWith('..')) return '@' + n + (r ? '/' + r.split(path.sep).join('/') : ''); }
   const r = path.relative(projectRoot, abs);
   if (r.startsWith('..') || path.isAbsolute(r)) return abs.split(path.sep).join('/');
   return r === '' ? '.' : r.split(path.sep).join('/');
 }
+
+// ---------------------------------------------------------------------------
+// Filet de sécurité : chaque écriture, déplacement ou suppression garde l'état d'avant dans
+// ~/.easy-mcp/historique/<projet>/ ; undo_change le remet. Une annulation est elle-même annulable.
+// ---------------------------------------------------------------------------
+const HIST_MAX = 1000; // shortcut: les plus anciennes copies s'effacent au-delà, passer à une limite en Mo si le disque souffre
+function histDir() { return path.join(easyMcpHome, 'historique', sha256hex(path.resolve(projectRoot).toLowerCase()).slice(0, 16)); }
+function histJournal() { return path.join(histDir(), 'journal.jsonl'); }
+function loadChanges() {
+  try { return fs.readFileSync(histJournal(), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)); }
+  catch (e) { if (e.code === 'ENOENT') return []; throw new Error(`Historique illisible (${histJournal()}) : ${e.message}`); }
+}
+function saveChanges(list) {
+  const dropped = list.length > HIST_MAX ? list.splice(0, list.length - HIST_MAX) : [];
+  for (const c of dropped) for (const s of c.steps) if (s.copy) fs.rmSync(path.join(histDir(), s.copy), { recursive: true, force: true });
+  fs.mkdirSync(histDir(), { recursive: true });
+  fs.writeFileSync(histJournal() + '.tmp', list.map(c => JSON.stringify(c)).join('\n') + '\n');
+  fs.renameSync(histJournal() + '.tmp', histJournal());
+}
+const HIST_DIR_MAX_FILES = 5000;
+// Copie l'état actuel d'un chemin (fichier, dossier ou absent) ; renvoie l'étape à rejouer pour le remettre.
+function snapshot(abs) {
+  const step = { path: relOf(abs), existed: fs.existsSync(abs), copy: null, dir: false };
+  if (!step.existed) return step;
+  step.dir = fs.statSync(abs).isDirectory();
+  if (step.dir && walkFiles(abs).length > HIST_DIR_MAX_FILES) throw new Error(`Dossier trop gros pour être gardé dans l'historique (plus de ${HIST_DIR_MAX_FILES} fichiers) : rien n'a été modifié`);
+  fs.mkdirSync(histDir(), { recursive: true });
+  step.copy = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  fs.cpSync(abs, path.join(histDir(), step.copy), { recursive: true });
+  return step;
+}
+// Garde l'état d'avant de chaque chemin, fait la modification, l'inscrit au journal. Renvoie le n° de changement.
+function withHistory(tool, absList, summary, fn) {
+  const uniques = [...new Set(absList)];
+  const steps = uniques.map(snapshot);
+  const avant = uniques.map(lireScene);
+  fn();
+  const list = loadChanges();
+  const id = (list.length ? list[list.length - 1].id : 0) + 1;
+  list.push({ id, ts: new Date().toISOString(), tool, summary, steps, undone: false });
+  saveChanges(list);
+  uniques.forEach((abs, i) => sceneEcrit(tool, abs, avant[i]));
+  return id;
+}
+
+// Scène en direct de la fenêtre Easy MCP : fichiers lus, contenu avant/après de chaque écriture, sorties de commandes.
+// Affichage local seulement (jamais renvoyé à Gemini) ; fichiers de secrets jamais montrés.
+const SCENE_MAX = 40, SCENE_TEXTE_MAX = 200 * 1024, ARBRE_MAX = 3000;
+const scene = []; let sceneSeq = 0;
+function pushScene(ev) { scene.push({ seq: ++sceneSeq, ts: new Date().toISOString(), ...ev }); if (scene.length > SCENE_MAX) scene.shift(); }
+const estSecret = rel => rel.split('/').some(s => SECRET_NAME.test(s));
+// Texte d'un fichier pour la scène ; null si absent, dossier, binaire, trop gros ou fichier de secrets.
+function texteScene(abs) {
+  if (estSecret(relOf(abs))) return null;
+  let st; try { st = fs.statSync(abs); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+  if (!st.isFile() || st.size > SCENE_TEXTE_MAX) return null;
+  const buf = fs.readFileSync(abs); return buf.includes(0) ? null : buf.toString('utf8');
+}
+// Un échec de lecture pour l'affichage ne doit pas faire échouer l'écriture de Gemini : il s'affiche dans la scène.
+function lireScene(abs) { try { return { texte: texteScene(abs) }; } catch (e) { return { texte: null, erreur: e.message }; } }
+function sceneEcrit(outil, abs, av) {
+  const ap = lireScene(abs);
+  pushScene({ type: 'ecrit', outil, chemin: relOf(abs), avant: av.texte, apres: ap.texte, existe: fs.existsSync(abs), erreur: av.erreur || ap.erreur || '' });
+}
+const SCENE_LU = new Set(['read_file', 'read_files', 'list_directory', 'find_files', 'search_files', 'get_file_info']);
+function sceneAppel(name, tool, a, texte, ok) {
+  if (tool.shell) return pushScene({ type: 'cmd', commande: String(a.command || ''), sortie: texte.slice(-4000), ok });
+  if (!SCENE_LU.has(name)) return;
+  for (const p of (Array.isArray(a.paths) ? a.paths : [a.path || '.']).slice(0, 50)) {
+    let chemin = String(p); try { chemin = relOf(resolveRead(chemin)); } catch {} // chemin refusé : affiché tel que Gemini l'a donné
+    pushScene({ type: 'lu', outil: name, chemin, ok });
+  }
+}
+function sceneData(depuis, arbre) {
+  const out = { seq: sceneSeq, evenements: scene.filter(e => e.seq > depuis),
+    apercu: apercuPort ? `http://127.0.0.1:${apercuPort}/${APERCU_SECRET}/` : '', apercuErreur };
+  if (arbre) {
+    const { files, cut } = listProjectFiles(projectRoot, Date.now() + 2000);
+    out.arbre = files.map(relOf).filter(r => !estSecret(r)).slice(0, ARBRE_MAX);
+    out.arbreCoupe = files.length > ARBRE_MAX || !!cut;
+  }
+  return out;
+}
+function restoreStep(s) {
+  const abs = resolveInProject(s.path);
+  assertNotGitInternal(abs);
+  fs.rmSync(abs, { recursive: true, force: true });
+  if (!s.existed) return;
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.cpSync(path.join(histDir(), s.copy), abs, { recursive: true });
+}
+function undoChange(id) {
+  const list = loadChanges();
+  const c = id ? list.find(x => x.id === Number(id)) : [...list].reverse().find(x => !x.undone && x.tool !== 'undo_change');
+  if (!c) throw new Error(id ? `Changement #${id} introuvable` : 'Rien à annuler');
+  if (c.undone) throw new Error(`Changement #${c.id} déjà annulé`);
+  const newId = withHistory('undo_change', c.steps.map(s => resolveInProject(s.path)), `annule #${c.id} (${c.summary})`,
+    () => { for (const s of [...c.steps].reverse()) restoreStep(s); });
+  const after = loadChanges();
+  after.find(x => x.id === c.id).undone = true;
+  saveChanges(after);
+  return `Changement #${c.id} annulé (${c.summary}) ; cette annulation est le changement #${newId}, elle-même annulable.`;
+}
+const undoHint = id => ` [changement #${id} ; undo_change pour revenir en arrière]`;
 
 // ---------------------------------------------------------------------------
 // Background jobs
@@ -267,6 +526,9 @@ const jobs = new Map(); // id -> { id, command, pid, startedAt, status, exitCode
 // alive holding its port.
 function killJob(job) {
   if (!job || !job.pid) return;
+  // Sandbox: killing the local `docker exec` client leaves the command running
+  // in the container (measured 2026-11-24) — kill its process group in there.
+  if (job.tag) killInSandbox(job.tag);
   if (process.platform === 'win32') {
     try { execFile('taskkill', ['/PID', String(job.pid), '/T', '/F'], { windowsHide: true }, () => {}); return; } catch {}
   }
@@ -274,17 +536,39 @@ function killJob(job) {
 }
 let jobSeq = 0;
 
-function shellCommand(command) {
+// durci: commands the AI runs must not inherit the access token.
+function childEnv() {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (/^EASY_MCP_/i.test(k)) delete env[k];
+  return env;
+}
+function shellCommand(command, tag) {
+  // Sandbox: argv array, no host shell. `setsid` gives the command its own
+  // process group, whose id is written to /tmp/easy-mcp/<tag> for killInSandbox.
+  // -w: `docker exec` makes the command a group leader, so setsid forks and,
+  // without -w, returns 0 at once (exit code and late output lost; measured).
+  if (SANDBOX) return { file: DOCKER, args: ['exec', '-w', SANDBOX_DIR, SANDBOX, 'setsid', '-w', 'sh', '-c',
+    `mkdir -p /tmp/easy-mcp && echo $$ > /tmp/easy-mcp/${tag} && exec sh -c "$1"`, 'sh', command] };
   return process.platform === 'win32'
     ? { file: 'cmd.exe', args: ['/d', '/s', '/c', command] }
     : { file: '/bin/sh', args: ['-c', command] };
 }
+function newTag() { return crypto.randomBytes(8).toString('hex'); }
+function killInSandbox(tag) {
+  if (!/^[0-9a-f]{16}$/.test(tag)) return;
+  const f = `/tmp/easy-mcp/${tag}`;
+  execFile(DOCKER, ['exec', SANDBOX, 'sh', '-c',
+    // dash (Debian sh) rejects `kill -- -PGID`; `kill -SIG -PGID` works (measured).
+    `[ -f ${f} ] || exit 0; g=$(cat ${f}); kill -TERM -$g 2>/dev/null; sleep 2; kill -KILL -$g 2>/dev/null; rm -f ${f}`],
+    { windowsHide: true, timeout: 15000 }, () => {});
+}
 
 function startJob(command) {
   const id = `job-${++jobSeq}`;
-  const { file, args: sargs } = shellCommand(command);
-  const child = spawn(file, sargs, { cwd: projectRoot, windowsHide: true });
-  const job = { id, command, pid: child.pid, startedAt: new Date().toISOString(), status: 'running', exitCode: null, log: '' };
+  const tag = SANDBOX ? newTag() : null;
+  const { file, args: sargs } = shellCommand(command, tag);
+  const child = spawn(file, sargs, { cwd: projectRoot, windowsHide: true, env: childEnv() });
+  const job ={ id, command, pid: child.pid, tag, startedAt: new Date().toISOString(), status: 'running', exitCode: null, log: '' };
   const push = d => { job.log += d.toString(); if (job.log.length > 200000) job.log = job.log.slice(-200000); };
   child.stdout.on('data', push);
   child.stderr.on('data', push);
@@ -300,17 +584,81 @@ function startJob(command) {
 
 const SKIP_DIRS = new Set(['node_modules', '.git', '.next', 'dist', 'build', '__pycache__']);
 
-function walkFiles(dir, out = [], depth = 0) {
+// links : suit les liens posés à la racine (dossier prêté dont les entrées sont des liens, ex. compétences).
+function walkFiles(dir, out = [], depth = 0, links = false) {
   if (depth > 12 || out.length > 5000) return out;
   let entries;
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
   for (const e of entries) {
     if (e.isDirectory() && SKIP_DIRS.has(e.name)) continue;
     const full = path.join(dir, e.name);
-    if (e.isDirectory()) walkFiles(full, out, depth + 1);
-    else if (e.isFile()) out.push(full);
+    const lien = links && depth === 0 && e.isSymbolicLink();
+    let dirLike = e.isDirectory(); if (lien) { try { dirLike = fs.statSync(full).isDirectory(); } catch { continue; } }
+    if (dirLike) walkFiles(full, out, depth + 1, links);
+    else if (e.isFile() || lien) out.push(full);
   }
   return out;
+}
+
+// Glob → expression régulière sur un chemin relatif à barres obliques : ** = n'importe quels dossiers, * = sans /, ? = un caractère.
+function globToRegExp(glob) {
+  let out = '';
+  const g = String(glob).replace(/\\/g, '/');
+  for (let i = 0; i < g.length; i++) {
+    const c = g[i];
+    if (c === '*' && g[i + 1] === '*') { out += g[i + 2] === '/' ? '(?:.*/)?' : '.*'; i += g[i + 2] === '/' ? 2 : 1; }
+    else if (c === '*') out += '[^/]*';
+    else if (c === '?') out += '[^/]';
+    else out += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp('^' + out + '$', process.platform === 'win32' ? 'i' : '');
+}
+
+// Fichiers d'un dossier pour find_files / search_files : { files, cut } (cut = pourquoi la liste est incomplète, '' sinon).
+// Dossier prêté (@nom) : parcours simple. Dossier partagé : un dépôt git est lu par `git ls-files` (son .gitignore est
+// respecté), une copie de travail liée (.git fichier, ex. .claude/worktrees/*) est un doublon sautée, et ni
+// environnement Python ni coffre Obsidian ni archive de sessions n'est parcouru.
+const SKIP_WALK = /^(\.venv.*|venv|\.obsidian|\.claude-archives)$/i;
+const LIST_MAX = 20000; // un dépôt lu par git ls-files coûte ~0,2 s à 5 000 fichiers (vrai dépôt de jeu, mesuré 2026-11-27)
+function walkReadable(base, deadline = Date.now() + BUDGET_MS) {
+  if (!relOf(base).startsWith('@')) return listProjectFiles(base, deadline);
+  const files = walkFiles(base, [], 0, Object.values(LECTURE).includes(base)).filter(f => { try { resolveRead(relOf(f)); return true; } catch { return false; } });
+  return { files, cut: files.length > LIST_MAX ? `listing stopped at ${LIST_MAX} files` : '' };
+}
+function gitFiles(dir) { // null : pas un dépôt lisible sans risque (config qui lance un programme, git absent ou en échec)
+  try { if (GIT_CONFIG_DANGER.test(gitConfigText(dir))) return null; } catch { return null; }
+  const r = spawnSync('git', ['-c', 'core.fsmonitor=false', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+    { cwd: dir, windowsHide: true, timeout: 10000, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8', env: { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(dir) } });
+  if (r.status !== 0) return null;
+  // Entrées finies par « / » : dépôts imbriqués ; dossier qui porte un fichier .git listé (copie liée dont git ne reconnaît pas
+  // le lien) : doublon ; fichiers suivis mais effacés : sautés.
+  const all = [...new Set(r.stdout.split('\0'))].filter(f => f && !f.endsWith('/') && !f.split('/').some(s => SKIP_DIRS.has(s) || SKIP_WALK.test(s)));
+  const dirs = new Set(); for (const f of all) { const s = f.split('/'); for (let k = 1; k < s.length; k++) dirs.add(s.slice(0, k).join('/')); }
+  const nested = [...dirs].filter(d => fs.existsSync(path.join(dir, d, '.git'))).map(d => d + '/');
+  return all.filter(f => !nested.some(n => f.startsWith(n))).map(f => path.join(dir, f))
+    .filter(f => { try { return fs.lstatSync(f).isFile(); } catch { return false; } });
+}
+function listProjectFiles(base, deadline) {
+  const out = []; let cut = '';
+  const walk = (dir, depth) => {
+    if (cut) return;
+    if (out.length >= LIST_MAX) { cut = `listing stopped at ${LIST_MAX} files: narrow the path`; return; }
+    if (Date.now() > deadline) { cut = 'listing stopped (time limit): narrow the path'; return; }
+    let dotgit = null; try { dotgit = fs.lstatSync(path.join(dir, '.git')); } catch {}
+    if (dotgit && dotgit.isFile() && dir !== base) return; // copie de travail liée : doublon du dépôt
+    if (dotgit && dotgit.isDirectory()) {
+      const g = gitFiles(dir);
+      if (g) { const room = LIST_MAX - out.length; out.push(...g.slice(0, room)); if (g.length > room) cut = `listing stopped at ${LIST_MAX} files: narrow the path`; return; }
+    }
+    if (depth > 12) return;
+    let entries; try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name) && !SKIP_WALK.test(e.name)) walk(path.join(dir, e.name), depth + 1); }
+      else if (e.isFile()) { if (out.length >= LIST_MAX) { cut ||= `listing stopped at ${LIST_MAX} files: narrow the path`; return; } out.push(path.join(dir, e.name)); }
+    }
+  };
+  walk(base, 0);
+  return { files: out, cut };
 }
 
 const MAX_READ_BYTES = 10 * 1024 * 1024;
@@ -322,31 +670,116 @@ function readTextFile(abs) {
   return buf.toString('utf8');
 }
 
-function runCommand(command, timeoutMs = 120000) {
+// waitUntil : passé cet instant, la commande continue comme tâche de fond et la promesse rend { job } (réponse avant le délai de Gemini).
+function runCommand(command, timeoutMs = 120000, waitUntil = Infinity) {
   return new Promise((resolve) => {
-    const { file, args: sargs } = shellCommand(command);
-    const child = spawn(file, sargs, { cwd: projectRoot, windowsHide: true });
-    let out = '';
-    const push = d => { out += d.toString(); if (out.length > 300000) out = out.slice(-300000); };
+    const tag = SANDBOX ? newTag() : null;
+    const { file, args: sargs } = shellCommand(command, tag);
+    const child = spawn(file, sargs, { cwd: projectRoot, windowsHide: true, env: childEnv() });
+    let out = '', job = null;
+    const push = d => { out += d.toString(); if (out.length > 300000) out = out.slice(-300000); if (job) job.log = out; };
     child.stdout.on('data', push);
     child.stderr.on('data', push);
-    const timer = setTimeout(() => { killJob({ pid: child.pid }); out += '\n[timed out]'; }, timeoutMs);
-    child.on('close', code => { clearTimeout(timer); resolve({ exitCode: code, output: out.trim() }); });
-    child.on('error', err => { clearTimeout(timer); resolve({ exitCode: -1, output: err.message }); });
+    const timer = setTimeout(() => { killJob({ pid: child.pid, tag }); push('\n[timed out]'); }, timeoutMs);
+    const detach = Number.isFinite(waitUntil) ? setTimeout(() => {
+      job = { id: `job-${++jobSeq}`, command, pid: child.pid, tag, startedAt: new Date().toISOString(), status: 'running', exitCode: null, log: out };
+      jobs.set(job.id, job); resolve({ job });
+    }, Math.max(0, waitUntil - Date.now())) : null;
+    child.on('close', code => { clearTimeout(timer); clearTimeout(detach); if (job) { job.status = 'exited'; job.exitCode = code; } else resolve({ exitCode: code, output: out.trim() }); });
+    child.on('error', err => { clearTimeout(timer); clearTimeout(detach); if (job) { job.status = 'error'; job.log += `\n${err.message}`; } else resolve({ exitCode: -1, output: err.message }); });
   });
 }
+// Client docker qui n'atteint pas le bac à sable (Docker Desktop arrêté, conteneur absent ou arrêté) : relevé 2026-11-27.
+const SANDBOX_OFF = /failed to connect to the docker API|error during connect|Cannot connect to the Docker daemon|Error response from daemon: (No such container|container [0-9a-f]+ is not running)/i;
+const SANDBOX_OFF_TEXT = 'The Linux sandbox is off (Docker Desktop is not running, or the sandbox container is gone). Ask the user to click the desktop shortcut « Bac à sable - allumer », then retry. File tools and git_status / git_diff keep working meanwhile.';
+const sandboxOff = (exitCode, output) => SANDBOX && exitCode !== 0 && SANDBOX_OFF.test(String(output).slice(0, 600));
 
 // git runs WITHOUT a shell (argv array), so tool input can never become a
 // command. Anti-execution flags stop git config/attributes from spawning
 // external programs (pager, fsmonitor, external diff drivers).
-function runGit(gitArgs, timeoutMs = 30000) {
-  const safeArgs = ['--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', ...gitArgs];
+// Clés de config du dépôt qui peuvent lancer un programme (ou en inclure d'autres) : git ne tourne pas sur la machine
+// tant que .git/config en contient une (l'IA a pu l'écrire depuis le bac à sable). Config globale de l'utilisateur : de confiance.
+// core.hooksPath et core.fsmonitor n'y sont pas : la ligne de commande les écrase toujours (runGitRaw, gitFiles).
+// « worktree = » (core.worktree) déplacerait l'arbre de travail hors de la prison ; extensions.worktreeConfig fait lire config.worktree, lu aussi.
+const GIT_CONFIG_DANGER = /^\s*\[\s*(filter|include|includeif)\b|sshcommand|program|command|askpass|editor|pager|textconv|helper|proxy|uploadpack|receivepack|^\s*worktree\s*=/im;
+function gitConfigText(dir) {
+  const d = path.join(dir, '.git');
+  return fs.readFileSync(path.join(d, 'config'), 'utf8') + (fs.existsSync(path.join(d, 'config.worktree')) ? '\n' + fs.readFileSync(path.join(d, 'config.worktree'), 'utf8') : '');
+}
+function assertHostGitSafe(dir = projectRoot) {
+  const dotgit = path.join(dir, '.git');
+  if (!fs.existsSync(dotgit)) throw new Error(`Pas de dépôt git dans ${relOf(dir)}`);
+  if (!fs.statSync(dotgit).isDirectory()) throw new Error('.git est un fichier (dépôt lié ailleurs) : git refusé sur la machine');
+  const m = gitConfigText(dir).match(GIT_CONFIG_DANGER);
+  if (m) throw new Error(`.git/config contient « ${m[0].trim()} », qui pourrait lancer un programme : git refusé sur la machine (à vérifier par l'utilisateur)`);
+}
+// Hooks du dépôt présents pour ces noms (core.hooksPath du dépôt, sinon .git/hooks) : git ne les lance jamais sur la machine,
+// donc un commit ou un push qu'ils vérifient est refusé plutôt que fait sans leurs contrôles.
+function repoHooks(dir, names) {
+  const m = /^\s*hookspath\s*=\s*(.+?)\s*$/im.exec(gitConfigText(dir));
+  const hooksDir = m ? path.resolve(dir, m[1].replace(/^"|"$/g, '')) : path.join(dir, '.git', 'hooks');
+  return names.filter(n => fs.existsSync(path.join(hooksDir, n)));
+}
+// Dépôts git du dossier partagé (racine et 3 niveaux ; ni .claude, où vivent les copies de travail liées, ni dossiers sautés).
+function gitRepos() {
+  const out = [];
+  const walk = (d, depth) => {
+    let es; try { es = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+    if (es.some(e => e.name === '.git' && e.isDirectory())) out.push(d);
+    if (depth < 3) for (const e of es) if (e.isDirectory() && e.name !== '.claude' && !SKIP_DIRS.has(e.name) && !SKIP_WALK.test(e.name)) walk(path.join(d, e.name), depth + 1);
+  };
+  walk(projectRoot, 0);
+  return out;
+}
+// Dossier du dépôt visé : repo donné, sinon la racine, sinon le seul dépôt trouvé ; plusieurs = refus qui les nomme.
+function repoDir(repo) {
+  if (repo) {
+    const abs = resolveInProject(repo);
+    if (!fs.existsSync(path.join(abs, '.git'))) throw new Error(`No git repository in ${repo}` + (gitRepos().length ? ` (repositories: ${gitRepos().map(relOf).join(', ')})` : ''));
+    return abs;
+  }
+  if (fs.existsSync(path.join(projectRoot, '.git'))) return projectRoot;
+  const found = gitRepos();
+  if (found.length === 1) return found[0];
+  throw new Error(found.length ? `No git repository at the project root: pass repo, one of ${found.map(f => `"${relOf(f)}"`).join(', ')}` : 'No git repository in the shared folder');
+}
+const untilDeadline = ctx => Math.max(1000, ctx.deadline - Date.now()); // lecture git arrêtée avant le délai de Gemini
+const repoNote = dir => dir === projectRoot ? '' : `[dépôt : ${relOf(dir)}]\n`;
+// Chemin donné relatif au dossier partagé (comme les autres outils) → relatif au dépôt ; hors du dépôt = refus.
+function repoRel(dir, p, allowRoot = false) {
+  if (String(p).includes('\0')) throw new Error('Invalid path');
+  const rel = path.relative(dir, resolveInProject(p)).split(path.sep).join('/');
+  if (rel === '' && allowRoot) return '.';
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel.startsWith(':')) throw new Error(`Path is outside repository ${relOf(dir)}: ${p}`);
+  return rel;
+}
+const NO_HOOKS = path.join(easyMcpHome, 'sans-hooks'); // dossier vide : aucun hook du dépôt ne tourne
+async function runGit(gitArgs, timeoutMs = 30000, { host = false, dir = projectRoot } = {}) {
+  if (SANDBOX && !host) {
+    const r = await runGitRaw(gitArgs, timeoutMs, false, dir);
+    if (r.exitCode === 0 || !SANDBOX_OFF.test(r.output)) return r;
+    try { assertHostGitSafe(dir); } catch (e) { return { exitCode: -1, output: `Bac à sable éteint (Docker arrêté) et repli impossible : ${e.message}` }; }
+    const h = await runGitRaw(gitArgs, timeoutMs, true, dir);
+    return { ...h, output: '[bac à sable éteint : git lancé sur la machine, config du dépôt vérifiée]\n' + h.output };
+  }
+  if (host) assertHostGitSafe(dir);
+  return runGitRaw(gitArgs, timeoutMs, host || !SANDBOX, dir);
+}
+function runGitRaw(gitArgs, timeoutMs, onHost, dir = projectRoot) {
+  const safeArgs = ['--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', `core.hooksPath=${NO_HOOKS}`, '-c', 'commit.gpgsign=false', ...gitArgs];
   const env = { ...process.env };
   if (!SKIP_JAIL) env.GIT_CEILING_DIRECTORIES = path.dirname(realpathOrAncestor(projectRoot));
+  // Sandbox: the AI can write .git/config and .gitattributes from its shell, so
+  // git must never run on the host (filters, hooks) — run it in the container.
+  const sub = path.relative(projectRoot, dir).split(path.sep).join('/');
+  const [gitFile, gitArgv] = !onHost
+    ? [DOCKER, ['exec', '-w', sub ? `${SANDBOX_DIR}/${sub}` : SANDBOX_DIR, SANDBOX, 'git', '-c', 'safe.directory=*', ...safeArgs]]
+    : ['git', safeArgs];
   return new Promise((resolve) => {
-    execFile('git', safeArgs, { cwd: projectRoot, shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, env }, (err, stdout, stderr) => {
+    execFile(gitFile, gitArgv, { cwd: dir, shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, env }, (err, stdout, stderr) => {
       if (err && err.code === 'ENOENT') return resolve({ exitCode: -1, output: 'git not found on this machine' });
-      resolve({ exitCode: err ? (typeof err.code === 'number' ? err.code : -1) : 0, output: ((stdout || '') + (stderr || '')).trim() });
+      const stopped = err && err.killed ? `\n[git stopped after ${Math.round(timeoutMs / 1000)} s (time limit): result incomplete, try again or narrow it]` : '';
+      resolve({ exitCode: err ? (typeof err.code === 'number' ? err.code : -1) : 0, output: (((stdout || '') + (stderr || '')).trim() + stopped).trim() });
     });
   });
 }
@@ -357,13 +790,19 @@ function isPrivateHost(hostname) {
   const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
   if (h === 'localhost' || h.endsWith('.localhost') || h === '::1' || h === '::' || h === '0.0.0.0') return true;
   if (h.includes(':')) {
-    if (h.startsWith('::ffff:')) return isPrivateHost(h.slice(7));
+    if (h.startsWith('::ffff:')) {
+      const v4 = h.slice(7);
+      const hx = v4.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/); // durci: hex form ::ffff:7f00:1
+      if (hx) { const a = parseInt(hx[1], 16), b = parseInt(hx[2], 16); return isPrivateHost(`${a >> 8}.${a & 255}.${b >> 8}.${b & 255}`); }
+      return isPrivateHost(v4);
+    }
     return h.startsWith('fe8') || h.startsWith('fe9') || h.startsWith('fea') || h.startsWith('feb') || h.startsWith('fc') || h.startsWith('fd');
   }
   const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (!m) return false;
   const [a, b] = [Number(m[1]), Number(m[2])];
-  return a === 127 || a === 10 || a === 0 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+  return a === 127 || a === 10 || a === 0 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254)
+    || (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19)) || a >= 224; // durci: CGNAT/Tailscale, benchmark, multicast
 }
 
 function fetchUrl(url, hops = 0) {
@@ -377,9 +816,15 @@ function fetchUrl(url, hops = 0) {
     dns.promises.lookup(host, { all: true }).then(addrs => {
       if (addrs.some(a => isPrivateHost(a.address))) return reject(new Error('Blocked: host resolves to a private/loopback address'));
       doFetch();
-    }).catch(() => doFetch());
+    }).catch(() => reject(new Error('DNS lookup failed'))); // durci: was fetching anyway
     function doFetch() {
-    https.get(url, { headers: { 'User-Agent': 'easy-mcp' }, timeout: 20000 }, (res) => {
+    // durci: re-check the address actually connected to (DNS rebinding).
+    const lookup = (h, o, cb) => dns.lookup(h, { ...o, all: true }, (err, list) => {
+      if (err) return cb(err);
+      if (!list.length || list.some(a => isPrivateHost(a.address))) return cb(new Error('Blocked: private address'));
+      return o && o.all ? cb(null, list) : cb(null, list[0].address, list[0].family);
+    });
+    https.get(url, { headers: { 'User-Agent': 'easy-mcp' }, timeout: 20000, lookup }, (res) => {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
         res.resume();
         return resolve(fetchUrl(new URL(res.headers.location, url).toString(), hops + 1));
@@ -393,15 +838,45 @@ function fetchUrl(url, hops = 0) {
   });
 }
 
+const BATCH_SCHEMA = { type: 'object', properties: { calls: { type: 'array', items: { type: 'object', properties: { tool: { type: 'string' }, arguments: { type: 'object' } }, required: ['tool'] } }, stop_on_error: { type: 'boolean' } }, required: ['calls'] };
+// Lot d'appels : lectures consécutives en parallèle, le reste dans l'ordre. Chaque appel repasse par callTool (gardes).
+// Plus de nouveau groupe quand il reste moins d'un cinquième du délai : les appels restants sont dits NON faits, jamais à moitié.
+async function runBatch({ calls, stop_on_error }, ctx) {
+  if (!Array.isArray(calls) || !calls.length) throw new Error('calls must be a non-empty list');
+  if (calls.length > 50) throw new Error(`Too many calls (${calls.length}, limit 50)`);
+  const deadline = ctx.deadline, out = new Array(calls.length); let stopped = '', i = 0;
+  const one = async (c, k) => {
+    const label = `===== [${k + 1}] ${c && c.tool} =====\n`;
+    if (!c || /^batch/.test(c.tool)) { out[k] = label + '[error] nested batch is not allowed'; return false; }
+    try { out[k] = label + await callTool(c.tool, c.arguments, { deadline }); return true; }
+    catch (e) { out[k] = label + `[error] ${e.message}`; return false; }
+  };
+  while (i < calls.length && !stopped) {
+    if (i > 0 && deadline - Date.now() < BUDGET_MS / 5) { stopped = 'time'; break; }
+    let j = i; // groupe de lectures consécutives, lancées ensemble
+    while (j < calls.length && calls[j] && READ_ONLY_TOOLS.has(calls[j].tool)) j++;
+    if (j === i) j = i + 1;
+    const oks = await Promise.all(calls.slice(i, j).map((c, k) => one(c, i + k)));
+    if (stop_on_error && oks.includes(false)) stopped = 'error';
+    i = j;
+  }
+  const notRun = calls.length - i;
+  const why = stopped === 'time' ? '[not run] time limit reached: nothing was done for this call, send it again' : '[skipped] an earlier call failed';
+  const head = notRun ? `Batch: calls 1-${i} done, ${i + 1}-${calls.length} NOT run (${stopped === 'time' ? 'time limit: send them again in a new batch' : 'stop_on_error'}).\n\n` : '';
+  return head + Array.from(out, (r, k) => r ?? `===== [${k + 1}] ${calls[k] && calls[k].tool} =====\n${why}`).join('\n\n');
+}
+
 const TOOLS = [
   {
     name: 'read_file',
-    description: 'Read a UTF-8 text file from the project folder. Returns line-numbered content.',
-    inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
-    run: ({ path: p }) => {
-      const abs = resolveInProject(p);
+    description: 'Read a UTF-8 text file from the project folder. Returns line-numbered content. For big files, pass offset (first line, 1-based) and limit (number of lines).',
+    inputSchema: { type: 'object', properties: { path: { type: 'string' }, offset: { type: 'number' }, limit: { type: 'number' } }, required: ['path'] },
+    run: ({ path: p, offset, limit }) => {
+      const abs = resolveRead(p);
       const lines = readTextFile(abs).split('\n');
-      return `File: ${relOf(abs)} (${lines.length} lines)\n\n` + lines.map((l, i) => `${String(i + 1).padStart(4)} | ${l}`).join('\n');
+      const start = Math.max(1, Number(offset) || 1), end = limit ? Math.min(lines.length, start + Number(limit) - 1) : lines.length;
+      const range = start > 1 || end < lines.length ? `, lines ${start}-${end}` : '';
+      return `File: ${relOf(abs)} (${lines.length} lines${range})\n\n` + lines.slice(start - 1, end).map((l, i) => `${String(start + i).padStart(4)} | ${l}`).join('\n');
     }
   },
   {
@@ -409,50 +884,138 @@ const TOOLS = [
     description: 'Read several text files at once.',
     inputSchema: { type: 'object', properties: { paths: { type: 'array', items: { type: 'string' } } }, required: ['paths'] },
     run: ({ paths }) => paths.map(p => {
-      try { return `===== ${p} =====\n${readTextFile(resolveInProject(p))}`; }
+      try { return `===== ${p} =====\n${readTextFile(resolveRead(p))}`; }
       catch (e) { return `===== ${p} =====\n[error] ${e.message}`; }
     }).join('\n\n')
   },
   {
+    name: 'batch',
+    description: 'Run several tool calls in ONE request (much faster than one call each). calls = [{tool, arguments}], up to 50, run in order; consecutive read-only calls (read_file, search_files, git_status, fetch_url…) run in parallel. One failing call does not stop the others unless stop_on_error is true. Returns each result under its number.',
+    inputSchema: BATCH_SCHEMA,
+    run: (a, ctx) => runBatch(a, ctx)
+  },
+  {
+    name: 'batch_read',
+    description: 'Same as batch, for read-only calls only (read_file, read_files, find_files, search_files, list_directory, get_file_info, git_status, git_diff, list_changes, job_status…): all run in parallel. Use it for every group of reads.',
+    inputSchema: BATCH_SCHEMA,
+    run: (a, ctx) => {
+      const bad = (Array.isArray(a.calls) ? a.calls : []).find(c => !c || !READ_ONLY_TOOLS.has(c.tool) || /^batch/.test(c.tool));
+      if (bad) throw new Error(`batch_read takes read-only calls only (${bad && bad.tool} is not): use batch for writes`);
+      return runBatch(a, ctx);
+    }
+  },
+  {
     name: 'write_file',
-    description: 'Create or overwrite a text file in the project folder.',
+    description: 'Create or overwrite a text file in the project folder. Every change is kept in history and can be reverted with undo_change.',
     inputSchema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'] },
     write: true,
     run: ({ path: p, content }) => {
       const abs = resolveInProject(p);
       assertNotGitInternal(abs);
-      fs.mkdirSync(path.dirname(abs), { recursive: true });
-      fs.writeFileSync(abs, content, 'utf8');
-      return `Wrote ${relOf(abs)} (${Buffer.byteLength(content)} bytes)`;
+      const id = withHistory('write_file', [abs], `écrit ${relOf(abs)}`, () => {
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, content, 'utf8');
+      });
+      return `Wrote ${relOf(abs)} (${Buffer.byteLength(content)} bytes)` + undoHint(id);
     }
   },
   {
     name: 'write_files',
-    description: 'Create or overwrite several text files at once.',
+    description: 'Create or overwrite several text files at once (one history entry: undo_change reverts them all).',
     inputSchema: { type: 'object', properties: { files: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'] } } }, required: ['files'] },
     write: true,
-    run: ({ files }) => files.map(f => {
-      const abs = resolveInProject(f.path);
-      assertNotGitInternal(abs);
-      fs.mkdirSync(path.dirname(abs), { recursive: true });
-      fs.writeFileSync(abs, f.content, 'utf8');
-      return `Wrote ${relOf(abs)}`;
-    }).join('\n')
+    run: ({ files }) => {
+      const abs = files.map(f => { const a = resolveInProject(f.path); assertNotGitInternal(a); return a; });
+      const id = withHistory('write_files', abs, `écrit ${files.length} fichier(s)`, () => files.forEach((f, i) => {
+        fs.mkdirSync(path.dirname(abs[i]), { recursive: true });
+        fs.writeFileSync(abs[i], f.content, 'utf8');
+      }));
+      return abs.map(a => `Wrote ${relOf(a)}`).join('\n') + undoHint(id);
+    }
   },
   {
     name: 'edit_file',
-    description: 'Replace an exact text snippet in a file. Fails if old_text is not found or not unique.',
-    inputSchema: { type: 'object', properties: { path: { type: 'string' }, old_text: { type: 'string' }, new_text: { type: 'string' } }, required: ['path', 'old_text', 'new_text'] },
+    description: 'Replace exact text snippets in a file. Either old_text/new_text, or edits: [{old_text, new_text}] applied in order, all-or-nothing. Each old_text must be found exactly once unless replace_all is true.',
+    inputSchema: { type: 'object', properties: { path: { type: 'string' }, old_text: { type: 'string' }, new_text: { type: 'string' }, replace_all: { type: 'boolean' },
+      edits: { type: 'array', items: { type: 'object', properties: { old_text: { type: 'string' }, new_text: { type: 'string' }, replace_all: { type: 'boolean' } }, required: ['old_text', 'new_text'] } } }, required: ['path'] },
     write: true,
-    run: ({ path: p, old_text, new_text }) => {
+    run: ({ path: p, old_text, new_text, replace_all, edits }) => {
       const abs = resolveInProject(p);
       assertNotGitInternal(abs);
-      const text = readTextFile(abs);
-      const first = text.indexOf(old_text);
-      if (first < 0) throw new Error('old_text not found');
-      if (text.indexOf(old_text, first + 1) >= 0) throw new Error('old_text is not unique');
-      fs.writeFileSync(abs, text.slice(0, first) + new_text + text.slice(first + old_text.length), 'utf8');
-      return `Edited ${relOf(abs)}`;
+      const list = Array.isArray(edits) && edits.length ? edits : [{ old_text, new_text, replace_all }];
+      let text = readTextFile(abs);
+      list.forEach((e, n) => {
+        const where = list.length > 1 ? ` (edit ${n + 1})` : '';
+        if (typeof e.old_text !== 'string' || e.old_text === '' || typeof e.new_text !== 'string') throw new Error(`old_text and new_text are required${where}`);
+        const first = text.indexOf(e.old_text);
+        if (first < 0) throw new Error(`old_text not found${where}; nothing was changed`);
+        if (e.replace_all) { text = text.split(e.old_text).join(e.new_text); return; }
+        if (text.indexOf(e.old_text, first + 1) >= 0) throw new Error(`old_text is not unique${where}; add context or set replace_all; nothing was changed`);
+        text = text.slice(0, first) + e.new_text + text.slice(first + e.old_text.length);
+      });
+      const id = withHistory('edit_file', [abs], `modifie ${relOf(abs)}`, () => fs.writeFileSync(abs, text, 'utf8'));
+      return `Edited ${relOf(abs)} (${list.length} edit(s))` + undoHint(id);
+    }
+  },
+  {
+    name: 'move_path',
+    description: 'Move or rename a file or folder inside the project. Refuses to overwrite an existing destination. Revertible with undo_change.',
+    inputSchema: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' } }, required: ['from', 'to'] },
+    write: true,
+    run: ({ from, to }) => {
+      const src = resolveInProject(from), dst = resolveInProject(to);
+      assertNotGitInternal(src); assertNotGitInternal(dst);
+      if (relOf(src) === '.') throw new Error('Cannot move the project folder itself');
+      if (!fs.existsSync(src)) throw new Error(`Not found: ${from}`);
+      if (fs.existsSync(dst)) throw new Error(`Destination already exists: ${to}`);
+      const id = withHistory('move_path', [src, dst], `déplace ${relOf(src)} → ${relOf(dst)}`, () => {
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.renameSync(src, dst);
+      });
+      return `Moved ${relOf(src)} → ${relOf(dst)}` + undoHint(id);
+    }
+  },
+  {
+    name: 'delete_path',
+    description: 'Delete a file or folder in the project. A copy is kept in history: undo_change brings it back.',
+    inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+    write: true,
+    run: ({ path: p }) => {
+      const abs = resolveInProject(p);
+      assertNotGitInternal(abs);
+      if (relOf(abs) === '.') throw new Error('Cannot delete the project folder itself');
+      if (!fs.existsSync(abs)) throw new Error(`Not found: ${p}`);
+      const id = withHistory('delete_path', [abs], `supprime ${relOf(abs)}`, () => fs.rmSync(abs, { recursive: true }));
+      return `Deleted ${relOf(abs)}` + undoHint(id);
+    }
+  },
+  {
+    name: 'list_changes',
+    description: 'List the latest file changes made through this server (writes, edits, moves, deletions, undos), newest first, with their numbers for undo_change.',
+    inputSchema: { type: 'object', properties: { limit: { type: 'number' } } },
+    run: ({ limit }) => {
+      const list = loadChanges().reverse().slice(0, Math.min(Number(limit) || 30, 200));
+      return list.length ? list.map(c => `#${c.id} ${c.ts} ${c.summary}${c.undone ? ' (annulé)' : ''}`).join('\n') : 'Aucun changement enregistré.';
+    }
+  },
+  {
+    name: 'undo_change',
+    description: 'Revert a change made through this server: the latest one by default, or the one numbered id (see list_changes). Restores files exactly as they were before.',
+    inputSchema: { type: 'object', properties: { id: { type: 'number' } } },
+    write: true,
+    run: ({ id }) => undoChange(id)
+  },
+  {
+    name: 'find_files',
+    description: 'Find files by name across the project (glob: * any chars except /, ** any folders, ? one char; e.g. "**/*.md", "src/**/test*"). A pattern without / also matches bare file names. Paths are relative to path. Honors each git repository\'s .gitignore; skips node_modules, .git, Python environments, linked git worktrees (.claude/worktrees).',
+    inputSchema: { type: 'object', properties: { pattern: { type: 'string' }, path: { type: 'string' } }, required: ['pattern'] },
+    run: ({ pattern, path: p }, ctx) => {
+      const base = resolveRead(p || '.');
+      const re = globToRegExp(pattern);
+      const { files, cut } = walkReadable(base, ctx.deadline);
+      const hits = files.map(f => path.relative(base, f).split(path.sep).join('/')).filter(r => re.test(r) || (!pattern.includes('/') && re.test(r.split('/').pop())));
+      const note = cut ? `\n[${cut}]` : '';
+      return (hits.length ? hits.slice(0, 500).join('\n') + (hits.length > 500 ? `\n… ${hits.length - 500} more` : '') : 'No files.') + note;
     }
   },
   {
@@ -460,7 +1023,8 @@ const TOOLS = [
     description: 'List files and folders in a project directory.',
     inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
     run: ({ path: p }) => {
-      const abs = resolveInProject(p || '.');
+      if (p === '@') return 'Dossiers en lecture seule :\n' + (Object.entries(LECTURE).map(([n, d]) => `[DIR]  @${n}/  (${d})`).join('\n') || '(aucun)');
+      const abs = resolveRead(p || '.');
       const entries = fs.readdirSync(abs, { withFileTypes: true });
       const lines = entries.map(e => {
         const full = path.join(abs, e.name);
@@ -473,20 +1037,25 @@ const TOOLS = [
   },
   {
     name: 'search_files',
-    description: 'Search file contents for a text query across the project (skips node_modules/.git and binary files).',
-    inputSchema: { type: 'object', properties: { query: { type: 'string' }, path: { type: 'string' } }, required: ['query'] },
-    run: ({ query, path: p }) => {
-      const base = resolveInProject(p || '.');
-      const files = fs.statSync(base).isDirectory() ? walkFiles(base) : [base];
+    description: 'Search file contents for a text query across the project (skips node_modules/.git and binary files). regex: true treats query as a JavaScript regular expression; ignore_case: true; glob limits files (e.g. "**/*.js").',
+    inputSchema: { type: 'object', properties: { query: { type: 'string' }, path: { type: 'string' }, regex: { type: 'boolean' }, ignore_case: { type: 'boolean' }, glob: { type: 'string' } }, required: ['query'] },
+    run: ({ query, path: p, regex, ignore_case, glob }, ctx) => {
+      const base = resolveRead(p || '.');
+      const esc = String(query).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      let re; try { re = new RegExp(regex ? query : esc, ignore_case ? 'i' : ''); } catch (e) { throw new Error(`Invalid regex: ${e.message}`); }
+      const g = glob ? globToRegExp(glob) : null;
+      let { files, cut } = fs.statSync(base).isDirectory() ? walkReadable(base, ctx.deadline) : { files: [base], cut: '' };
+      files = files.filter(f => { if (!g) return true; const r = path.relative(base, f).split(path.sep).join('/'); return g.test(r) || (!glob.includes('/') && g.test(r.split('/').pop())); });
       const hits = [];
-      for (const f of files) {
+      for (const [n, f] of files.entries()) {
+        if (hits.length >= 200) break; // plein : inutile de lire les fichiers restants
+        if (Date.now() > ctx.deadline) { cut = `search stopped (time limit) after ${n} of ${files.length} files: narrow the path or glob`; break; }
         try { if (fs.statSync(f).size > 2 * 1024 * 1024) continue; } catch { continue; }
         let text; try { text = readTextFile(f); } catch { continue; }
-        text.split('\n').forEach((line, i) => {
-          if (line.includes(query) && hits.length < 200) hits.push(`${relOf(f)}:${i + 1}: ${line.trim().slice(0, 200)}`);
-        });
+        const lines = text.split('\n');
+        for (let i = 0; i < lines.length && hits.length < 200; i++) if (re.test(lines[i])) hits.push(`${relOf(f)}:${i + 1}: ${lines[i].trim().slice(0, 200)}`);
       }
-      return hits.length ? hits.join('\n') : 'No matches.';
+      return (hits.length ? hits.join('\n') + (hits.length >= 200 ? '\n… stopped at 200 matches: narrow the query, path or glob' : '') : 'No matches.') + (cut ? `\n[${cut}]` : '');
     }
   },
   {
@@ -494,18 +1063,20 @@ const TOOLS = [
     description: 'Get size, type and timestamps for a file or folder.',
     inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
     run: ({ path: p }) => {
-      const abs = resolveInProject(p);
+      const abs = resolveRead(p);
       const st = fs.statSync(abs);
       return JSON.stringify({ path: relOf(abs), type: st.isDirectory() ? 'directory' : 'file', size: st.size, modified: st.mtime.toISOString(), created: st.birthtime.toISOString() }, null, 2);
     }
   },
   {
     name: 'execute_command',
-    description: 'Run a shell command inside the project folder (cmd on Windows, sh elsewhere). Returns exit code and output. Shell is OFF by default — if this errors, ask the user to enable Shell in the Easy MCP dashboard.',
+    description: `Run a shell command inside the project folder (cmd on Windows, sh elsewhere). Returns exit code and output; a command still running after about ${Math.round(BUDGET_MS / 1000)} s goes on as a background job (job_status). Shell is OFF by default — if this errors, ask the user to enable Shell in the Easy MCP dashboard.`,
     inputSchema: { type: 'object', properties: { command: { type: 'string' }, timeout_ms: { type: 'number' } }, required: ['command'] },
     shell: true,
-    run: async ({ command, timeout_ms }) => {
-      const r = await runCommand(command, Math.min(Number(timeout_ms) || 120000, 600000));
+    run: async ({ command, timeout_ms }, ctx) => {
+      const r = await runCommand(command, Math.min(Number(timeout_ms) || 120000, 600000), ctx.deadline);
+      if (r.job) return `Still running after ${Math.round((Date.now() - Date.parse(r.job.startedAt)) / 1000)} s: it goes on in the background as ${r.job.id} (stopped after timeout_ms). Check it with job_status ${r.job.id}.\n\nOutput so far:\n${r.job.log.trim().slice(-3000) || '(none yet)'}`;
+      if (sandboxOff(r.exitCode, r.output)) throw new Error(SANDBOX_OFF_TEXT);
       return `Exit code: ${r.exitCode}\n\n${r.output || '(no output)'}`;
     }
   },
@@ -526,7 +1097,8 @@ const TOOLS = [
     run: ({ id }) => {
       const job = jobs.get(id);
       if (!job) throw new Error(`Unknown job: ${id}`);
-      return `${job.id}: ${job.status}${job.exitCode !== null ? ` (exit ${job.exitCode})` : ''}\nCommand: ${job.command}\nStarted: ${job.startedAt}\n\n${job.log.slice(-4000) || '(no output yet)'}`;
+      const off = job.status !== 'running' && sandboxOff(job.exitCode ?? -1, job.log) ? `\n\n${SANDBOX_OFF_TEXT}` : '';
+      return `${job.id}: ${job.status}${job.exitCode !== null ? ` (exit ${job.exitCode})` : ''}\nCommand: ${job.command}\nStarted: ${job.startedAt}\n\n${job.log.slice(-4000) || '(no output yet)'}${off}`;
     }
   },
   {
@@ -551,24 +1123,52 @@ const TOOLS = [
   },
   {
     name: 'git_status',
-    description: 'Run git status in the project folder.',
-    inputSchema: { type: 'object', properties: {} },
-    run: async () => (await runGit(['status', '--short', '--branch'])).output || '(clean)'
+    description: 'Run git status. repo: subfolder holding the repository when it is not the project root (get_current_project lists them; a single one is found by itself).',
+    inputSchema: { type: 'object', properties: { repo: { type: 'string' } } },
+    run: async ({ repo }, ctx) => { const dir = repoDir(repo); return repoNote(dir) + ((await runGit(['status', '--short', '--branch'], untilDeadline(ctx), { dir })).output || '(clean)'); }
   },
   {
     name: 'git_diff',
-    description: 'Run git diff in the project folder (optionally for one path).',
-    inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
-    run: async ({ path: p }) => {
+    description: 'Run git diff (optionally for one path, relative to the project folder like the other tools). repo: as in git_status.',
+    inputSchema: { type: 'object', properties: { path: { type: 'string' }, repo: { type: 'string' } } },
+    run: async ({ path: p, repo }, ctx) => {
+      const dir = repoDir(repo);
       const args = ['diff', '--no-ext-diff', '--no-textconv'];
-      if (p) {
-        if (String(p).includes('\0')) throw new Error('Invalid path');
-        const abs = resolveInProject(p);
-        const rel = path.relative(realpathOrAncestor(projectRoot), abs).split(path.sep).join('/');
-        if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel.startsWith(':')) throw new Error(`Path escapes project folder: ${p}`);
-        args.push('--', rel);
-      }
-      return (await runGit(args)).output || '(no diff)';
+      if (p) args.push('--', repoRel(dir, p));
+      return repoNote(dir) + ((await runGit(args, untilDeadline(ctx), { dir })).output || '(no diff)');
+    }
+  },
+  {
+    name: 'git_commit',
+    description: 'Commit changes in a git repository of the project, on this computer (works even when the Linux sandbox is off). paths: files to commit, relative to the project folder (default: every change of the repo). repo: as in git_status. Repository hooks never run here: if the repo has commit checks (pre-commit, commit-msg), this is refused, commit with execute_command instead so they run. Refused if the repo config could launch a program.',
+    inputSchema: { type: 'object', properties: { message: { type: 'string' }, paths: { type: 'array', items: { type: 'string' } }, repo: { type: 'string' } }, required: ['message'] },
+    write: true,
+    run: async ({ message, paths, repo }) => {
+      if (!String(message || '').trim()) throw new Error('message is required');
+      const dir = repoDir(repo);
+      assertHostGitSafe(dir);
+      const hooks = repoHooks(dir, ['pre-commit', 'prepare-commit-msg', 'commit-msg']);
+      if (hooks.length) throw new Error(`${relOf(dir)} has its own commit checks (${hooks.join(', ')}), which never run here: commit with execute_command (git commit …) so they run, or ask the user. Nothing was committed.`);
+      const rels = Array.isArray(paths) && paths.length ? paths.map(p => repoRel(dir, p, true)) : ['.'];
+      const add = await runGit(['add', '--', ...rels], 60000, { host: true, dir });
+      if (add.exitCode !== 0) throw new Error('git add a échoué : ' + add.output);
+      const c = await runGit(['commit', '-m', String(message)], 60000, { host: true, dir });
+      if (c.exitCode !== 0) throw new Error('git commit a échoué : ' + (c.output || '(sans message)'));
+      return repoNote(dir) + c.output;
+    }
+  },
+  {
+    name: 'git_push',
+    description: 'Push the current branch to its configured remote (git push, no options), on this computer with the user\'s saved credentials. Never forces. repo: as in git_status. Refused if the repo has a pre-push check (it never runs here).',
+    inputSchema: { type: 'object', properties: { repo: { type: 'string' } } },
+    write: true,
+    run: async ({ repo }) => {
+      const dir = repoDir(repo);
+      assertHostGitSafe(dir);
+      if (repoHooks(dir, ['pre-push']).length) throw new Error(`${relOf(dir)} has a pre-push check, which never runs here: push with execute_command (git push) so it runs, or ask the user. Nothing was pushed.`);
+      const r = await runGit(['push'], 120000, { host: true, dir });
+      if (r.exitCode !== 0) throw new Error('git push a échoué : ' + r.output);
+      return repoNote(dir) + (r.output || 'Poussé.');
     }
   },
   {
@@ -579,9 +1179,9 @@ const TOOLS = [
   },
   {
     name: 'get_current_project',
-    description: 'Return the current project folder.',
+    description: 'Return the current project folder (first line) and the git repositories inside it (repo values for the git tools).',
     inputSchema: { type: 'object', properties: {} },
-    run: () => projectRoot
+    run: () => { const r = gitRepos().map(relOf); return projectRoot + (r.length ? `\nGit repositories: ${r.join(', ')}` : '\nNo git repository.'); }
   },
   {
     name: 'set_project',
@@ -602,35 +1202,49 @@ function setProject(p) {
   saveRecents();
 }
 
-const READ_ONLY_TOOLS = new Set(['read_file', 'read_files', 'list_directory', 'search_files', 'get_file_info', 'job_status', 'list_jobs', 'git_status', 'git_diff', 'fetch_url', 'get_current_project']);
+// What the AI is told in sandbox mode: a Linux box it may use freely.
+const SANDBOX_TOOL_TEXT = {
+  execute_command: `Run a shell command (sh) in your own Linux sandbox (Debian, you are root; apt-get, npm, pip, git and the Internet work; the user's computer and home network are unreachable). Working directory ${SANDBOX_DIR} = the shared project folder (also mirrored to Google Drive). Keep big caches and node_modules out of it when possible (the folder is slow for thousands of small files; /caches is a fast persistent volume). Project tools prepared by the user (rokit.toml tools, pwsh…) are in /outils/bin, already on PATH. Returns exit code and output; a command still running after about ${Math.round(BUDGET_MS / 1000)} s goes on as a background job (job_status).`,
+  start_job: 'Start a long-running background command in your Linux sandbox (server, build, watcher). Returns a job id; poll with job_status, stop with stop_job.',
+};
+const READ_ONLY_TOOLS = new Set(['read_file', 'read_files', 'list_directory', 'search_files', 'get_file_info', 'job_status', 'list_jobs', 'git_status', 'git_diff', 'fetch_url', 'get_current_project', 'find_files', 'list_changes', 'batch_read']);
+// Écritures gardées dans l'historique (undo_change les défait) : annoncées non destructrices au client.
+const UNDOABLE_TOOLS = new Set(['write_file', 'write_files', 'edit_file', 'move_path', 'delete_path', 'undo_change']);
 function toolList() {
   // The AI must not move its own jail: set_project is hidden while the folder
   // jail is on (the human switches projects in the dashboard instead).
-  return TOOLS.filter(t => SKIP_JAIL || t.name !== 'set_project').map(t => ({
+  return TOOLS.filter(t => (SKIP_JAIL || t.name !== 'set_project') && !(SANDBOX && t.name === 'fetch_url')).map(t => ({
     name: t.name,
-    description: t.description,
+    description: SANDBOX && SANDBOX_TOOL_TEXT[t.name] ? SANDBOX_TOOL_TEXT[t.name] : t.description,
     inputSchema: t.inputSchema,
     annotations: READ_ONLY_TOOLS.has(t.name)
       ? { readOnlyHint: true, destructiveHint: false, openWorldHint: t.name === 'fetch_url' }
-      : { readOnlyHint: false, destructiveHint: true, openWorldHint: false }
+      : { readOnlyHint: false, destructiveHint: !UNDOABLE_TOOLS.has(t.name), openWorldHint: false }
   }));
 }
 
-async function callTool(name, toolArgs) {
+// ctx.deadline : instant où la réponse doit être partie (délai de Gemini) ; un lot transmet le sien à ses appels.
+async function callTool(name, toolArgs, ctx = { deadline: Date.now() + BUDGET_MS }) {
   const tool = TOOLS.find(t => t.name === name);
   if (!tool) throw new Error(`Unknown tool: ${name}`);
   if (name === 'set_project' && !SKIP_JAIL) throw new Error('set_project is disabled while the folder jail is on; switch projects in the Easy MCP dashboard');
-  if (READ_ONLY && tool.write) throw new Error('Server is read-only');
+  if (SANDBOX && name === 'fetch_url') throw new Error('fetch_url is off in sandbox mode: download from inside the sandbox with execute_command (curl, wget)');
+  if (READ_ONLY && (tool.write || tool.shell)) throw new Error('Server is read-only');
   if (DISABLE_SHELL && tool.shell) throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
-  const t0 = Date.now();
+  const t0 = Date.now(), a = toolArgs || {};
+  // Cible lisible pour la vue en direct de la fenêtre (jamais le contenu écrit).
+  const cible = String(a.path || (Array.isArray(a.paths) && a.paths.join(', ')) || a.command || a.query || a.pattern || a.url || a.from || a.message || (Array.isArray(a.calls) && `${a.calls.length} appels`) || '').slice(0, 120);
+  const cle = ++activeSeq; activeCalls.set(cle, { id: cle, tool: name, cible, debut: new Date(t0).toISOString() });
   try {
-    const result = await tool.run(toolArgs || {});
-    recordCall(name, true, Date.now() - t0);
+    const result = await tool.run(a, ctx);
+    recordCall(name, true, Date.now() - t0, cible);
+    sceneAppel(name, tool, a, String(result), true);
     return String(result);
   } catch (err) {
-    recordCall(name, false, Date.now() - t0);
+    recordCall(name, false, Date.now() - t0, cible);
+    sceneAppel(name, tool, a, String(err && err.message || err), false);
     throw err;
-  }
+  } finally { activeCalls.delete(cle); }
 }
 
 // ---------------------------------------------------------------------------
@@ -646,7 +1260,8 @@ async function handleRpc(msg) {
       return reply({
         protocolVersion: params?.protocolVersion || '2025-03-26',
         capabilities: { tools: {} },
-        serverInfo: { name: 'Easy MCP', version: '2.3.1' }
+        serverInfo: { name: 'Easy MCP', version: '3.4.0' },
+        instructions: serverInstructions()
       });
     case 'notifications/initialized':
       return null;
@@ -763,6 +1378,7 @@ const PUBLIC_PATHS = new Set([
   '/oauth/token'
 ]);
 function isPublicPath(p) {
+  if (!OAUTH_ENABLED) return false;
   return PUBLIC_PATHS.has(p) || p.startsWith('/.well-known/oauth-protected-resource/');
 }
 function bearerOf(req, url) {
@@ -777,6 +1393,7 @@ function authorized(req, url) {
   if (safeEqual(given, TOKEN)) return true;
   const sid = url.searchParams.get('sessionId');
   if (sid && sseSessionTokens.has(sid) && safeEqual(given, sseSessionTokens.get(sid))) return true;
+  if (!OAUTH_ENABLED) return false;
   const rec = oauthTokens.get(sha256hex(given));
   return !!(rec && rec.type === 'access' && (!rec.exp || rec.exp > Date.now()));
 }
@@ -806,7 +1423,7 @@ function dashboardData() {
   const q = TOKEN ? `?token=${TOKEN}` : '';
   return {
     status: 'online',
-    version: '2.3.1',
+    version: '3.2.0',
     project: projectRoot,
     recentProjects,
     readOnly: READ_ONLY,
@@ -825,7 +1442,10 @@ function dashboardData() {
     tunnelError: tunnelError || null,
     mcpUrl: publicUrl ? `${publicUrl}/mcp${TOKEN ? '/' + TOKEN : ''}` : null,
     dashboardUrl: `http://127.0.0.1:${PORT}/`,
-    recentCalls
+    recentCalls,
+    activeCalls: [...activeCalls.values()],
+    // Filet de sécurité : derniers changements, pour le bouton « Annuler » de la fenêtre Easy MCP.
+    changes: (() => { try { return loadChanges().reverse().slice(0, 8).map(c => ({ id: c.id, ts: c.ts, summary: c.summary, undone: c.undone })); } catch (e) { return [{ id: 0, ts: new Date().toISOString(), summary: e.message, undone: true }]; } })()
   };
 }
 
@@ -1789,7 +2409,8 @@ const server = http.createServer(async (req, res) => {
   // Token-in-path form: /mcp/<token> (one-paste link, no '?' for strict URL fields)
   const pathTokenMatch = url.pathname.match(/^\/mcp\/([^/]+)$/);
   if (pathTokenMatch) {
-    req._pathToken = decodeURIComponent(pathTokenMatch[1]);
+    try { req._pathToken = decodeURIComponent(pathTokenMatch[1]); } // durci: bad %-escape crashed Node
+    catch { res.writeHead(400); return res.end(); }
     url.pathname = '/mcp';
   }
 
@@ -1824,7 +2445,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 401, { error: 'Unauthorized' });
       }
     } else if (!isPublicPath(url.pathname) && !authorized(req, url)) {
-      if (url.pathname === '/mcp') {
+      if (url.pathname === '/mcp' && OAUTH_ENABLED) {
         const base = publicUrl || `http://${req.headers.host || '127.0.0.1:' + PORT}`;
         res.setHeader('WWW-Authenticate', `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"`);
       }
@@ -1998,11 +2619,17 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/dashboard')) {
       // no-store: the page embeds a per-process admin secret; a cached copy
       // from a previous run would silently break every dashboard action.
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      // durci: the page embeds ADMIN_SECRET — require TOKEN (the launcher opens
+      // /?token=…) so another local process can't read it, and forbid framing.
+      if (!safeEqual(url.searchParams.get('token') || '', TOKEN)) return sendJson(res, 401, { error: 'Open the dashboard link printed by easy-mcp' });
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "frame-ancestors 'none'" });
       return res.end(DASHBOARD_HTML.replace('__EASY_MCP_ADMIN__', ADMIN_SECRET));
     }
     if (req.method === 'GET' && url.pathname === '/api/dashboard') {
       return sendJson(res, 200, dashboardData());
+    }
+    if (req.method === 'GET' && url.pathname === '/api/scene') {
+      return sendJson(res, 200, sceneData(Number(url.searchParams.get('depuis')) || 0, url.searchParams.get('arbre') === '1'));
     }
     if (req.method === 'GET' && url.pathname === '/api/status') {
       const d = dashboardData();
@@ -2010,6 +2637,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/set-project') {
       const { path: p } = JSON.parse(await readBody(req) || '{}');
+      // The container only has the original folder mounted at SANDBOX_DIR.
+      if (SANDBOX) return sendJson(res, 400, { success: false, error: 'Sandbox mode: the project folder is fixed by the start shortcut' });
       try { setProject(p); return sendJson(res, 200, { success: true, project: projectRoot }); }
       catch (err) { return sendJson(res, 400, { success: false, error: err.message }); }
     }
@@ -2018,6 +2647,7 @@ const server = http.createServer(async (req, res) => {
       req.on('close', () => { if (!res.writableEnded) ac.abort(); });
       const result = await pickFolderNative({ signal: ac.signal });
       if (result.status === 'ok') {
+        if (SANDBOX) return sendJson(res, 400, { success: false, error: 'Sandbox mode: the project folder is fixed by the start shortcut' });
         try { setProject(result.path); return sendJson(res, 200, { success: true, status: 'ok', project: projectRoot }); }
         catch (err) { return sendJson(res, 400, { success: false, status: 'error', error: err.message }); }
       }
@@ -2046,8 +2676,14 @@ const server = http.createServer(async (req, res) => {
       const body = JSON.parse(await readBody(req) || '{}');
       if (typeof body.readOnly === 'boolean') READ_ONLY = body.readOnly;
       if (typeof body.disableShell === 'boolean') DISABLE_SHELL = body.disableShell;
-      if (typeof body.skipJail === 'boolean') SKIP_JAIL = body.skipJail;
+      if (typeof body.skipJail === 'boolean') SKIP_JAIL = body.skipJail;   // jamais retenu : sortir du dossier reste un choix de la séance
+      saveConfig({ readOnly: READ_ONLY, ...(SANDBOX ? {} : { disableShell: DISABLE_SHELL }) });
       return sendJson(res, 200, { success: true, readOnly: READ_ONLY, disableShell: DISABLE_SHELL, skipJail: SKIP_JAIL });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/undo') {
+      const { id } = JSON.parse(await readBody(req) || '{}');
+      try { return sendJson(res, 200, { success: true, message: undoChange(id) }); }
+      catch (err) { return sendJson(res, 200, { success: false, error: err.message }); }
     }
     if (req.method === 'POST' && url.pathname === '/api/stop-job') {
       const { id } = JSON.parse(await readBody(req) || '{}');
@@ -2161,6 +2797,34 @@ server.on('error', (err) => {
 });
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`Easy MCP server on http://127.0.0.1:${PORT} — project: ${projectRoot}`);
+  writeActivity();
+  writeAdminFile();
   startTunnel(tunnelMode).catch(err => { tunnelError = err.message; });
   if (SKIP_JAIL) console.log('WARNING: --dangerously-skip-jail is ON. The AI can access the whole machine.');
+  apercuServer.listen(0, '127.0.0.1', () => { apercuPort = apercuServer.address().port; });
 });
+
+// Aperçu du site pour la fenêtre Easy MCP : serveur à part, local seulement, jamais derrière le tunnel ; autre origine
+// que la fenêtre (le code du projet n'y touche pas), adresse secrète, toujours enfermé dans le dossier, jamais .git ni secrets.
+const APERCU_SECRET = crypto.randomBytes(16).toString('hex');
+let apercuPort = 0, apercuErreur = '';
+const MIME_APERCU = { '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+  '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.wasm': 'application/wasm', '.txt': 'text/plain; charset=utf-8', '.mp4': 'video/mp4', '.mp3': 'audio/mpeg' };
+function cheminApercu(rel) {
+  let abs = jailIn(projectRoot, rel || '.');
+  if (estSecret(relOf(abs)) || relOf(abs).split('/').some(s => s.toLowerCase() === '.git')) throw new Error('refusé');
+  if (fs.statSync(abs).isDirectory()) abs = path.join(abs, 'index.html');
+  return abs;
+}
+const apercuServer = http.createServer((req, res) => {
+  const u = new URL(req.url, 'http://127.0.0.1'), pre = `/${APERCU_SECRET}/`, refus = () => { res.writeHead(404); res.end(); };
+  if (req.method !== 'GET' || req.headers.host !== `127.0.0.1:${apercuPort}` || !u.pathname.startsWith(pre)) return refus(); // Host : contre le rebinding DNS
+  let abs; try { abs = cheminApercu(decodeURIComponent(u.pathname.slice(pre.length))); } catch { return refus(); }
+  fs.readFile(abs, (err, buf) => {
+    if (err) return refus();
+    res.writeHead(200, { 'Content-Type': MIME_APERCU[path.extname(abs).toLowerCase()] || 'application/octet-stream', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+    res.end(buf);
+  });
+});
+apercuServer.on('error', e => { apercuErreur = `Aperçu indisponible : ${e.message}`; });

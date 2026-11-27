@@ -84,7 +84,9 @@ const TUNNEL_MODE = NO_TUNNEL ? 'none' : args.includes('--funnel') ? 'funnel' : 
 const NO_OPEN = args.includes('--no-open');
 const projectArg = args.find(a => !a.startsWith('--') && a !== argValue('--port', '') && a !== argValue('--token', ''));
 const SKIP_JAIL = args.includes('--dangerously-skip-jail');
-const projectDir = path.resolve(projectArg || (SKIP_JAIL ? path.parse(process.cwd()).root : process.cwd()));
+// Sans dossier (ou dossier vide), on refuse : partager le dossier courant par défaut a exposé tout un coffre (2026-11-27).
+if (!SKIP_JAIL && !(projectArg && projectArg.trim())) { console.error('Easy MCP : indique le dossier à partager (glisse-le sur le raccourci ou choisis-le dans la fenêtre).'); process.exit(2); }
+const projectDir = path.resolve(projectArg || path.parse(process.cwd()).root);
 
 function openBrowser(url) {
   const cmd = process.platform === 'win32' ? 'cmd' : process.platform === 'darwin' ? 'open' : 'xdg-open';
@@ -105,16 +107,28 @@ function findFreePort(start) {
 }
 
 function killOldInstances() {
-  // One Easy MCP at a time: stop any previous server/tunnel from an older run.
+  // durci (win32): one instance PER PROJECT, not one in total. Relaunching a
+  // folder replaces its own old server; other folders keep running and
+  // findFreePort() gives the new one the next port. Orphan tunnels (parent
+  // server gone) are cleaned up. shortcut: non-Windows keeps upstream's kill-all.
   try {
     if (process.platform === 'win32') {
+      // Node quotes an argument only when it has spaces: match both forms.
+      const proj = projectDir.toLowerCase().replace(/'/g, "''");
+      // Match this install's own server.js path, not the folder name "easy-mcp"
+      // (a copy unpacked elsewhere never replaced its old instances; seen 2026-11-24).
+      const srvPath = path.join(__dirname, 'server.js').toLowerCase().replace(/'/g, "''");
       const ps = [
-        "Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'node.exe' -and $_.CommandLine -like '*easy-mcp*server.js*') -or ($_.Name -eq 'cloudflared.exe' -and $_.CommandLine -like '*.easy-mcp*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
-        `Get-NetTCPConnection -LocalPort ${PORT} -State Listen -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue; if ($p -and $p.ProcessName -eq 'node') { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }`,
+        `$p = '${proj}'`,
+        `$s = '${srvPath}'`,
+        `Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -and $_.CommandLine.ToLower().Contains($s) -and ($c = $_.CommandLine.ToLower() + ' ') -and ($c.Contains('"' + $p + '"') -or $c.Contains(' ' + $p + ' ')) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+        `Start-Sleep -Milliseconds 300; $alive = (Get-Process).Id`,
+        `Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'cloudflared.exe' -and $_.CommandLine -like '*.easy-mcp*' -and ($alive -notcontains $_.ParentProcessId) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
       ].join('; ');
       spawnSync('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true });
     } else {
-      spawnSync('pkill', ['-f', '^node .*easy-mcp.*server\\.js']);
+      // Same fix as Windows: this install's server.js path, whatever the folder name.
+      spawnSync('pkill', ['-f', path.join(__dirname, 'server.js').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')]);
       spawnSync('pkill', ['-f', 'cloudflared.*\\.easy-mcp']);
       // Kill a node process still listening on our port (relative-path launches).
       const out = spawnSync('ss', ['-tlnp'], { encoding: 'utf8' }).stdout || '';
@@ -140,7 +154,8 @@ async function main() {
     process.exit(1);
   }
 
-  const serverArgs = [path.join(__dirname, 'server.js')];
+  // durci: project path on the command line so killOldInstances() can find it.
+  const serverArgs = [path.join(__dirname, 'server.js'), projectDir];
   if (args.includes('--read-only')) serverArgs.push('--read-only');
   if (args.includes('--enable-shell')) serverArgs.push('--enable-shell');
   if (args.includes('--disable-shell')) serverArgs.push('--disable-shell');

@@ -1,0 +1,151 @@
+BAC À SABLE GEMINI
+==================
+
+Ce que c'est
+------------
+Gemini (gemini.google.com) reçoit une « boîte » Linux sur ton PC où il travaille seul :
+il lance des commandes, installe des outils, écrit et teste du code, pendant que tu lui parles.
+La boîte joint Internet, mais PAS ton PC, ni ton réseau local, ni tes autres appareils
+(c'est vérifié à chaque allumage ; sinon elle refuse de démarrer).
+
+Il te faut
+----------
+- Windows 10 (version 22H2) ou Windows 11, 64 bits, 12 Go de mémoire ou plus, 15 Go libres sur C:
+- la virtualisation activée (c'est le cas sur presque tous les PC récents)
+- un compte Google personnel pour Gemini (de préférence un compte secondaire), qui a le droit
+  d'ajouter un connecteur : voir « Avant tout » ci-dessous
+- un compte Tailscale gratuit (créé pendant l'installation, avec Google ou Microsoft)
+Aucun abonnement payant n'est nécessaire (Gemini gratuit, Tailscale gratuit, Docker gratuit pour un particulier).
+
+Avant tout : vérifier que Gemini accepte les connecteurs (5 minutes)
+--------------------------------------------------------------------
+Google ne propose « ajouter une application personnalisée » (le connecteur) qu'à un compte :
+personnel (pas un compte d'école ou de travail), de 18 ans ou plus, réglé en anglais, avec
+l'activité Gemini activée. D'après l'aide de Google (novembre 2026), c'est aussi réservé aux
+États-Unis : en Europe, l'option peut ne pas apparaître. Vérifie AVANT d'installer :
+1. Langue du compte en anglais : https://myaccount.google.com/language → « English ».
+2. Activité Gemini activée : https://myactivity.google.com/product/gemini → « Turn on » si elle est coupée.
+3. Ouvre https://gemini.google.com, connecté avec CE compte → roue « Settings » (en bas à gauche)
+   → « Connected apps » (ou « Apps »). Tu dois voir un bouton du genre « Add custom app » /
+   « Add connector ». Lien direct possible : https://gemini.google.com/customize/connectors
+Si ce bouton n'existe pas sur ton compte, ne va pas plus loin : le reste ne servirait à rien.
+L'installateur te pose cette question au début.
+
+Installer
+---------
+1. Décompresse ce dossier où tu veux (clic droit sur le .zip → Extraire tout).
+2. Double-clique INSTALLER.cmd.
+   Si Windows affiche « Windows a protégé votre ordinateur » : « Informations complémentaires » → « Exécuter quand même ».
+3. Suis les instructions à l'écran. Les moments où tu dois agir sont en violet : « >>> À TOI ».
+   Tu peux t'arrêter à tout moment : relance INSTALLER.cmd, il reprend là où il en était.
+
+Les comptes et sites extérieurs, pas à pas
+------------------------------------------
+L'installateur ouvre chaque page au bon moment ; voici ce que tu y fais.
+
+A. Docker Desktop (étape 5)
+   - Fenêtre « Docker Subscription Service Agreement » : « Accept ».
+   - Il propose de se connecter : « Skip » (ou « Continue without signing in »). Aucun compte Docker n'est utile.
+   - Questionnaire « role / usage » : « Skip ».
+   - S'il demande de redémarrer ou de fermer la session : fais-le, puis relance INSTALLER.cmd.
+
+B. Tailscale (étape 7) — l'adresse Internet sécurisée que Gemini appelle
+   1. Une page « Log in to Tailscale » s'ouvre : choisis « Sign in with Google » (ou Microsoft, GitHub, Apple).
+      C'est ce qui crée ton compte gratuit (offre « Personal »). Un questionnaire peut suivre : réponds
+      ce que tu veux ou passe-le.
+   2. Page « Connect device » / « Authorize » : clique « Connect » pour autoriser ce PC.
+   3. Ensuite l'installateur active « Funnel » (ce qui rend le lien joignable depuis Internet). La première
+      fois, une deuxième page Tailscale s'ouvre : clique le bouton qui active Funnel (il active aussi
+      « HTTPS certificates » si besoin), puis reviens à l'installateur et appuie sur Entrée.
+   ⚠️ La toute première fois, le lien en « .ts.net » peut mettre jusqu'à 10 minutes à répondre
+      (le temps que son nom se propage) : si Gemini dit qu'il ne joint pas le serveur, attends et réessaie.
+   ⚠️ Le lien contient une clé secrète : ne le partage avec personne, ne le colle que dans Gemini.
+
+C. Gemini (étape 10) — brancher le connecteur
+   1. La page des connecteurs s'ouvre (vérifie en haut à droite que c'est le bon compte Google).
+      Sinon : gemini.google.com → « Settings » → « Connected apps ».
+   2. « Add custom app » (ou « Add connector ») :
+      - Name : Easy MCP
+      - URL (ou « Server URL ») : Ctrl+V (le lien est déjà copié ; il finit par /mcp/ suivi d'une longue clé)
+      - Authentification / OAuth : laisse vide (« None ») ; la clé est déjà dans le lien.
+      Puis « Save » / « Add ».
+   3. Dans une conversation, écris la phrase que l'installateur affiche. Gemini demande la permission
+      d'utiliser les outils : « Always allow » (Toujours autoriser).
+
+D. Copie vers Google Drive (étape 11, facultative) — ta propre clé Google pour rclone (environ 15 minutes)
+   rclone est le programme qui recopie le dossier dans ton Drive. Il lui faut une « clé » (Client ID +
+   Client secret) que tu crées gratuitement chez Google :
+   1. https://console.cloud.google.com — connecte-toi avec le compte Google dont tu veux utiliser le Drive,
+      accepte les conditions si c'est ta première visite.
+   2. En haut, liste des projets → « New project » → nom : rclone → « Create ». Vérifie qu'il est
+      sélectionné en haut.
+   3. Menu ☰ → « APIs & Services » → « Library » → cherche « Google Drive API » → « Enable ».
+   4. Menu ☰ → « Google Auth Platform » (ou « APIs & Services » → « OAuth consent screen ») → « Get started » :
+      - App name : rclone ; User support email : ton adresse ;
+      - Audience : « External » ;
+      - Contact information : ton adresse ; coche l'accord ; « Create ».
+   5. « Audience » → « Test users » → « Add users » → ton adresse Gmail → « Save ».
+      Puis, sur la même page, « Publish app » → « Confirm » (sinon Google oblige à se reconnecter
+      tous les 7 jours). Tu n'as PAS besoin de demander la « verification ».
+   6. « Clients » (ou « APIs & Services » → « Credentials » → « Create credentials » → « OAuth client ID ») :
+      « Create client » → Application type : « Desktop app » → nom : rclone → « Create ».
+      Une fenêtre montre « Client ID » et « Client secret » : copie-les tout de suite (le secret n'est
+      plus affiché ensuite ; « Download JSON » pour le garder).
+   7. Colle-les dans l'installateur quand il les demande. Une page Google s'ouvre : choisis le compte,
+      puis « Google hasn't verified this app » → « Continue » (c'est ta propre application),
+      coche l'accès à Drive → « Continue ». La page affiche « Success » : reviens à l'installateur.
+   Le dossier « bac-a-sable » apparaît dans ton Drive. Ne donne jamais ton Client secret à quelqu'un.
+
+S'en servir
+-----------
+- L'icône « Bac à sable » près de l'horloge (rond gris = éteint, orange = en cours, vert = allumé,
+  rouge = problème) : clic droit → « Allumer sur… » et choisis le dossier à partager avec Gemini.
+  Elle se lance avec Windows. Si tu ne la vois pas, clique la petite flèche ^ près de l'horloge et
+  fais-la glisser sur la barre.
+- Dans Gemini : « @Easy MCP » puis ta demande.
+- Tu n'as pas besoin d'éteindre : après 15 minutes sans demande de Gemini, l'icône prévient puis
+  éteint tout (la mémoire revient à tes jeux). « Garder allumé 1 h » dans le menu pour l'empêcher.
+- Le raccourci « Easy MCP » du bureau ouvre une page web locale (thème au choix en haut) : état, Allumer / Éteindre, copier le lien,
+  changer la clé, journal, et les réglages pour changer les emplacements (dossier partagé, copie Drive, sauvegardes),
+  la mémoire ou les processeurs prêtés à la boîte. Pris en compte au prochain allumage.
+  Chaque réglage s'enregistre dès qu'on le change (saisie refusée = message rouge sous le champ) ;
+  « Revenir aux réglages de l'ouverture » annule la séance. La page retient aussi le dernier dossier choisi,
+  le thème, la taille et la place de la fenêtre.
+- Le tableau de bord d'Easy MCP (page qui s'ouvre quand Easy MCP tourne) retient « lecture seule » et « shell »
+  d'un lancement à l'autre ; « sortir du dossier » reste valable pour la séance seulement.
+- Filet de sécurité : chaque fichier écrit, modifié, déplacé ou supprimé par Gemini est gardé tel qu'il était.
+  La page « Easy MCP » liste les derniers changements avec un bouton « Annuler » ; Gemini peut aussi annuler
+  lui-même (« annule ta dernière modification »).
+- Dossiers prêtés en lecture : dans les réglages, « Dossier prêté en lecture » (@competences, @partage, @autre)
+  laisse Gemini lire un dossier de plus sans jamais y écrire (ex. tes notes ou tes compétences d'IA).
+  Les fichiers de secrets (.env, clés, mots de passe) n'y sont jamais lus. Vide = rien de prêté.
+- Git : Gemini peut commiter et pousser le dossier partagé, même boîte éteinte (avec tes identifiants git
+  enregistrés ; les hooks du dépôt ne tournent jamais sur ton PC, donc un dépôt qui a ses propres contrôles
+  de commit est commité depuis la boîte, où ils tournent). Un dépôt rangé dans un sous-dossier du dossier
+  partagé est trouvé tout seul.
+- Outils de ton projet : à chaque allumage, le PC télécharge les outils listés dans le rokit.toml du dossier
+  (par exemple rojo, selene, stylua, lune) et PowerShell, et les prête à la boîte (rien à faire).
+- Gemini attend au plus 20 secondes une réponse : une commande plus longue continue en arrière-plan et
+  Gemini en suit la fin ; un lot trop long s'arrête et Gemini renvoie ce qui reste.
+- Gemini te demande toujours ton accord avant d'écrire un fichier (règle de Google pour les connecteurs),
+  même avec « Toujours autoriser » ; les lectures passent sans demander.
+
+Si ça coince
+------------
+- Relance INSTALLER.cmd : il revérifie tout et dit ce qui manque.
+- « Sites bloqués par ton réseau » : ton filtre (Pi-hole, AdGuard, contrôle parental) bloque des sites
+  nécessaires ; autorise les domaines indiqués.
+- « La virtualisation est désactivée » : active SVM (AMD) ou VT-x (Intel) dans le BIOS.
+- Docker ne démarre pas : ouvre Docker Desktop et lis son message (souvent : redémarrer le PC).
+- Gemini ne trouve pas Easy MCP : rallume la boîte, puis recolle le lien (Ctrl+V) dans
+  gemini.google.com/customize/connectors.
+- Journal détaillé : %LOCALAPPDATA%\BacASable\installation.log
+
+Pour un agent IA (Claude Code, Codex…) : GUIDE-AGENT-bac-a-sable.md décrit tout le montage étape par étape.
+
+Limites
+-------
+- Gemini n'agit que pendant la conversation.
+- La copie vers Google Drive (facultative) est un miroir, pas une sauvegarde : ce que Gemini efface est effacé
+  du Drive à l'arrêt (une copie datée est gardée dans « bac-a-sable-sauvegardes »).
+- Les connecteurs Gemini sont une zone grise des conditions de Google : utilise un compte secondaire.

@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Easy MCP</title>
+<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/themes.css">
+</head>
+<body data-theme="neon-planetaire" data-etat="eteint" data-mcp="non">
+<div class="deco" aria-hidden="true"><i></i><i></i><i></i></div>
+<main>
+  <!-- Barre du haut : l'essentiel toujours visible -->
+  <header class="barre">
+    <h1>Easy MCP</h1>
+    <div class="etat" id="etat" title="Bac à sable"><span class="pastille"></span><strong id="libelle">Éteint</strong></div>
+    <p class="resume doux" id="mcp-resume">Easy MCP ne tourne pas.</p>
+    <div class="boutons-barre">
+      <button type="button" data-action="lien">Copier le lien MCP</button>
+      <button type="button" data-action="eteindre">Éteindre</button>
+      <label class="theme"><span>Thème</span><select id="theme"></select></label>
+    </div>
+  </header>
+
+  <div id="connexion" class="bandeau" hidden>Connexion perdue : la fenêtre ne reçoit plus l'état. Relance le raccourci « Easy MCP ».</div>
+  <div class="alerte" id="alerte" hidden></div>
+
+  <nav class="onglets" role="tablist">
+    <button type="button" role="tab" data-onglet="studio">Studio</button>
+    <button type="button" role="tab" data-onglet="seance">Séance</button>
+    <button type="button" role="tab" data-onglet="lancer">Lancer</button>
+    <button type="button" role="tab" data-onglet="reglages">Réglages</button>
+  </nav>
+
+  <!-- Studio : Gemini au travail -->
+  <section class="panneau" data-panneau="studio">
+    <p class="sans-mcp doux vide">Easy MCP ne tourne pas : ouvre l'onglet « Lancer ».</p>
+    <div class="si-mcp zone-studio" id="zone-studio">
+      <div class="outils-studio">
+        <span class="etoile" aria-hidden="true">✦</span>
+        <div class="direct" id="mcp-direct"></div>
+        <button type="button" id="filmer" title="Filme cette fenêtre en vidéo (Windows demande quoi partager)">⏺ Filmer</button>
+        <button type="button" id="agrandir" title="Le studio prend toute la fenêtre (Échap pour revenir)">⛶ Agrandir</button>
+      </div>
+      <div class="studio" id="studio">
+        <div class="arbre" id="arbre" aria-label="Fichiers du projet"></div>
+        <div class="cadre-editeur">
+          <div class="editeur" id="editeur"><div class="onglet" id="ed-titre">Le fichier que Gemini modifie s'ouvre ici.</div><div id="ed-code"></div></div>
+          <div class="reperes" id="reperes" aria-hidden="true"></div>
+        </div>
+        <div class="apercu" id="apercu" hidden>
+          <div class="onglet" id="ap-titre">Aperçu</div>
+          <iframe id="ap-cadre" title="Aperçu du site" sandbox="allow-scripts allow-same-origin allow-forms"></iframe>
+        </div>
+        <div class="terminal" id="terminal" aria-label="Commandes de Gemini"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Séance : réglages de la séance en cours et historique -->
+  <section class="panneau" data-panneau="seance" hidden>
+    <p class="sans-mcp doux vide">Easy MCP ne tourne pas : ouvre l'onglet « Lancer ».</p>
+    <div class="si-mcp grille-2">
+      <div class="carte">
+        <h2>Séance</h2>
+        <ul class="details" id="mcp-details"></ul>
+        <div class="ligne"><label for="mcp-lecture">Lecture seule</label><input type="checkbox" class="interrupteur" id="mcp-lecture" data-mcp="readOnly"><span></span><p class="aide doux">Gemini lit sans rien modifier.</p></div>
+        <div class="ligne"><label for="mcp-shell">Commandes (shell)</label><input type="checkbox" class="interrupteur" id="mcp-shell" data-mcp="disableShell" data-inverse="1"><span></span><p class="aide doux">Toujours actif dans le bac à sable (isolé).</p></div>
+        <div class="ligne"><label for="mcp-hors">Sortir du dossier</label><input type="checkbox" class="interrupteur" id="mcp-hors" data-mcp="skipJail"><span></span><p class="aide doux">Dangereux : Gemini accède à toute la machine. Valable pour cette séance seulement.</p></div>
+        <h3>Tâches en cours</h3><ul class="details" id="mcp-taches"></ul>
+      </div>
+      <div class="carte">
+        <h2>Historique</h2>
+        <h3>Derniers changements de fichiers</h3><ul class="details" id="mcp-changements"></ul>
+        <h3>Derniers appels de Gemini</h3><ul class="details" id="mcp-appels"></ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- Lancer : choisir le dossier, allumer, actions du bac à sable -->
+  <section class="panneau" data-panneau="lancer" hidden>
+    <div class="grille-2">
+      <div class="carte" id="dossier">
+        <h2>Dossier partagé avec Gemini</h2>
+        <div class="ligne">
+          <label for="dos">Dossier</label>
+          <div class="champ-liste"><input id="dos" type="text" list="recents" autocomplete="off"><datalist id="recents"></datalist></div>
+          <button type="button" id="parcourir-dos">Parcourir…</button>
+          <p class="aide doux">Gemini ne voit que ce dossier. Le dossier de travail (premier de la liste) est le seul synchronisé avec Drive.</p>
+        </div>
+        <div class="boutons">
+          <button type="button" class="principal" data-action="allumer">Allumer le bac à sable</button>
+          <button type="button" data-action="simple">Lancer Easy MCP simple</button>
+        </div>
+      </div>
+      <div class="carte">
+        <h2>Bac à sable</h2>
+        <ul class="details" id="details"></ul>
+        <div class="boutons">
+          <button type="button" data-action="garder">Garder allumé 1 h</button>
+          <button type="button" data-action="cle">Changer la clé…</button>
+          <button type="button" data-action="journal">Journal</button>
+          <button type="button" data-action="icone">Lancer l'icône</button>
+        </div>
+        <p class="aide doux" style="margin-top:10px">Les boutons grisés ne servent pas dans l'état actuel : passe la souris dessus pour savoir pourquoi.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Réglages -->
+  <section class="panneau" data-panneau="reglages" hidden>
+    <div class="carte" id="reglages">
+      <form id="formulaire" autocomplete="off"></form>
+      <div class="pied">
+        <span id="sauve" class="doux" role="status">Chaque changement est enregistré tout seul.</span>
+        <button type="button" data-action="restaurer">Revenir aux réglages de l'ouverture</button>
+      </div>
+    </div>
+  </section>
+</main>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+<script src="/scene-logique.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

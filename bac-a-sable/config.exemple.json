@@ -1,0 +1,16 @@
+{
+  "dossierTravail": "%USERPROFILE%\\BacASable\\travail",
+  "image": "node:22-bookworm",
+  "cpus": 4,
+  "memoire": "6g",
+  "port": 9494,
+  "conteneurTravail": "bas-travail",
+  "conteneurGarde": "bas-garde",
+  "volumeCaches": "bas-caches",
+  "outils": "%USERPROFILE%\\BacASable\\outils",
+  "drive": {
+    "distant": "",
+    "sauvegardes": "%USERPROFILE%\\BacASable\\sauvegardes",
+    "maxSuppressions": 50
+  }
+}

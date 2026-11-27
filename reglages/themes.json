@@ -1,0 +1,10 @@
+{
+  "themes": [
+    { "id": "neon-planetaire", "nom": "Néon planétaire" },
+    { "id": "reactif-tech", "nom": "Réactif tech" },
+    { "id": "unity-editor", "nom": "Unity Editor" },
+    { "id": "serendale", "nom": "Serendale noir dégradé" },
+    { "id": "dashdark-x", "nom": "DashDark X" },
+    { "id": "bankdash", "nom": "BankDash (clair)" }
+  ]
+}

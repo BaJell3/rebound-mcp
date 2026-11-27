@@ -1,0 +1,82 @@
+/* Les 6 thèmes (tirés des six maquettes HTML d'origine). Un thème = un bloc de variables + éventuellement une décoration (.deco i).
+   Ajouter un thème : un bloc ici + une ligne dans reglages\themes.json. Variables disponibles : voir :root dans app.css. */
+
+/* 1. Néon planétaire */
+[data-theme="neon-planetaire"] {
+  --fond: #030712;
+  --fond-image: radial-gradient(circle at 82% 14%, rgba(0,240,255,.12), transparent 36%), radial-gradient(circle at 15% 85%, rgba(59,130,246,.12), transparent 40%), linear-gradient(rgba(0,240,255,.03) 1px, transparent 1px), linear-gradient(90deg, rgba(0,240,255,.03) 1px, transparent 1px);
+  --police: Inter, 'Segoe UI', system-ui, sans-serif; --police-titre: Orbitron, Bahnschrift, 'Segoe UI', sans-serif; --titre-couleur: #e0fbff;
+  --carte-fond: rgba(8,15,32,.82); --carte-bord: rgba(0,240,255,.2); --carte-rayon: 16px; --carte-flou: 12px;
+  --carte-ombre: 0 8px 32px rgba(0,0,0,.55), inset 0 1px 0 rgba(0,240,255,.14);
+  --champ-fond: rgba(3,9,23,.9); --champ-bord: rgba(0,240,255,.25); --champ-rayon: 10px; --champ-focus: #00f0ff;
+  --btn-fond: rgba(15,23,42,.85); --btn-bord: rgba(0,240,255,.3); --btn-rayon: 10px; --btn-survol-bord: #00f0ff; --btn-survol-ombre: 0 0 14px rgba(0,240,255,.28);
+  --pri-fond: linear-gradient(135deg, #00f0ff, #38bdf8); --pri-bord: #67e8f9; --pri-texte: #030712; --pri-ombre: 0 0 18px rgba(0,240,255,.4);
+  --off: #64748b; --ok: #00f0ff; --attente: #f59e0b; --erreur: #a855f7;
+  --pastille-ombre: 0 0 14px currentColor;
+}
+[data-theme="neon-planetaire"] .deco i:nth-child(1) { display: block; top: -110px; right: -90px; width: 340px; height: 340px; border-radius: 50%;
+  background: radial-gradient(circle at 30% 30%, rgba(0,240,255,.28), rgba(14,116,144,.08) 58%, transparent 72%); box-shadow: 0 0 80px rgba(0,240,255,.15), inset 0 0 40px rgba(0,240,255,.25); }
+[data-theme="neon-planetaire"] .deco i:nth-child(2) { display: block; top: -138px; right: -118px; width: 396px; height: 396px; border-radius: 50%; border: 1px solid rgba(0,240,255,.22); transform: rotate(-22deg) scaleY(.38); }
+
+/* 2. Réactif tech */
+[data-theme="reactif-tech"] {
+  --fond: #0b0e14; --fond-image: linear-gradient(rgba(255,255,255,.025) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.025) 1px, transparent 1px);
+  --police: Inter, 'Segoe UI', system-ui, sans-serif; --police-titre: 'JetBrains Mono', Consolas, monospace;
+  --carte-fond: #12161f; --carte-bord: #232a38; --carte-rayon: 10px; --carte-ombre: 0 2px 10px rgba(0,0,0,.35);
+  --champ-fond: #0b0e14; --champ-bord: #283040; --champ-rayon: 6px; --champ-focus: #3b82f6;
+  --btn-fond: #181e2a; --btn-bord: #2c3547; --btn-rayon: 6px; --btn-survol-bord: #475569;
+  --pri-fond: #2563eb; --pri-bord: #3b82f6; --pri-texte: #fff;
+  --off: #64748b; --ok: #10b981; --attente: #f59e0b; --erreur: #ef4444;
+  --pastille-rayon: 3px; --pastille-taille: 12px;
+}
+
+/* 3. Unity Editor */
+[data-theme="unity-editor"] {
+  --fond: #282828; --texte: #d2d2d2; --doux: #9a9a9a; --police: Inter, 'Segoe UI', system-ui, sans-serif; --taille: 13px;
+  --carte-fond: #383838; --carte-bord: #222; --carte-rayon: 3px; --carte-marge: 0 14px 14px;
+  --h2-marge: 0 -14px 12px; --h2-pad: 6px 12px; --h2-fond: linear-gradient(180deg, #424242, #3a3a3a); --h2-bord: 1px solid #262626; --titre-couleur: #e4e4e4;
+  --champ-fond: #2a2a2a; --champ-bord: #1e1e1e; --champ-rayon: 3px; --champ-focus: #3a72b0;
+  --btn-fond: linear-gradient(180deg, #5c5c5c, #4e4e4e); --btn-bord: #242424; --btn-rayon: 3px; --btn-survol-bord: #6c6c6c;
+  --pri-fond: linear-gradient(180deg, #4380c4, #3568a3); --pri-bord: #1e3b5c; --pri-texte: #fff;
+  --off: #8e8e8e; --ok: #48b865; --attente: #e09a2b; --erreur: #d94a4a;
+  --pastille-taille: 11px;
+}
+[data-theme="unity-editor"] h1 { font-size: 20px; }
+
+/* 4. Serendale noir dégradé */
+[data-theme="serendale"] {
+  --fond: #000; --police: 'Plus Jakarta Sans', 'Segoe UI', system-ui, sans-serif;
+  --titre-fond: linear-gradient(90deg, #ff2df7 0%, #f5a3b7 52%, #5b4bff 100%); --titre-remplissage: transparent;
+  --carte-fond: #07070b; --carte-bord: rgba(255,255,255,.12); --carte-rayon: 22px;
+  --champ-fond: #0d0d14; --champ-bord: rgba(255,255,255,.15); --champ-rayon: 14px; --champ-focus: #ff2df7;
+  --btn-fond: #000; --btn-bord: rgba(255,255,255,.75); --btn-rayon: 999px; --btn-survol-bord: #fff;
+  --pri-fond: linear-gradient(#000, #000) padding-box, linear-gradient(90deg, #ff2df7, #5b4bff) border-box; --pri-bord: transparent; --pri-texte: #fff; --pri-ombre: 0 0 18px rgba(255,45,247,.25);
+  --off: #6b7280; --ok: #34d399; --attente: #fbbf24; --erreur: #f87171; --pastille-ombre: 0 0 12px currentColor;
+}
+[data-theme="serendale"] button.principal { border: 1.5px solid transparent; }
+[data-theme="serendale"] .deco i:nth-child(1) { display: block; bottom: 6%; left: 4%; width: 34px; height: 34px; border-radius: 50%; background: radial-gradient(circle at 30% 30%, #c084fc, #581c87); box-shadow: 0 0 28px rgba(168,85,247,.5); }
+[data-theme="serendale"] .deco i:nth-child(2) { display: block; bottom: 14%; right: 6%; width: 20px; height: 20px; border-radius: 50%; background: radial-gradient(circle at 30% 30%, #e879f9, #6b21a8); box-shadow: 0 0 22px rgba(217,70,239,.45); }
+[data-theme="serendale"] .deco i:nth-child(3) { display: block; bottom: -140px; left: 50%; transform: translateX(-50%); width: 780px; height: 260px; border-radius: 50%; background: radial-gradient(circle, rgba(91,75,255,.25), transparent 70%); }
+
+/* 5. DashDark X */
+[data-theme="dashdark-x"] {
+  --fond: #081028; --texte: #fff; --doux: #aeb9e1; --police: Inter, 'Segoe UI', system-ui, sans-serif;
+  --carte-fond: #0b1739; --carte-bord: #192852; --carte-rayon: 12px;
+  --champ-fond: #0a1330; --champ-bord: #223466; --champ-rayon: 8px; --champ-focus: #cb3cff;
+  --btn-fond: #0a1330; --btn-bord: #25386e; --btn-rayon: 8px; --btn-survol-bord: #cb3cff;
+  --pri-fond: linear-gradient(135deg, #cb3cff 0%, #7f25fb 100%); --pri-bord: #cb3cff; --pri-texte: #fff;
+  --off: #aeb9e1; --ok: #05c168; --attente: #fdb52a; --erreur: #ff5a65; --pastille-taille: 12px;
+}
+
+/* 6. BankDash (clair) */
+[data-theme="bankdash"] {
+  color-scheme: light;
+  --fond: #f5f7fa; --texte: #343c6a; --doux: #718ebf; --police: Inter, 'Segoe UI', system-ui, sans-serif;
+  --carte-fond: #fff; --carte-bord: #e6eff5; --carte-rayon: 20px; --carte-ombre: 0 4px 18px rgba(52,60,106,.05); --titre-couleur: #343c6a;
+  --champ-fond: #fff; --champ-bord: #dfeaf2; --champ-rayon: 12px; --champ-focus: #2d60ff;
+  --btn-fond: #fff; --btn-bord: #dfeaf2; --btn-rayon: 12px; --btn-survol-bord: #2d60ff;
+  --pri-fond: #1814f3; --pri-bord: #1814f3; --pri-texte: #fff; --pri-ombre: 0 4px 14px rgba(24,20,243,.22);
+  --off: #718ebf; --ok: #0fa89c; --attente: #e0a020; --erreur: #fe5c73; --pastille-taille: 11px;
+}
+[data-theme="bankdash"] .interrupteur:checked { background: #16dbcc; border-color: #16dbcc; }
+[data-theme="bankdash"] #toast { box-shadow: 0 8px 28px rgba(52,60,106,.2); }
