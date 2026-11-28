@@ -226,6 +226,19 @@ impl UiState {
     }
 }
 
+const WINDOW_CHECK_SECS: u64 = 10;
+const NO_WINDOW_EXIT_SECS: u64 = 45;
+
+/// `<title>` of the embedded page: the app window carries it, so the watchdog follows a rename.
+fn page_title() -> String {
+    let html = String::from_utf8_lossy(EMBED_INDEX_HTML);
+    regex::Regex::new(r"<title>([^<]+)</title>")
+        .unwrap()
+        .captures(&html)
+        .map(|c| c[1].trim().to_string())
+        .unwrap_or_else(|| "Easy MCP".to_string())
+}
+
 pub async fn run_ui_server(no_browser: bool) -> Result<()> {
     // Single-instance check
     let srv_file = ui_server_file();
@@ -312,10 +325,34 @@ pub async fn run_ui_server(no_browser: bool) -> Result<()> {
         .fallback(any(handle_ui_request))
         .with_state(state);
 
+    // The console is hidden when launched from the shortcut, so the window is the only way to quit:
+    // stop once no visible window titled like the page exists (same rule as interface/serveur.ps1).
+    let stop = Arc::new(tokio::sync::Notify::new());
+    if !no_browser {
+        let title = page_title();
+        let s = stop.clone();
+        tokio::spawn(async move {
+            let mut seen = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(WINDOW_CHECK_SECS)).await;
+                if crate::platform::visible_window_starts_with(&title) {
+                    seen = std::time::Instant::now();
+                } else if seen.elapsed() > Duration::from_secs(NO_WINDOW_EXIT_SECS) {
+                    append_supervisor_log("Rust web UI stopped (window closed)");
+                    s.notify_one();
+                    break;
+                }
+            }
+        });
+    }
+
     let srv_file_cleanup = srv_file.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = stop.notified() => {}
+            }
             let _ = fs::remove_file(&srv_file_cleanup);
         })
         .await?;

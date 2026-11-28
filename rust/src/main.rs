@@ -106,11 +106,27 @@ fn main() -> Result<()> {
 
     rt.block_on(async move {
         match cli.command {
-            None => ui::run_ui_server(false).await,
-            Some(Commands::Ui { no_browser }) => ui::run_ui_server(no_browser).await,
-            Some(Commands::Supervisor) => supervisor::run_supervisor_loop().await,
+            None => {
+                platform::hide_own_console();
+                ui::run_ui_server(false).await
+            }
+            Some(Commands::Ui { no_browser }) => {
+                if !no_browser {
+                    platform::hide_own_console();
+                }
+                ui::run_ui_server(no_browser).await
+            }
+            Some(Commands::Supervisor) => {
+                tokio::spawn(async {
+                    // Startup .cmd (`start /B`) exits after us: hide once its console is ours alone.
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    platform::hide_own_console();
+                });
+                supervisor::run_supervisor_loop().await
+            }
             Some(Commands::Sandbox { action }) => match action {
                 SandboxAction::Start { folder } => {
+                    platform::stop_std_handle_inheritance();
                     let link = sandbox::start_sandbox(folder.as_deref()).await?;
                     println!("Sandbox started: {link}");
                     Ok(())

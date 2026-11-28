@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "easy-mcp"
-version = "3.7.0"
+version = "3.7.1"
 dependencies = [
  "anyhow",
  "axum",

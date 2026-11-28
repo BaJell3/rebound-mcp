@@ -158,7 +158,8 @@ async function call(name, args, sessionId = '') {
 
   // 6. UI server test (`easy-mcp ui --no-browser`)
   const uiProc = spawn(BIN, ['ui', '--no-browser'], {
-    env: { ...process.env, HOME: home, USERPROFILE: home, XDG_DATA_HOME: home },
+    // LOCALAPPDATA too: otherwise the single-instance check finds the user's live UI and the test drives it.
+    env: { ...process.env, HOME: home, USERPROFILE: home, XDG_DATA_HOME: home, LOCALAPPDATA: home },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let uiOut = '';

@@ -1,6 +1,9 @@
 # Web UI server test (headless, without touching real settings or sandbox). Exit code 1 on failure.
 # Closes any previous session server, launches one in test mode, stress-tests it (token, host, aborted connections, language routes).
 $serveur = Join-Path $PSScriptRoot 'serveur.ps1'
+# Isolated state folder: the real one holds the user's live window server, which a test must never close.
+$localReel = $env:LOCALAPPDATA
+$env:LOCALAPPDATA = Join-Path $env:TEMP "easy-mcp-test-ui-$(Get-Random)"; New-Item -ItemType Directory $env:LOCALAPPDATA | Out-Null
 $etatFichier = Join-Path $env:LOCALAPPDATA 'easy-mcp-interface.json'
 $ifaceFichier = Join-Path $HOME '.easy-mcp\interface.json'
 $ifaceExisted = Test-Path -LiteralPath $ifaceFichier
@@ -71,7 +74,8 @@ try {
     Remove-Item $tmp -Recurse -Force
   } else { $res.Add('SKIP  recording round trip: ffmpeg not installed') }
 } finally {
-  Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Remove-Item $etatFichier -ErrorAction SilentlyContinue
+  Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+  Remove-Item $env:LOCALAPPDATA -Recurse -Force -ErrorAction SilentlyContinue; $env:LOCALAPPDATA = $localReel
   if ($ifaceExisted) { [IO.File]::WriteAllBytes($ifaceFichier, $ifaceBackup) }
   elseif (Test-Path -LiteralPath $ifaceFichier) { Remove-Item -LiteralPath $ifaceFichier -Force }
 }

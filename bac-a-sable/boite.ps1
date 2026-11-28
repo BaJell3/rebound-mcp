@@ -46,8 +46,9 @@ function Get-CiblesInterdites {
   Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.ServerAddresses } | Where-Object { $_ -match '^(10|172|192\.168|100)\.' } | ForEach-Object { $c.Add("${_}:53") }
   if (Test-Path $Tailscale) {
     & $Tailscale status --json 2>$null | ConvertFrom-Json -ErrorAction SilentlyContinue | ForEach-Object {
-      if ($_.Self) { $c.Add("$($_.Self.TailscaleIPs[0]):$($Cfg.port)") }
-      if ($_.Peer) { $_.Peer.PSObject.Properties.Value | Where-Object { $_.Online } | ForEach-Object { $c.Add("$($_.TailscaleIPs[0]):22") } }
+      # IPv4 only: TailscaleIPs order varies (IPv6 can come first) and the guard drops all IPv6 anyway.
+      if ($_.Self) { $_.Self.TailscaleIPs | Where-Object { $_ -match '\.' } | ForEach-Object { $c.Add("${_}:$($Cfg.port)") } }
+      if ($_.Peer) { $_.Peer.PSObject.Properties.Value | Where-Object { $_.Online } | ForEach-Object { $_.TailscaleIPs | Where-Object { $_ -match '\.' } | ForEach-Object { $c.Add("${_}:22") } } }
     }
   }
   $c.Add("host.docker.internal:$($Cfg.port)")

@@ -290,6 +290,85 @@ pub fn detect_system_language() -> &'static str {
     "en"
 }
 
+#[cfg(target_os = "windows")]
+mod win32 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetConsoleWindow() -> isize;
+        pub fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        pub fn GetStdHandle(which: u32) -> isize;
+        pub fn SetHandleInformation(handle: isize, mask: u32, flags: u32) -> i32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        pub fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+        pub fn EnumWindows(cb: unsafe extern "system" fn(isize, isize) -> i32, param: isize) -> i32;
+        pub fn IsWindowVisible(hwnd: isize) -> i32;
+        pub fn GetWindowTextW(hwnd: isize, buf: *mut u16, len: i32) -> i32;
+    }
+}
+
+/// Hides the console window when this process is its only user (launched from a shortcut or a
+/// startup .cmd), never a terminal the user typed in. Children keep sharing the hidden console,
+/// so console tools they start (docker, tailscale...) open no window either.
+pub fn hide_own_console() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let mut pids = [0u32; 4];
+        let hwnd = win32::GetConsoleWindow();
+        if hwnd != 0 && win32::GetConsoleProcessList(pids.as_mut_ptr(), 4) == 1 {
+            win32::ShowWindow(hwnd, 0); // SW_HIDE
+        }
+    }
+}
+
+/// Stops children from inheriting this process's stdout/stderr (a caller piping our output would
+/// otherwise wait for the long-running server child to exit). Only for short CLI commands.
+pub fn stop_std_handle_inheritance() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        // STD_OUTPUT_HANDLE = -11, STD_ERROR_HANDLE = -12; HANDLE_FLAG_INHERIT = 1.
+        for which in [-11i32 as u32, -12i32 as u32] {
+            let h = win32::GetStdHandle(which);
+            if h != 0 && h != -1 {
+                win32::SetHandleInformation(h, 1, 0);
+            }
+        }
+    }
+}
+
+/// True if a visible top-level window title starts with `prefix`. Non-Windows: always true
+/// (shortcut: no window watchdog there; the UI stops with Ctrl+C or its terminal).
+pub fn visible_window_starts_with(prefix: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        struct Search {
+            prefix: Vec<u16>,
+            found: bool,
+        }
+        unsafe extern "system" fn each(hwnd: isize, param: isize) -> i32 {
+            let s = unsafe { &mut *(param as *mut Search) };
+            if unsafe { win32::IsWindowVisible(hwnd) } != 0 {
+                let mut buf = [0u16; 256];
+                let n = unsafe { win32::GetWindowTextW(hwnd, buf.as_mut_ptr(), 256) }.max(0) as usize;
+                if buf[..n].starts_with(&s.prefix) {
+                    s.found = true;
+                    return 0;
+                }
+            }
+            1
+        }
+        let mut s = Search { prefix: prefix.encode_utf16().collect(), found: false };
+        unsafe { win32::EnumWindows(each, &mut s as *mut Search as isize) };
+        s.found
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = prefix;
+        true
+    }
+}
+
 /// Returns the PID of the process listening on TCP `port` (any local address), if any.
 pub fn listening_pid(port: u16) -> Option<u32> {
     #[cfg(target_os = "windows")]

@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.7.1] - 2026-11-28
+
+### Fixed
+
+**Plain words**:
+- The desktop shortcut no longer leaves a black console window open: the window is the only thing you see, and closing it stops everything within a minute.
+- `easy-mcp sandbox start` returns as soon as the sandbox is up, even when its output is piped or captured.
+- The isolation proof now checks the IPv4 address of every Tailscale device, even when Tailscale lists its IPv6 address first.
+- Running the test suite no longer closes or drives the window you have open.
+
+**Technical**:
+- `platform.rs`: `hide_own_console()` (hides the console only when this process owns it alone; children share the hidden console), `stop_std_handle_inheritance()` for `sandbox start`, `visible_window_starts_with()`; `ui.rs` stops 45 s after no visible window titled like the page's `<title>` (port of `interface/serveur.ps1`); supervisor hides its startup console.
+- `sandbox.rs` and `bac-a-sable/boite.ps1` probe all IPv4 `TailscaleIPs`; `interface/test-serveur.ps1` and `test-rust.js` run the UI with an isolated `LOCALAPPDATA`.
+
 ## [3.7.0] - 2026-11-28
 
 ### Added

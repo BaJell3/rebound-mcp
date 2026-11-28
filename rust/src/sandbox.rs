@@ -303,14 +303,21 @@ async fn forbidden_targets(port: u16) -> Vec<String> {
         out.push(format!("{m}:53"));
     }
 
+    // IPv4 only: TailscaleIPs order varies (IPv6 can come first) and the guard drops all IPv6 anyway.
+    let ipv4 = |n: &Value| -> Vec<String> {
+        n["TailscaleIPs"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str()).filter(|x| x.contains('.')).map(String::from).collect())
+            .unwrap_or_default()
+    };
     let ts = cmd_stdout(&tailscale_bin(), &["status", "--json"]).await;
     if let Ok(v) = serde_json::from_str::<Value>(&ts) {
-        if let Some(me) = v.pointer("/Self/TailscaleIPs/0").and_then(|x| x.as_str()) {
+        for me in ipv4(&v["Self"]) {
             out.push(format!("{me}:{port}"));
         }
         if let Some(peers) = v.get("Peer").and_then(|p| p.as_object()) {
             for p in peers.values().filter(|p| p["Online"].as_bool() == Some(true)) {
-                if let Some(a) = p.pointer("/TailscaleIPs/0").and_then(|x| x.as_str()) {
+                for a in ipv4(p) {
                     out.push(format!("{a}:22"));
                 }
             }

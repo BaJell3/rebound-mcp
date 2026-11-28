@@ -1,6 +1,6 @@
 [package]
 name = "easy-mcp"
-version = "3.7.0"
+version = "3.7.1"
 edition = "2024"
 description = "Cross-platform Easy MCP server, Studio UI server, supervisor, and Docker sandbox controller"
 license = "MIT"
