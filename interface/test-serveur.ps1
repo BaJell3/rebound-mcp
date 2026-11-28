@@ -1,4 +1,4 @@
-﻿# Web UI server test (headless, without touching real settings or sandbox). Exit code 1 on failure.
+# Web UI server test (headless, without touching real settings or sandbox). Exit code 1 on failure.
 # Closes any previous session server, launches one in test mode, stress-tests it (token, host, aborted connections, language routes).
 $serveur = Join-Path $PSScriptRoot 'serveur.ps1'
 $etatFichier = Join-Path $env:LOCALAPPDATA 'easy-mcp-interface.json'
@@ -51,6 +51,25 @@ try {
   Start-Sleep 1
   $r = Invoke-RestMethod "$base/api/parcourir-resultat" -Method Post -Headers $h -Body "{`"id`":`"$id`"}" -ContentType 'application/json'
   Ok 'dialog closed without choice: empty result, server intact' ($r.fini -and -not $r.chemin)
+  if (Get-Command ffmpeg -ErrorAction SilentlyContinue) {
+    function Send-Film([string]$Fichier) {
+      $id = (Invoke-RestMethod "$base/api/film" -Method Post -Headers $h -InFile $Fichier -ContentType 'application/octet-stream' -TimeoutSec 20).id
+      for ($i = 0; $i -lt 60; $i++) { Start-Sleep 1; $e = Invoke-RestMethod "$base/api/film-etat" -Method Post -Headers $h -Body "{`"id`":`"$id`"}" -ContentType 'application/json' -TimeoutSec 10; if ($e.fini) { break } }
+      @{ id = $id; etat = $e }
+    }
+    $tmp = Join-Path $env:TEMP "easy-mcp-test-film-$(Get-Random)"; New-Item -ItemType Directory $tmp | Out-Null
+    ffmpeg -v error -f lavfi -i 'testsrc2=s=1264x714:d=2:r=30' -c:v libvpx-vp9 -b:v 8M -f webm (Join-Path $tmp 'take')
+    $bon = Send-Film (Join-Path $tmp 'take')
+    Ok "recording re-encoded ($($bon.etat.encodeur))" ($bon.etat.ok -and $bon.etat.encodeur)
+    Invoke-WebRequest "$base/api/film-fichier?id=$($bon.id)" -Headers $h -OutFile (Join-Path $tmp 'film.mp4') -TimeoutSec 20
+    $vu = "$(ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=codec_name,nb_read_frames -of csv=p=0 (Join-Path $tmp 'film.mp4'))".Trim()
+    Ok "re-encoded video served, all frames kept ($vu)" ($vu -match '^(av1|hevc|h264),60\b')
+    Ok 'temporary files removed after download' (-not (Test-Path (Join-Path $env:TEMP "easy-mcp-film-$($bon.id)")))
+    Set-Content (Join-Path $tmp 'bad') 'not a video'
+    $rate = Send-Film (Join-Path $tmp 'bad')
+    Ok 'unreadable recording: failure reported' ($rate.etat.fini -and -not $rate.etat.ok -and $rate.etat.erreur)
+    Remove-Item $tmp -Recurse -Force
+  } else { $res.Add('SKIP  recording round trip: ffmpeg not installed') }
 } finally {
   Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Remove-Item $etatFichier -ErrorAction SilentlyContinue
   if ($ifaceExisted) { [IO.File]::WriteAllBytes($ifaceFichier, $ifaceBackup) }

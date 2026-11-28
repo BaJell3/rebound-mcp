@@ -127,19 +127,26 @@ function killOldInstances() {
       ].join('; ');
       spawnSync('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true });
     } else {
-      // Same fix as Windows: this install's server.js path, whatever the folder name.
-      spawnSync('pkill', ['-f', path.join(__dirname, 'server.js').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')]);
-      spawnSync('pkill', ['-f', 'cloudflared.*\\.easy-mcp']);
-      // Kill a node process still listening on our port (relative-path launches).
-      const out = spawnSync('ss', ['-tlnp'], { encoding: 'utf8' }).stdout || '';
-      for (const line of out.split('\n')) {
-        if (!line.includes(`:${PORT} `)) continue;
-        const m = line.match(/pid=(\d+)/);
+      // durci (POSIX): one instance PER PROJECT, matching Windows behavior.
+      const srvPath = path.join(__dirname, 'server.js');
+      const psOut = spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' }).stdout || '';
+      for (const line of psOut.split('\n')) {
+        const m = line.trim().match(/^(\d+)\s+([\s\S]+)$/);
         if (!m) continue;
-        try {
-          const cmd = fs.readFileSync(`/proc/${m[1]}/cmdline`, 'utf8');
-          if (cmd.includes('node')) process.kill(Number(m[1]), 'SIGKILL');
-        } catch {}
+        const pid = Number(m[1]), cmd = m[2];
+        if (pid === process.pid) continue;
+        if (cmd.includes(srvPath) && (cmd.endsWith(' ' + projectDir) || cmd.includes(' ' + projectDir + ' '))) {
+          try { process.kill(pid, 'SIGKILL'); } catch {}
+        }
+      }
+      const ppOut = spawnSync('ps', ['-eo', 'pid=,ppid=,args='], { encoding: 'utf8' }).stdout || '';
+      for (const line of ppOut.split('\n')) {
+        const m = line.trim().match(/^(\d+)\s+(\d+)\s+([\s\S]+)$/);
+        if (!m) continue;
+        const pid = Number(m[1]), ppid = Number(m[2]), cmd = m[3];
+        if (ppid === 1 && /cloudflared.*\.easy-mcp/.test(cmd)) {
+          try { process.kill(pid, 'SIGKILL'); } catch {}
+        }
       }
     }
   } catch {}

@@ -1,7 +1,7 @@
 // Test of "Gemini Live" Studio: logic (diff, highlighting, windowing) and server scene feed (read, write, cmd, tree, secrets).
 const { spawn } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path');
-const { diffLignes, fenetre, surligner, choisirEntree, reperes } = require('./interface/scene-logique.js');
+const { diffLignes, fenetre, surligner, choisirEntree, reperes, choisirFilm } = require('./interface/scene-logique.js');
 const http = require('http');
 const res = []; const ok = (n, c, info = '') => res.push((c ? 'OK   ' : 'FAIL ') + ' ' + n + (c ? '' : '  -> ' + String(info).slice(0, 400)));
 
@@ -26,6 +26,12 @@ ok('highlighting: keyword, string, number, comment', /class="k">const<.*class="s
 ok('highlighting: Lua -- comment', /class="c">-- note</.test(surligner('local v = 1 -- note', 'lua')));
 ok('preview: shallowest index.html chosen', choisirEntree(['docs/a.html', 'web/index.html', 'b.html', 'node_modules/x/index.html']) === 'b.html' && choisirEntree(['a/z.html', 'a/index.html']) === 'a/index.html' && choisirEntree(['x.js']) === '');
 { const r = reperes([' ', '-', '+', ' ']); ok('markers: one mark per changed line, at its position', r.length === 2 && r[0].t === '-' && r[0].pos === 0.25 && r[1].pos === 0.5, JSON.stringify(r)); }
+
+{ const tout = () => true, sansFfmpeg = choisirFilm(tout, false, 1920, 1080), avecFfmpeg = choisirFilm(tout, true, 1920, 1080);
+  ok('recording: without ffmpeg prefers hardware H.264 at a compact bitrate', sansFfmpeg.type.includes('avc3') && sansFfmpeg.ext === 'mp4' && sansFfmpeg.debit <= 3.5e6, JSON.stringify(sansFfmpeg));
+  ok('recording: with ffmpeg uses resizable H.264 capped at 6 Mbps', avecFfmpeg.type.includes('avc3') && avecFfmpeg.debit <= 6e6 && avecFfmpeg.debit >= 2.5e6, JSON.stringify(avecFfmpeg));
+  const fallback = choisirFilm(m => !m.includes('mp4') && !m.includes('h264'), false, 1280, 720);
+  ok('recording: no MP4/H264 falls back to VP8 in webm', fallback.ext === 'webm' && fallback.type.includes('vp8'), JSON.stringify(fallback)); }
 
 // ---- server ----
 const SERVER = path.join(__dirname, 'server.js');

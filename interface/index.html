@@ -10,113 +10,492 @@
 <body data-theme="neon-planetaire" data-etat="eteint" data-mcp="non">
 <div class="deco" aria-hidden="true"><i></i><i></i><i></i></div>
 <main>
-  <!-- Top bar: essentials always visible -->
+  <!-- Top bar: status, context, primary actions, compact preferences -->
   <header class="barre">
-    <h1>Easy MCP</h1>
-    <div class="etat" id="etat" data-t-title="ui.bar.sandbox_title" title="Sandbox"><span class="pastille"></span><strong id="libelle" data-t="ui.state.eteint">Off</strong></div>
+    <div class="barre-identite">
+      <h1>Easy MCP</h1>
+      <div class="etat" id="etat" data-t-title="ui.bar.sandbox_title" title="Sandbox">
+        <span class="pastille"></span>
+        <strong id="libelle" data-t="ui.state.eteint">Off</strong>
+      </div>
+    </div>
+
     <p class="resume doux" id="mcp-resume" data-t="ui.bar.mcp_stopped">Easy MCP is not running.</p>
+
+    <div class="instances-barre si-mcp" id="instances-barre" hidden>
+      <div class="instances-pilules" id="instances-pilules" role="tablist" data-t-aria-label="ui.bar.instance_title" aria-label="Active folder instances"></div>
+    </div>
+
     <div class="boutons-barre">
-      <button type="button" data-action="lien" data-t="ui.btn.copy_link">Copy MCP link</button>
-      <button type="button" data-action="eteindre" data-t="ui.btn.stop">Stop</button>
-      <label class="theme"><span data-t="ui.bar.theme">Theme</span><select id="theme"></select></label>
-      <label class="theme"><span data-t="ui.bar.language">Language</span><select id="langue"></select></label>
+      <button type="button" class="principal sans-mcp" data-aller="lancer" data-t="ui.bar.go_launch">Launch...</button>
+      <button type="button" class="principal si-mcp" data-action="lien" data-t="ui.btn.copy_link">Copy MCP link</button>
+      <button type="button" class="danger" data-action="eteindre" data-t="ui.btn.stop">Stop</button>
+      <div class="prefs-barre">
+        <label class="pref-select" data-t-title="ui.bar.theme" title="Theme">
+          <span class="sr-only" data-t="ui.bar.theme">Theme</span>
+          <select id="theme" data-t-aria-label="ui.bar.theme" aria-label="Theme"></select>
+        </label>
+        <label class="pref-select pref-lang" data-t-title="ui.bar.language" title="Language">
+          <span class="sr-only" data-t="ui.bar.language">Language</span>
+          <select id="langue" data-t-aria-label="ui.bar.language" aria-label="Language"></select>
+        </label>
+      </div>
     </div>
   </header>
 
   <div id="connexion" class="bandeau" hidden data-t="ui.banner.disconnected">Connection lost: the window is no longer receiving status updates. Relaunch the "Easy MCP" shortcut.</div>
   <div class="alerte" id="alerte" hidden></div>
 
-  <nav class="onglets" role="tablist">
-    <button type="button" role="tab" data-onglet="studio" data-t="ui.tab.studio">Studio</button>
-    <button type="button" role="tab" data-onglet="seance" data-t="ui.tab.session">Session</button>
-    <button type="button" role="tab" data-onglet="lancer" data-t="ui.tab.launch">Launch</button>
-    <button type="button" role="tab" data-onglet="reglages" data-t="ui.tab.settings">Settings</button>
-  </nav>
+  <!-- Primary workflow navigation + inline Live Strip -->
+  <div class="nav-barre">
+    <nav class="onglets" role="tablist">
+      <button type="button" role="tab" data-onglet="lancer" aria-selected="false">
+        <span class="tab-ico" aria-hidden="true">🚀</span>
+        <span data-t="ui.tab.launch">Launch</span>
+      </button>
+      <button type="button" role="tab" data-onglet="studio" aria-selected="false">
+        <span class="tab-ico" aria-hidden="true">✦</span>
+        <span data-t="ui.tab.studio">Studio</span>
+        <span class="tab-dot" id="badge-studio" hidden></span>
+      </button>
+      <button type="button" role="tab" data-onglet="seance" aria-selected="false">
+        <span class="tab-ico" aria-hidden="true">⚡</span>
+        <span data-t="ui.tab.session">Session</span>
+        <span class="tab-badge" id="badge-seance" hidden>0</span>
+      </button>
+      <button type="button" role="tab" data-onglet="reglages" aria-selected="false">
+        <span class="tab-ico" aria-hidden="true">⚙</span>
+        <span data-t="ui.tab.settings">Settings</span>
+      </button>
+    </nav>
+    <div class="direct direct-inline si-mcp" id="mcp-direct"></div>
+  </div>
 
-  <!-- Studio: live AI coding view -->
-  <section class="panneau" data-panneau="studio">
-    <p class="sans-mcp doux vide" data-t="ui.studio.no_mcp">Easy MCP is not running: open the "Launch" tab.</p>
-    <div class="si-mcp zone-studio" id="zone-studio">
-      <div class="outils-studio">
-        <span class="etoile" aria-hidden="true">✦</span>
-        <div class="direct" id="mcp-direct"></div>
-        <button type="button" id="filmer" data-t="ui.studio.record" data-t-title="ui.studio.record_title" title="Record this window as video (Windows asks what to share)">⏺ Record</button>
-        <button type="button" id="agrandir" data-t="ui.studio.expand" data-t-title="ui.studio.expand_title" title="Expand Studio to fill the window (Esc to exit)">⛶ Expand</button>
-      </div>
-      <div class="studio" id="studio">
-        <div class="arbre" id="arbre" data-t-aria-label="ui.studio.tree_label" aria-label="Project files"></div>
-        <div class="cadre-editeur">
-          <div class="editeur" id="editeur"><div class="onglet" id="ed-titre" data-t="ui.studio.editor_idle">The file Gemini edits opens here.</div><div id="ed-code"></div></div>
-          <div class="reperes" id="reperes" aria-hidden="true"></div>
-        </div>
-        <div class="apercu" id="apercu" hidden>
-          <div class="onglet" id="ap-titre" data-t="ui.studio.preview">Preview</div>
-          <iframe id="ap-cadre" data-t-title="ui.studio.preview_title" title="Site preview" sandbox="allow-scripts allow-same-origin allow-forms"></iframe>
-        </div>
-        <div class="terminal" id="terminal" data-t-aria-label="ui.studio.terminal_label" aria-label="Gemini commands"></div>
-      </div>
-    </div>
-  </section>
-
-  <!-- Session: active session toggles and history -->
-  <section class="panneau" data-panneau="seance" hidden>
-    <p class="sans-mcp doux vide" data-t="ui.studio.no_mcp">Easy MCP is not running: open the "Launch" tab.</p>
-    <div class="si-mcp grille-2">
-      <div class="carte">
-        <h2 data-t="ui.session.title">Session</h2>
-        <ul class="details" id="mcp-details"></ul>
-        <div class="ligne"><label for="mcp-lecture" data-t="ui.session.read_only">Read-only</label><input type="checkbox" class="interrupteur" id="mcp-lecture" data-mcp="readOnly"><span></span><p class="aide doux" data-t="ui.session.read_only_help">Gemini reads without modifying anything.</p></div>
-        <div class="ligne"><label for="mcp-shell" data-t="ui.session.shell">Commands (shell)</label><input type="checkbox" class="interrupteur" id="mcp-shell" data-mcp="disableShell" data-inverse="1"><span></span><p class="aide doux" data-t="ui.session.shell_help">Always enabled inside the sandbox (isolated).</p></div>
-        <div class="ligne"><label for="mcp-hors" data-t="ui.session.skip_jail">Leave folder</label><input type="checkbox" class="interrupteur" id="mcp-hors" data-mcp="skipJail"><span></span><p class="aide doux" data-t="ui.session.skip_jail_help">Dangerous: Gemini can access the whole computer. Applies to this session only.</p></div>
-        <h3 data-t="ui.session.jobs">Running jobs</h3><ul class="details" id="mcp-taches"></ul>
-      </div>
-      <div class="carte">
-        <h2 data-t="ui.session.history">History</h2>
-        <h3 data-t="ui.session.changes">Recent file changes</h3><ul class="details" id="mcp-changements"></ul>
-        <h3 data-t="ui.session.calls">Recent Gemini calls</h3><ul class="details" id="mcp-appels"></ul>
-      </div>
-    </div>
-  </section>
-
-  <!-- Launch: choose folder, start, sandbox actions -->
+  <!-- Launch: folder selection, launch modes, sandbox controls -->
   <section class="panneau" data-panneau="lancer" hidden>
-    <div class="grille-2">
+    <div class="grille-2 grille-lancer">
       <div class="carte" id="dossier">
         <h2 data-t="ui.launch.folder_title">Folder shared with Gemini</h2>
-        <div class="ligne">
+        <div class="ligne ligne-dossier">
           <label for="dos" data-t="ui.launch.folder_label">Folder</label>
-          <div class="champ-liste"><input id="dos" type="text" list="recents" autocomplete="off"><datalist id="recents"></datalist></div>
-          <button type="button" id="parcourir-dos" data-t="ui.launch.browse">Browse…</button>
+          <div class="champ-liste">
+            <input id="dos" type="text" list="recents" autocomplete="off">
+            <datalist id="recents"></datalist>
+          </div>
+          <button type="button" id="parcourir-dos" data-t="ui.launch.browse">Browse...</button>
           <p class="aide doux" data-t="ui.launch.folder_help">Gemini only sees this folder. The working folder (first in the list) is the only one synced with Drive.</p>
         </div>
-        <div class="boutons">
-          <button type="button" class="principal" data-action="allumer" data-t="ui.launch.start_sandbox">Start sandbox</button>
-          <button type="button" data-action="simple" data-t="ui.launch.start_simple">Start Easy MCP (no sandbox)</button>
+
+        <div class="bloc-recents" id="bloc-favoris" hidden>
+          <span class="etiquette-section doux" data-t="ui.launch.favorites">Pinned folders</span>
+          <div class="puces-recents" id="favoris-chips"></div>
+        </div>
+
+        <div class="bloc-recents" id="bloc-recents" hidden>
+          <span class="etiquette-section doux" data-t="ui.launch.recents">Recent folders</span>
+          <div class="puces-recents" id="recents-chips"></div>
+        </div>
+
+        <h3 data-t="ui.launch.mode_title">Launch mode</h3>
+        <div class="modes-lancement">
+          <button type="button" class="mode-btn principal" data-action="allumer">
+            <strong data-t="ui.launch.start_sandbox">Start sandbox</strong>
+            <small data-t="ui.launch.start_sandbox_desc">Isolated Linux container, safe shell commands, and Drive sync.</small>
+          </button>
+          <button type="button" class="mode-btn" data-action="simple">
+            <strong data-t="ui.launch.start_simple">Start Easy MCP (no sandbox)</strong>
+            <small data-t="ui.launch.start_simple_desc">Direct local Node server, instant startup without a VM.</small>
+          </button>
         </div>
       </div>
+
       <div class="carte">
         <h2 data-t="ui.launch.sandbox_title">Sandbox</h2>
-        <ul class="details" id="details"></ul>
+        <ul class="details liste-details" id="details"></ul>
+        <h3 data-t="ui.launch.tools_title">Maintenance &amp; tools</h3>
         <div class="boutons">
           <button type="button" data-action="garder" data-t="ui.launch.keep_1h">Keep running 1 h</button>
-          <button type="button" data-action="cle" data-t="ui.launch.rotate_key">Rotate key…</button>
+          <button type="button" data-action="cle" data-t="ui.launch.rotate_key">Rotate key...</button>
           <button type="button" data-action="journal" data-t="ui.launch.log">Log</button>
           <button type="button" data-action="icone" data-t="ui.launch.tray">Launch tray icon</button>
         </div>
-        <p class="aide doux" style="margin-top:10px" data-t="ui.launch.disabled_hint">Greyed-out buttons are unavailable in the current state: hover over them to see why.</p>
+        <p class="aide doux note-bas" data-t="ui.launch.disabled_hint">Greyed-out buttons are unavailable in the current state: hover over them to see why.</p>
+      </div>
+    </div>
+
+    <div class="carte carte-instances" id="carte-instances" hidden>
+      <div class="entete-carte-inline">
+        <h2 data-t="ui.launch.instances_title">Running instances</h2>
+        <span class="compte-pill" id="instances-compte">0</span>
+      </div>
+      <div class="liste-instances" id="liste-instances"></div>
+    </div>
+  </section>
+
+  <!-- Studio: live AI coding workspace -->
+  <section class="panneau" data-panneau="studio" hidden>
+    <div class="sans-mcp carte vide-carte">
+      <div class="vide-ico" aria-hidden="true">✦</div>
+      <h2 data-t="ui.empty.title">Easy MCP is stopped</h2>
+      <p class="doux" data-t="ui.studio.no_mcp">Easy MCP is not running: open the "Launch" tab.</p>
+      <button type="button" class="principal" data-aller="lancer" data-t="ui.empty.go_launch">Open Launch tab</button>
+    </div>
+
+    <div class="si-mcp zone-studio" id="zone-studio">
+      <!-- Unified Studio command bar: status + inline Live Strip + clean pane & camera controls -->
+      <div class="studio-topbar">
+        <div class="studio-topbar-gauche">
+          <div class="live-statut" id="live-statut">
+            <span class="etoile" aria-hidden="true">✦</span>
+            <span class="live-agents-dots" id="live-agents-dots" aria-hidden="true"></span>
+            <span class="live-texte" id="live-texte" data-t="ui.studio.status_idle">Idle</span>
+            <span class="live-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          </div>
+          <div class="sessions-pilules" id="sessions-pilules" hidden role="group" data-t-aria-label="ui.studio.session_title" aria-label="Filter by AI session"></div>
+        </div>
+
+        <div class="studio-controles">
+          <div class="pane-toggles" role="group">
+            <button type="button" class="btn-toggle" id="toggle-arbre" aria-pressed="true" data-t="ui.studio.toggle_tree" title="Ctrl+B">Files</button>
+            <button type="button" class="btn-toggle" id="toggle-terminal" aria-pressed="true" data-t="ui.studio.toggle_terminal" title="Ctrl+J">Terminal</button>
+            <button type="button" class="btn-toggle" id="toggle-fil" aria-pressed="true" data-t="ui.studio.toggle_inspector">Inspector</button>
+          </div>
+
+          <div class="studio-menu-wrap">
+            <button type="button" class="btn-toggle" id="studio-menu-btn" aria-expanded="false" aria-haspopup="true" data-t-title="ui.studio.display_menu" title="Display &amp; camera">⋯</button>
+            <div class="studio-popover" id="studio-menu-pop" hidden>
+              <div class="pop-row">
+                <span data-t="ui.studio.speed_label">Speed</span>
+                <select id="studio-vitesse" class="select-compact" data-t-aria-label="ui.studio.speed_title" aria-label="Typing animation speed">
+                  <option value="1">1x</option>
+                  <option value="2">2x</option>
+                  <option value="0" data-t="ui.studio.speed_instant">Instant</option>
+                </select>
+              </div>
+              <div class="pop-row">
+                <span data-t="ui.studio.font_label">Font</span>
+                <div class="mini-actions">
+                  <button type="button" class="mini-btn mini-ico" id="ed-font-moins" data-t-title="ui.studio.font_smaller" title="Decrease font size">A-</button>
+                  <button type="button" class="mini-btn mini-ico" id="ed-font-plus" data-t-title="ui.studio.font_larger" title="Increase font size">A+</button>
+                </div>
+              </div>
+              <div class="pop-row">
+                <span data-t="ui.studio.wrap_label">Word wrap</span>
+                <button type="button" class="mini-btn" id="ed-wrap" aria-pressed="false" data-t-title="ui.studio.wrap_title" title="Toggle word wrap">↩</button>
+              </div>
+              <div class="pop-row">
+                <span data-t="ui.studio.toggle_cursor">Presence</span>
+                <button type="button" class="mini-btn" id="toggle-curseur" aria-pressed="true" data-t-title="ui.studio.toggle_cursor_title" title="Show Gemini's autonomous cursor">✦</button>
+              </div>
+              <div class="pop-row">
+                <span data-t="ui.studio.camera_ratio">Camera frame</span>
+                <div class="seg-group" role="group">
+                  <button type="button" class="mini-btn seg-btn" data-ratio="auto" aria-pressed="true" data-t="ui.studio.ratio_auto">Auto</button>
+                  <button type="button" class="mini-btn seg-btn" data-ratio="16:9" aria-pressed="false">16:9</button>
+                  <button type="button" class="mini-btn seg-btn" data-ratio="9:16" aria-pressed="false">9:16</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <span class="sep-v" aria-hidden="true"></span>
+          <div class="rec-hud" id="rec-hud">
+            <span class="rec-pill" id="rec-pill" hidden>
+              <span class="rec-dot"></span>
+              <span id="rec-chrono">00:00</span>
+              <small id="rec-taille">0.0 MB</small>
+            </span>
+            <button type="button" id="filmer-pause" hidden data-t="ui.studio.pause_record">Pause</button>
+            <button type="button" id="filmer" data-t="ui.studio.record" data-t-title="ui.studio.record_title" title="Record Studio as video">Record</button>
+          </div>
+          <button type="button" id="agrandir" data-t="ui.studio.expand" data-t-title="ui.studio.expand_title" title="Expand Studio (Esc to exit)">Expand</button>
+        </div>
+      </div>
+
+      <div class="studio-shell" id="studio-shell">
+        <div class="studio-haut" id="studio">
+          <aside class="pane-arbre" id="pane-arbre">
+            <div class="onglet onglet-arbre">
+              <input type="search" id="filtre-arbre" data-t-placeholder="ui.studio.filter_files" placeholder="Filter files..." autocomplete="off">
+              <div class="seg-group" role="group">
+                <button type="button" class="mini-btn seg-btn" id="arbre-tous" aria-pressed="true" data-t="ui.studio.tree_all">All</button>
+                <button type="button" class="mini-btn seg-btn" id="arbre-modifies" aria-pressed="false" data-t="ui.studio.only_touched" data-t-title="ui.studio.only_touched_title" title="Show only files touched in this session">Modified</button>
+              </div>
+            </div>
+            <div class="arbre-meta">
+              <span class="compte-pill" id="arbre-compte"></span>
+              <div class="mini-actions">
+                <button type="button" class="mini-btn mini-ico" id="arbre-deplier" data-t-title="ui.studio.expand_all" title="Expand all">+</button>
+                <button type="button" class="mini-btn mini-ico" id="arbre-replier" data-t-title="ui.studio.collapse_all" title="Collapse all">-</button>
+              </div>
+            </div>
+            <div class="arbre" id="arbre" data-t-aria-label="ui.studio.tree_label" aria-label="Project files"></div>
+          </aside>
+
+          <div class="poignee poignee-v" id="poignee-arbre" role="separator" aria-orientation="vertical" data-t-title="ui.studio.resize_hint" title="Drag to resize (double-click to reset)"></div>
+
+          <div class="cadre-editeur" id="cadre-editeur">
+            <div class="ed-onglets" id="ed-onglets" role="tablist"></div>
+            <div class="onglet onglet-editeur">
+              <div class="ed-titre-wrap">
+                <span id="ed-sess-badge" hidden></span>
+                <span class="ed-mode-badge" id="ed-badge" hidden></span>
+                <span id="ed-titre" data-t="ui.studio.editor_idle">The file Gemini edits opens here.</span>
+                <span class="diff-stats" id="ed-stats" hidden></span>
+              </div>
+              <div class="mini-actions ed-outils">
+                <button type="button" class="mini-btn mini-ico" id="ed-prev-hunk" disabled data-t-title="ui.studio.prev_change" title="Previous change">↑</button>
+                <button type="button" class="mini-btn mini-ico" id="ed-next-hunk" disabled data-t-title="ui.studio.next_change" title="Next change">↓</button>
+                <div class="seg-group" role="group">
+                  <button type="button" class="mini-btn seg-btn" id="mode-diff" aria-pressed="true" data-t="ui.studio.view_diff">Diff</button>
+                  <button type="button" class="mini-btn seg-btn" id="mode-code" aria-pressed="false" data-t="ui.studio.view_code">Code</button>
+                </div>
+                <button type="button" class="mini-btn mini-ico" id="ed-chercher" data-t-title="ui.studio.find_title" title="Find in file (Ctrl+F)">🔎</button>
+                <button type="button" class="mini-btn" id="ed-annuler" hidden data-t="ui.studio.undo_file" data-t-title="ui.studio.undo_file_title" title="Undo this file change">↩ Undo</button>
+                <button type="button" class="mini-btn" id="ed-copier" data-t="ui.studio.copy_code" disabled>Copy</button>
+                <button type="button" class="mini-btn btn-suivre" id="ed-suivre" aria-pressed="true" data-t="ui.studio.follow_live" data-t-title="ui.studio.follow_live_title" title="Follow live">Follow</button>
+              </div>
+            </div>
+            <div class="ed-recherche" id="ed-recherche" hidden>
+              <input type="search" id="ed-recherche-input" data-t-placeholder="ui.studio.find_placeholder" placeholder="Find in file..." autocomplete="off">
+              <span class="doux ed-recherche-compte" id="ed-recherche-compte">0/0</span>
+              <button type="button" class="mini-btn mini-ico" id="ed-recherche-prev" title="Previous">↑</button>
+              <button type="button" class="mini-btn mini-ico" id="ed-recherche-next" title="Next">↓</button>
+              <button type="button" class="mini-btn mini-ico" id="ed-recherche-fermer" title="Close (Esc)">✕</button>
+            </div>
+            <div class="editeur-corps">
+              <div class="editeur" id="editeur">
+                <div class="ed-vide" id="ed-vide">
+                  <div class="ed-vide-ico" aria-hidden="true">✦</div>
+                  <p class="doux" data-t="ui.studio.editor_empty_hint">When Gemini reads, creates, or edits a file, changes will stream live here with tabbed session history.</p>
+                  <div class="ed-vide-stats">
+                    <div class="mini-stat"><strong id="stat-fichiers">0</strong><span data-t="ui.studio.stat_files">Files</span></div>
+                    <div class="mini-stat"><strong id="stat-modifies">0</strong><span data-t="ui.studio.stat_edited">Edited</span></div>
+                    <div class="mini-stat"><strong id="stat-cmds">0</strong><span data-t="ui.studio.stat_cmds">Commands</span></div>
+                  </div>
+                  <small class="doux" data-t="ui.studio.shortcuts_hint">Shortcuts: Ctrl+B (Files) · Ctrl+J (Terminal) · Alt+1..4 (Tabs)</small>
+                </div>
+                <div id="ed-code"></div>
+              </div>
+              <div class="reperes" id="reperes" aria-hidden="true"></div>
+            </div>
+          </div>
+
+          <div class="poignee poignee-v" id="poignee-fil" role="separator" aria-orientation="vertical" data-t-title="ui.studio.resize_hint" title="Drag to resize (double-click to reset)"></div>
+
+          <!-- 3-Tab Right Inspector: Live Preview / Turn-Grouped Activity / Changes Summary -->
+          <aside class="pane-fil pane-inspecteur" id="pane-fil">
+            <div class="insp-onglets" role="tablist">
+              <button type="button" class="insp-tab" role="tab" data-insp="apercu" aria-selected="false">
+                <span data-t="ui.studio.tab_preview">Preview</span>
+                <span class="insp-dot" id="insp-dot-apercu" hidden></span>
+              </button>
+              <button type="button" class="insp-tab" role="tab" data-insp="activite" aria-selected="true">
+                <span data-t="ui.studio.tab_activity">Activity</span>
+                <span class="compte-pill" id="fil-compte">0</span>
+              </button>
+              <button type="button" class="insp-tab" role="tab" data-insp="changements" aria-selected="false">
+                <span data-t="ui.studio.tab_changes">Changes</span>
+                <span class="compte-pill" id="chg-compte">0</span>
+              </button>
+            </div>
+
+            <div class="insp-panneau" data-insp-panneau="apercu" hidden>
+              <div class="apercu-barre">
+                <span class="apercu-nom doux" id="apercu-nom" data-t="ui.studio.preview">Preview</span>
+                <div class="mini-actions">
+                  <div class="seg-group" role="group">
+                    <button type="button" class="mini-btn seg-btn mini-ico" data-vp="desktop" aria-pressed="true" data-t-title="ui.studio.viewport_desktop" title="Desktop">🖥</button>
+                    <button type="button" class="mini-btn seg-btn mini-ico" data-vp="tablet" aria-pressed="false" data-t-title="ui.studio.viewport_tablet" title="Tablet">▭</button>
+                    <button type="button" class="mini-btn seg-btn mini-ico" data-vp="mobile" aria-pressed="false" data-t-title="ui.studio.viewport_mobile" title="Mobile">▯</button>
+                  </div>
+                  <button type="button" class="mini-btn mini-ico" id="apercu-recharger" data-t-title="ui.studio.reload_preview" title="Reload preview">↻</button>
+                  <a class="mini-btn mini-ico" id="apercu-ouvrir" target="_blank" rel="noopener" hidden data-t-title="ui.studio.open_preview" title="Open in new tab">↗</a>
+                </div>
+              </div>
+              <div class="apercu-corps" id="apercu-corps">
+                <p class="doux apercu-vide" id="apercu-vide" data-t="ui.studio.preview_empty">No HTML page detected in this project.</p>
+                <iframe class="apercu-frame" id="apercu-frame" hidden sandbox="allow-scripts allow-forms allow-same-origin" data-t-title="ui.studio.preview_title" title="Site preview"></iframe>
+              </div>
+            </div>
+
+            <div class="insp-panneau" data-insp-panneau="activite">
+              <div class="fil-liste" id="fil-liste"></div>
+            </div>
+
+            <div class="insp-panneau" data-insp-panneau="changements" hidden>
+              <div class="chg-liste" id="chg-liste"></div>
+            </div>
+          </aside>
+        </div>
+
+        <div class="poignee poignee-h" id="poignee-terminal" role="separator" aria-orientation="horizontal" data-t-title="ui.studio.resize_hint" title="Drag to resize (double-click to reset)"></div>
+
+        <div class="pane-terminal" id="pane-terminal">
+          <div class="onglet onglet-actions">
+            <div class="term-titre-wrap">
+              <span class="term-dot" id="term-dot"></span>
+              <span data-t="ui.studio.terminal_title">Terminal</span>
+              <span class="compte-pill" id="term-compte"></span>
+            </div>
+            <div class="mini-actions">
+              <button type="button" class="mini-btn" id="copier-terminal" data-t="ui.studio.copy_terminal">Copy</button>
+              <button type="button" class="mini-btn" id="vider-terminal" data-t="ui.studio.clear_terminal">Clear</button>
+            </div>
+          </div>
+          <div class="terminal" id="terminal" data-t-aria-label="ui.studio.terminal_label" aria-label="Gemini commands"></div>
+        </div>
+        <!-- Session Timeline / Replay Scrubber -->
+        <div class="studio-timeline" id="studio-timeline" hidden>
+          <button type="button" class="mini-btn mini-ico" id="tl-prev" title="Previous step">◀</button>
+          <input type="range" id="tl-range" min="0" max="0" value="0" aria-label="Session timeline">
+          <button type="button" class="mini-btn mini-ico" id="tl-next" title="Next step">▶</button>
+          <span class="tl-info" id="tl-info"></span>
+          <button type="button" class="mini-btn tl-live" id="tl-live" aria-pressed="true" data-t="ui.studio.timeline_live">● Live</button>
+        </div>
+      </div>
+
+      <!-- Autonomous multi-agent cursors & click ripples (living Studio) -->
+      <div class="agent-curseurs" id="agent-curseurs" aria-hidden="true"></div>
+      <div class="agent-ondes" id="agent-ondes" aria-hidden="true"></div>
+
+      <!-- Post-recording preview & export modal -->
+      <div class="film-modal-fond" id="film-modal" hidden role="dialog" aria-modal="true" aria-labelledby="film-modal-titre">
+        <div class="film-modal carte">
+          <div class="film-modal-entete">
+            <h2 id="film-modal-titre" data-t="ui.studio.modal_title">Recording preview</h2>
+            <span class="doux" id="film-modal-meta"></span>
+            <button type="button" class="mini-btn" id="film-modal-fermer" aria-label="Close">✕</button>
+          </div>
+          <video id="film-video" controls autoplay loop playsinline></video>
+          <div class="film-modal-pied">
+            <button type="button" class="danger" id="film-supprimer" data-t="ui.studio.modal_discard">Discard</button>
+            <div class="film-modal-actions">
+              <button type="button" id="film-compresser" hidden data-t="ui.studio.modal_compress">Compress to MP4</button>
+              <button type="button" class="principal" id="film-telecharger" data-t="ui.studio.modal_download">Download</button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   </section>
 
-  <!-- Settings -->
+  <!-- Session: KPIs, live permissions, jobs, history -->
+  <section class="panneau" data-panneau="seance" hidden>
+    <div class="sans-mcp carte vide-carte">
+      <div class="vide-ico" aria-hidden="true">⚡</div>
+      <h2 data-t="ui.empty.title">Easy MCP is stopped</h2>
+      <p class="doux" data-t="ui.studio.no_mcp">Easy MCP is not running: open the "Launch" tab.</p>
+      <button type="button" class="principal" data-aller="lancer" data-t="ui.empty.go_launch">Open Launch tab</button>
+    </div>
+
+    <div class="si-mcp seance-wrap">
+      <div class="kpi-grille" id="mcp-kpis">
+        <div class="kpi-carte">
+          <span class="kpi-label doux" data-t="ui.session.kpi_folder">Active folder</span>
+          <strong class="kpi-val" id="kpi-dossier">-</strong>
+        </div>
+        <div class="kpi-carte">
+          <span class="kpi-label doux" data-t="ui.session.kpi_tunnel">Tunnel</span>
+          <strong class="kpi-val" id="kpi-tunnel">-</strong>
+          <small class="kpi-sub doux" id="kpi-lien"></small>
+        </div>
+        <div class="kpi-carte">
+          <span class="kpi-label doux" data-t="ui.session.kpi_uptime">Uptime</span>
+          <strong class="kpi-val" id="kpi-duree">-</strong>
+        </div>
+        <div class="kpi-carte">
+          <span class="kpi-label doux" data-t="ui.session.kpi_calls">Calls</span>
+          <strong class="kpi-val" id="kpi-appels">0</strong>
+          <small class="kpi-sub doux" id="kpi-erreurs"></small>
+        </div>
+      </div>
+
+      <div class="carte carte-connecter" id="carte-connecter">
+        <div class="entete-carte-inline">
+          <h2 data-t="ui.session.connect_title">Connect any web MCP agent</h2>
+          <div class="agent-badges">
+            <span class="confort-pill ok">Gemini</span>
+            <span class="confort-pill ok">Claude.ai</span>
+            <span class="confort-pill ok">ChatGPT</span>
+            <span class="confort-pill ok">Le Chat</span>
+            <span class="confort-pill ok">Cursor / VS Code</span>
+          </div>
+        </div>
+        <p class="doux" data-t="ui.session.connect_desc">Compatible with Streamable HTTP (2025-06-18+) and legacy SSE: Gemini, Claude.ai, ChatGPT, Mistral Le Chat, Perplexity, Cursor, and VS Code.</p>
+        <div class="connect-actions">
+          <button type="button" class="mini-btn principal" id="copier-url-http" data-t="ui.session.copy_http">Copy MCP URL (recommended)</button>
+          <button type="button" class="mini-btn" id="copier-url-sse" data-t="ui.session.copy_sse">Copy SSE URL (legacy)</button>
+          <button type="button" class="mini-btn" id="copier-config-json" data-t="ui.session.copy_json">Copy JSON config (Cursor / VS Code)</button>
+        </div>
+      </div>
+
+      <div class="grille-2">
+        <div class="carte">
+          <h2 data-t="ui.session.permissions">Live permissions</h2>
+          <div class="ligne ligne-toggle">
+            <label for="mcp-lecture" data-t="ui.session.read_only">Read-only</label>
+            <input type="checkbox" class="interrupteur" id="mcp-lecture" data-mcp="readOnly">
+            <span></span>
+            <p class="aide doux" data-t="ui.session.read_only_help">Gemini reads without modifying anything.</p>
+          </div>
+          <div class="ligne ligne-toggle">
+            <label for="mcp-shell" data-t="ui.session.shell">Commands (shell)</label>
+            <input type="checkbox" class="interrupteur" id="mcp-shell" data-mcp="disableShell" data-inverse="1">
+            <span></span>
+            <p class="aide doux" data-t="ui.session.shell_help">Always enabled inside the sandbox (isolated).</p>
+          </div>
+          <div class="ligne ligne-toggle ligne-danger" id="ligne-hors">
+            <label for="mcp-hors" data-t="ui.session.skip_jail">Leave folder</label>
+            <input type="checkbox" class="interrupteur" id="mcp-hors" data-mcp="skipJail">
+            <span></span>
+            <p class="aide doux" data-t="ui.session.skip_jail_help">Dangerous: Gemini can access the whole computer. Applies to this session only.</p>
+          </div>
+          <h3 data-t="ui.session.jobs">Running jobs</h3>
+          <ul class="details liste-actions" id="mcp-taches"></ul>
+          <h3 data-t="ui.session.sessions_title">Connected AI sessions</h3>
+          <div class="liste-sessions" id="mcp-sessions"></div>
+        </div>
+
+        <div class="carte">
+          <h2 data-t="ui.session.history">History</h2>
+          <h3 data-t="ui.session.changes">Recent file changes</h3>
+          <ul class="details liste-actions" id="mcp-changements"></ul>
+          <div class="entete-filtre-appels">
+            <h3 data-t="ui.session.calls">Recent Gemini calls</h3>
+            <div class="filtre-appels-barre">
+              <div class="seg-group" role="group">
+                <button type="button" class="mini-btn seg-btn" id="appels-tous" aria-pressed="true" data-t="ui.session.filter_all">All</button>
+                <button type="button" class="mini-btn seg-btn" id="appels-erreurs" aria-pressed="false" data-t="ui.session.filter_errors">Errors</button>
+              </div>
+              <input type="search" id="filtre-appels" class="input-compact" data-t-placeholder="ui.session.filter_placeholder" placeholder="Tool or path..." autocomplete="off">
+            </div>
+          </div>
+          <ul class="details liste-appels" id="mcp-appels"></ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Settings: searchable grouped cards + sticky save bar -->
   <section class="panneau" data-panneau="reglages" hidden>
-    <div class="carte" id="reglages">
-      <form id="formulaire" autocomplete="off"></form>
-      <div class="pied">
+    <div class="carte barre-reglages">
+      <input type="search" id="filtre-reglages" data-t-placeholder="ui.settings.search_placeholder" placeholder="Search settings..." autocomplete="off">
+      <div class="pied-reglages">
         <span id="sauve" class="doux" role="status" data-t="ui.settings.auto_save">Changes are saved automatically.</span>
         <button type="button" data-action="restaurer" data-t="ui.settings.restore">Restore initial settings</button>
       </div>
     </div>
+    <div class="carte carte-confort">
+      <div class="entete-carte-inline">
+        <h2 data-t="ui.settings.comfort_title">Comfort &amp; fewer confirmation prompts</h2>
+        <button type="button" class="mini-btn si-mcp" data-aller="seance" data-t="ui.settings.open_permissions">Live permissions →</button>
+      </div>
+      <p class="doux" data-t="ui.settings.comfort_desc">Easy MCP marks read-only tools as safe/idempotent and instructs AI clients to group reads (batch_read) and writes (batch / write_files) to minimize repeated prompts. In Gemini, clicking "Always allow" once per tool eliminates repetitive confirmations.</p>
+      <div class="confort-badges" id="confort-badges"></div>
+    </div>
+    <form id="formulaire" class="reglages-groupes" autocomplete="off"></form>
+    <p id="reglages-vide" class="carte doux vide" hidden data-t="ui.settings.no_match">No settings match your search.</p>
   </section>
 </main>
 <div id="toast" role="status" aria-live="polite" hidden></div>

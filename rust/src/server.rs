@@ -1,0 +1,1000 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use axum::{Json, Router};
+use chrono::Utc;
+use serde_json::{json, Map, Value};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::StreamExt;
+
+use crate::config::{
+    activity_file, add_recent_project, admin_file, display_path, load_config, load_or_create_token,
+    random_hex, save_config_patch, write_atomic, AdminRecord, APP_VERSION,
+};
+use crate::history::{load_changes, undo_change};
+use crate::jobs::JobManager;
+use crate::mcp::{handle_rpc, SessionHub, DEFAULT_PROTOCOL_VERSION};
+use crate::preview::start_preview_server;
+use crate::scene::{list_project_files, SceneLog, TREE_MAX};
+use crate::security::{host_allowed, is_loopback_host, is_secret_rel_path, rel_of, safe_equal};
+use crate::tools::{execute_tool, tool_definitions, ToolContext};
+use crate::tunnel::{start_tunnel, stop_tunnel, TunnelState};
+
+pub struct ServerOptions {
+    pub project: PathBuf,
+    pub port: u16,
+    pub token: Option<String>,
+    pub rotate_token: bool,
+    pub tunnel_mode: Option<String>,
+    pub read_only: bool,
+    pub enable_shell: bool,
+    pub skip_jail: bool,
+}
+
+#[derive(Clone)]
+struct AppState {
+    port: u16,
+    token: String,
+    admin_secret: String,
+    started_at: Instant,
+    started_iso: String,
+    tool_ctx: ToolContext,
+    hub: Arc<Mutex<SessionHub>>,
+    tunnel: Arc<Mutex<TunnelState>>,
+    preview_port: Arc<RwLock<u16>>,
+    preview_secret: String,
+    recent_projects: Arc<RwLock<Vec<String>>>,
+}
+
+impl AppState {
+    fn write_activity(&self) {
+        let running = self.tool_ctx.jobs.lock().unwrap().running_count();
+        let last_call = self.hub.lock().unwrap().last_call_at.clone();
+        let data = json!({
+            "pid": std::process::id(),
+            "dernierAppel": last_call,
+            "tachesEnCours": running,
+            "ecritLe": Utc::now().to_rfc3339(),
+        });
+        if let Ok(bytes) = serde_json::to_vec(&data) {
+            let _ = write_atomic(&activity_file(self.port), &bytes, false);
+        }
+    }
+
+    fn write_admin_file(&self) {
+        let rec = AdminRecord {
+            pid: std::process::id(),
+            port: self.port,
+            admin: self.admin_secret.clone(),
+            project: display_path(&self.tool_ctx.project_root.read().unwrap()),
+            sandbox: self.tool_ctx.sandbox.is_some(),
+            started_at: self.started_iso.clone(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&rec) {
+            let _ = write_atomic(&admin_file(self.port), &bytes, true);
+        }
+    }
+
+    fn dashboard_data(&self, session_filter: &str) -> Value {
+        let root = self.tool_ctx.project_root.read().unwrap().clone();
+        let ro = *self.tool_ctx.read_only.read().unwrap();
+        let ds = *self.tool_ctx.disable_shell.read().unwrap();
+        let sj = *self.tool_ctx.skip_jail.read().unwrap();
+        let tools = tool_definitions(ro, ds, self.tool_ctx.sandbox.is_some());
+        let tool_names: Vec<String> = tools
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(|s| s.to_string()))
+            .collect();
+        let hub = self.hub.lock().unwrap();
+        let recent_calls: Vec<_> = hub
+            .recent_calls
+            .iter()
+            .filter(|c| session_filter.is_empty() || c.session_id == session_filter)
+            .cloned()
+            .collect();
+        let active_calls: Vec<_> = hub
+            .active_calls
+            .values()
+            .filter(|c| session_filter.is_empty() || c.session_id == session_filter)
+            .cloned()
+            .collect();
+        let sessions = hub.list_sessions();
+        let sse_count = hub.sse_senders.len();
+        let total_calls = hub.total_calls;
+        let total_errors = hub.total_errors;
+        drop(hub);
+
+        let tun = self.tunnel.lock().unwrap();
+        let pub_url = tun.public_url.clone();
+        let tunnel_mode = tun.mode.clone();
+        let tunnel_err = tun.error.clone();
+        drop(tun);
+
+        let mcp_url = if pub_url.is_empty() {
+            Value::Null
+        } else {
+            json!(format!("{pub_url}/mcp/{}", self.token))
+        };
+        let sse_url = if pub_url.is_empty() {
+            Value::Null
+        } else {
+            json!(format!("{pub_url}/sse/{}", self.token))
+        };
+
+        let changes: Vec<Value> = match load_changes(&root) {
+            Ok(list) => list
+                .into_iter()
+                .rev()
+                .filter(|c| session_filter.is_empty() || c.session_id == session_filter)
+                .take(8)
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "ts": c.ts,
+                        "summary": c.summary,
+                        "undone": c.undone,
+                        "sessionId": c.session_id,
+                    })
+                })
+                .collect(),
+            Err(e) => vec![json!({
+                "id": 0,
+                "ts": Utc::now().to_rfc3339(),
+                "summary": e.to_string(),
+                "undone": true
+            })],
+        };
+
+        let jobs: Vec<Value> = self
+            .tool_ctx
+            .jobs
+            .lock()
+            .unwrap()
+            .list_snapshots()
+            .into_iter()
+            .map(|j| {
+                json!({
+                    "id": j.id,
+                    "command": j.command,
+                    "status": j.status,
+                    "startedAt": j.started_at,
+                })
+            })
+            .collect();
+
+        json!({
+            "status": "online",
+            "version": APP_VERSION,
+            "port": self.port,
+            "sandbox": self.tool_ctx.sandbox.is_some(),
+            "project": display_path(&root),
+            "recentProjects": *self.recent_projects.read().unwrap(),
+            "readOnly": ro,
+            "disableShell": ds,
+            "skipJail": sj,
+            "toolsCount": tools.len(),
+            "toolNames": tool_names,
+            "sseSessions": sse_count,
+            "sessions": sessions,
+            "uptimeSec": self.started_at.elapsed().as_secs(),
+            "startedAt": self.started_iso,
+            "totalCalls": total_calls,
+            "totalErrors": total_errors,
+            "jobs": jobs,
+            "publicUrl": if pub_url.is_empty() { Value::Null } else { json!(pub_url) },
+            "tunnelMode": tunnel_mode,
+            "tunnelError": if tunnel_err.is_empty() { Value::Null } else { json!(tunnel_err) },
+            "mcpUrl": mcp_url,
+            "sseUrl": sse_url,
+            "dashboardUrl": format!("http://127.0.0.1:{}/", self.port),
+            "recentCalls": recent_calls,
+            "activeCalls": active_calls,
+            "changes": changes,
+        })
+    }
+}
+
+pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
+    if !opts.project.is_dir() && !opts.skip_jail {
+        bail!("Project folder does not exist: {}", opts.project.display());
+    }
+    let project_canon = fs::canonicalize(&opts.project).unwrap_or(opts.project);
+    let token = load_or_create_token(opts.token.as_deref(), opts.rotate_token);
+    let admin_secret = random_hex(32);
+
+    let cfg = load_config();
+    let sandbox = std::env::var("EASY_MCP_SANDBOX")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(sb) = &sandbox {
+        let valid = sb
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        if !valid {
+            bail!("Invalid EASY_MCP_SANDBOX container name: {sb}");
+        }
+    }
+    let sandbox_dir =
+        std::env::var("EASY_MCP_SANDBOX_DIR").unwrap_or_else(|_| "/travail".to_string());
+
+    let mut disable_shell = !opts.enable_shell && std::env::var("EASY_MCP_ENABLE_SHELL").ok().as_deref() != Some("1");
+    let mut read_only = opts.read_only || std::env::var("EASY_MCP_READ_ONLY").ok().as_deref() == Some("1");
+    if !opts.enable_shell && std::env::var("EASY_MCP_ENABLE_SHELL").is_err() {
+        if let Some(b) = cfg.get("disableShell").and_then(|v| v.as_bool()) {
+            disable_shell = b;
+        }
+    }
+    if !opts.read_only && std::env::var("EASY_MCP_READ_ONLY").is_err() {
+        if let Some(b) = cfg.get("readOnly").and_then(|v| v.as_bool()) {
+            read_only = b;
+        }
+    }
+    if sandbox.is_some() {
+        disable_shell = false;
+    }
+
+    let budget_ms = std::env::var("EASY_MCP_BUDGET_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .or_else(|| cfg.get("budgetAppelMs").and_then(|v| v.as_u64()))
+        .unwrap_or(15_000);
+
+    let tunnel_mode = opts
+        .tunnel_mode
+        .or_else(|| std::env::var("EASY_MCP_TUNNEL").ok())
+        .or_else(|| cfg.get("tunnel").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .filter(|m| matches!(m.as_str(), "cloudflare" | "funnel" | "none"))
+        .unwrap_or_else(|| "cloudflare".to_string());
+
+    let recents = add_recent_project(&project_canon.to_string_lossy());
+    let project_arc = Arc::new(RwLock::new(project_canon.clone()));
+    let preview_secret = random_hex(16);
+    let preview_port = start_preview_server(project_arc.clone(), preview_secret.clone())
+        .await
+        .unwrap_or(0);
+
+    let state = AppState {
+        port: opts.port,
+        token: token.clone(),
+        admin_secret,
+        started_at: Instant::now(),
+        started_iso: Utc::now().to_rfc3339(),
+        tool_ctx: ToolContext {
+            project_root: project_arc,
+            read_only: Arc::new(RwLock::new(read_only)),
+            disable_shell: Arc::new(RwLock::new(disable_shell)),
+            skip_jail: Arc::new(RwLock::new(opts.skip_jail)),
+            sandbox,
+            sandbox_dir,
+            jobs: Arc::new(Mutex::new(JobManager::default())),
+            scene: Arc::new(Mutex::new(SceneLog::load_for_project(&project_canon))),
+            write_lock: Arc::new(Mutex::new(())),
+            git_lock: Arc::new(Mutex::new(())),
+            budget_ms,
+        },
+        hub: Arc::new(Mutex::new(SessionHub::default())),
+        tunnel: Arc::new(Mutex::new(TunnelState {
+            mode: tunnel_mode.clone(),
+            public_url: std::env::var("EASY_MCP_PUBLIC_URL")
+                .unwrap_or_default()
+                .trim_end_matches('/')
+                .to_string(),
+            error: String::new(),
+            child: None,
+        })),
+        preview_port: Arc::new(RwLock::new(preview_port)),
+        preview_secret,
+        recent_projects: Arc::new(RwLock::new(recents)),
+    };
+
+    let listener = TcpListener::bind(("127.0.0.1", opts.port))
+        .await
+        .with_context(|| {
+            format!(
+                "Port {} is already in use — stop the old instance or pass --port <n>",
+                opts.port
+            )
+        })?;
+
+    println!(
+        "Easy MCP (Rust) listening on http://127.0.0.1:{} — project: {}",
+        opts.port,
+        project_canon.display()
+    );
+    state.write_activity();
+    state.write_admin_file();
+
+    // Background activity heartbeat when jobs are running
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                if st.tool_ctx.jobs.lock().unwrap().running_count() > 0 {
+                    st.write_activity();
+                }
+            }
+        });
+    }
+
+    // Start tunnel asynchronously
+    {
+        let tun = state.tunnel.clone();
+        let mode = tunnel_mode.clone();
+        let p = opts.port;
+        let tok = token.clone();
+        tokio::spawn(async move {
+            if let Err(e) = start_tunnel(tun.clone(), &mode, p, tok).await {
+                tun.lock().unwrap().error = e.to_string();
+            }
+        });
+    }
+
+    let app = Router::new()
+        .fallback(any(dispatch_request))
+        .with_state(state.clone());
+
+    let shutdown_state = state.clone();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            stop_tunnel(&shutdown_state.tunnel);
+            let _ = fs::remove_file(admin_file(shutdown_state.port));
+        })
+        .await?;
+
+    stop_tunnel(&state.tunnel);
+    let _ = fs::remove_file(admin_file(state.port));
+    Ok(())
+}
+
+fn add_cors(headers: &mut HeaderMap) {
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS, DELETE, HEAD"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(
+            "Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, x-easy-mcp-token, x-api-key, mcp-method, mcp-name, *",
+        ),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("Mcp-Session-Id, MCP-Protocol-Version, *"),
+    );
+}
+
+fn check_mcp_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+    path_token: Option<&str>,
+) -> bool {
+    let candidates = [
+        path_token.map(|s| s.to_string()),
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+            .map(|s| s.trim().to_string()),
+        headers
+            .get("x-easy-mcp-token")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string()),
+        headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string()),
+        query.get("token").cloned(),
+    ];
+
+    for cand in candidates.into_iter().flatten() {
+        if safe_equal(&cand, &state.token) {
+            return true;
+        }
+        if let Some(sid) = query.get("sessionId") {
+            let hub = state.hub.lock().unwrap();
+            if let Some(expected) = hub.sse_tokens.get(sid) {
+                if safe_equal(&cand, expected) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn decode_path_token(raw: &str) -> Result<String, ()> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return Err(());
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .map(|c| c.into_owned())
+        .map_err(|_| ())
+}
+
+async fn dispatch_request(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    // 1. Parse path & optional /mcp/<token> or /sse/<token>
+    let raw_path = uri.path();
+    let mut path_token: Option<String> = None;
+    let mut pathname = raw_path.to_string();
+
+    if let Some(rest) = raw_path.strip_prefix("/mcp/") {
+        let trimmed = rest.trim_end_matches('/');
+        if !trimmed.is_empty() && !trimmed.contains('/') {
+            match decode_path_token(trimmed) {
+                Ok(decoded) => {
+                    path_token = Some(decoded);
+                    pathname = "/mcp".to_string();
+                }
+                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+            }
+        } else if trimmed.is_empty() {
+            pathname = "/mcp".to_string();
+        }
+    } else if let Some(rest) = raw_path.strip_prefix("/sse/") {
+        let trimmed = rest.trim_end_matches('/');
+        if !trimmed.is_empty() && !trimmed.contains('/') {
+            match decode_path_token(trimmed) {
+                Ok(decoded) => {
+                    path_token = Some(decoded);
+                    pathname = "/sse".to_string();
+                }
+                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+            }
+        } else if trimmed.is_empty() {
+            pathname = "/sse".to_string();
+        }
+    }
+
+    // 2. Host & browser-to-localhost hardening
+    if headers
+        .get("access-control-request-private-network")
+        .and_then(|v| v.to_str().ok())
+        == Some("true")
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let pub_url = state.tunnel.lock().unwrap().public_url.clone();
+    if !host_allowed(host, state.port, &pub_url) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if is_loopback_host(host)
+        && method != Method::GET
+        && method != Method::HEAD
+        && headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            == Some("cross-site")
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    let is_cors_path = matches!(pathname.as_str(), "/mcp" | "/sse" | "/messages");
+    if method == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        if is_cors_path {
+            add_cors(resp.headers_mut());
+        }
+        return resp;
+    }
+
+    // 3. Admin routes (local only, never via tunnel)
+    let is_admin = pathname == "/" || pathname == "/dashboard" || pathname.starts_with("/api/");
+    if is_admin {
+        let forwarded = headers.contains_key("x-forwarded-for")
+            || headers.contains_key("cf-connecting-ip")
+            || headers.contains_key("x-forwarded-host");
+        if forwarded || !is_loopback_host(host) {
+            return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response();
+        }
+        if pathname.starts_with("/api/") {
+            let adm = headers
+                .get("x-easy-mcp-admin")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !safe_equal(adm, &state.admin_secret) {
+                return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Unauthorized" }))).into_response();
+            }
+        }
+        return handle_admin(state, method, &pathname, &query, body).await;
+    }
+
+    // 4. MCP routes (token-gated)
+    if !check_mcp_auth(&state, &headers, &query, path_token.as_deref()) {
+        let mut resp = (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Unauthorized" }))).into_response();
+        if is_cors_path {
+            add_cors(resp.headers_mut());
+        }
+        return resp;
+    }
+
+    let mut resp = handle_mcp(state, method, &pathname, &headers, &query, body).await;
+    if is_cors_path {
+        add_cors(resp.headers_mut());
+    }
+    resp
+}
+
+async fn handle_admin(
+    state: AppState,
+    method: Method,
+    pathname: &str,
+    query: &HashMap<String, String>,
+    body: Bytes,
+) -> Response {
+    let parse_body = || -> Value { serde_json::from_slice(&body).unwrap_or_else(|_| json!({})) };
+
+    match (method, pathname) {
+        (Method::GET, "/api/dashboard") => {
+            let sess = query.get("session").map(|s| s.as_str()).unwrap_or("");
+            Json(state.dashboard_data(sess)).into_response()
+        }
+        (Method::GET, "/api/status") => {
+            let d = state.dashboard_data("");
+            Json(json!({
+                "status": d["status"],
+                "project": d["project"],
+                "toolsCount": d["toolsCount"],
+                "sseSessions": d["sseSessions"],
+                "uptimeSec": d["uptimeSec"],
+            }))
+            .into_response()
+        }
+        (Method::GET, "/api/scene") => {
+            let depuis = query
+                .get("depuis")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let want_tree = query.get("arbre").map(|s| s == "1").unwrap_or(false);
+            let sess = query.get("session").map(|s| s.as_str()).unwrap_or("");
+
+            let (seq, events) = {
+                let sc = state.tool_ctx.scene.lock().unwrap();
+                (sc.seq, sc.since(depuis, sess))
+            };
+            let sessions = state.hub.lock().unwrap().list_sessions();
+            let pport = *state.preview_port.read().unwrap();
+            let apercu = if pport > 0 {
+                format!("http://127.0.0.1:{pport}/{}/", state.preview_secret)
+            } else {
+                String::new()
+            };
+
+            let mut out = Map::new();
+            out.insert("seq".into(), json!(seq));
+            out.insert("evenements".into(), json!(events));
+            out.insert("sessions".into(), json!(sessions));
+            out.insert("apercu".into(), json!(apercu));
+            out.insert("apercuErreur".into(), json!(""));
+
+            if want_tree {
+                let root = state.tool_ctx.project_root.read().unwrap().clone();
+                let ro_folders = state.tool_ctx.current_read_only_folders();
+                let (rels, is_cut) = tokio::task::spawn_blocking(move || {
+                    let (files, cut) = list_project_files(&root, Duration::from_secs(2));
+                    let total = files.len();
+                    let rels: Vec<String> = files
+                        .iter()
+                        .map(|f| rel_of(&root, &ro_folders, f))
+                        .filter(|r| !is_secret_rel_path(r))
+                        .take(TREE_MAX)
+                        .collect();
+                    (rels, total > TREE_MAX || cut)
+                })
+                .await
+                .unwrap_or_else(|_| (Vec::new(), true));
+                out.insert("arbreCoupe".into(), json!(is_cut));
+                out.insert("arbre".into(), json!(rels));
+            }
+            Json(Value::Object(out)).into_response()
+        }
+        (Method::GET, "/api/settings") => {
+            let ro = *state.tool_ctx.read_only.read().unwrap();
+            let ds = *state.tool_ctx.disable_shell.read().unwrap();
+            let sj = *state.tool_ctx.skip_jail.read().unwrap();
+            Json(json!({ "readOnly": ro, "disableShell": ds, "skipJail": sj })).into_response()
+        }
+        (Method::POST, "/api/settings") => {
+            let b = parse_body();
+            if let Some(v) = b.get("readOnly").and_then(|x| x.as_bool()) {
+                *state.tool_ctx.read_only.write().unwrap() = v;
+            }
+            if let Some(v) = b.get("disableShell").and_then(|x| x.as_bool()) {
+                *state.tool_ctx.disable_shell.write().unwrap() = v;
+            }
+            if let Some(v) = b.get("skipJail").and_then(|x| x.as_bool()) {
+                *state.tool_ctx.skip_jail.write().unwrap() = v;
+            }
+            let ro = *state.tool_ctx.read_only.read().unwrap();
+            let ds = *state.tool_ctx.disable_shell.read().unwrap();
+            let sj = *state.tool_ctx.skip_jail.read().unwrap();
+            let mut patch = Map::new();
+            patch.insert("readOnly".into(), json!(ro));
+            if state.tool_ctx.sandbox.is_none() {
+                patch.insert("disableShell".into(), json!(ds));
+            }
+            let _ = save_config_patch(patch);
+            Json(json!({ "success": true, "readOnly": ro, "disableShell": ds, "skipJail": sj })).into_response()
+        }
+        (Method::POST, "/api/set-project") => {
+            if state.tool_ctx.sandbox.is_some() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "success": false, "error": "Sandbox mode: the project folder is fixed" })),
+                )
+                    .into_response();
+            }
+            let b = parse_body();
+            let p = b.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let pb = PathBuf::from(p);
+            if !pb.is_dir() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "success": false, "error": format!("Folder not found: {p}") })),
+                )
+                    .into_response();
+            }
+            let canon = fs::canonicalize(&pb).unwrap_or(pb);
+            *state.tool_ctx.project_root.write().unwrap() = canon.clone();
+            state.tool_ctx.scene.lock().unwrap().switch_project(&canon);
+            let recents = add_recent_project(&canon.to_string_lossy());
+            *state.recent_projects.write().unwrap() = recents;
+            state.write_admin_file();
+            Json(json!({ "success": true, "project": display_path(&canon) })).into_response()
+        }
+        (Method::POST, "/api/set-tunnel") => {
+            let b = parse_body();
+            let mode = b.get("mode").and_then(|v| v.as_str()).unwrap_or("cloudflare");
+            if !matches!(mode, "cloudflare" | "funnel" | "none") {
+                return Json(json!({ "success": false, "error": format!("Unknown tunnel mode: {mode}") })).into_response();
+            }
+            stop_tunnel(&state.tunnel);
+            let mut patch = Map::new();
+            patch.insert("tunnel".into(), json!(mode));
+            let _ = save_config_patch(patch);
+            let res = start_tunnel(state.tunnel.clone(), mode, state.port, state.token.clone()).await;
+            let tun = state.tunnel.lock().unwrap();
+            let err = res
+                .err()
+                .map(|e| e.to_string())
+                .or_else(|| if tun.error.is_empty() { None } else { Some(tun.error.clone()) });
+            Json(json!({
+                "success": err.is_none(),
+                "tunnelMode": tun.mode,
+                "publicUrl": if tun.public_url.is_empty() { Value::Null } else { json!(tun.public_url) },
+                "error": err,
+            }))
+            .into_response()
+        }
+        (Method::POST, "/api/set-public-url") => {
+            let b = parse_body();
+            let clean = b
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches('/')
+                .to_string();
+            if !clean.starts_with("https://") {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "success": false, "error": "url must be https://..." })),
+                )
+                    .into_response();
+            }
+            state.tunnel.lock().unwrap().public_url = clean.clone();
+            Json(json!({ "success": true, "publicUrl": clean })).into_response()
+        }
+        (Method::POST, "/api/undo") => {
+            let b = parse_body();
+            let id = b.get("id").and_then(|v| v.as_u64());
+            let root = state.tool_ctx.project_root.read().unwrap().clone();
+            let sj = *state.tool_ctx.skip_jail.read().unwrap();
+            let ds = *state.tool_ctx.disable_shell.read().unwrap();
+            let _guard = state.tool_ctx.write_lock.lock().unwrap();
+            match undo_change(&root, &state.tool_ctx.current_read_only_folders(), sj, ds, id) {
+                Ok((_, msg, _)) => Json(json!({ "success": true, "message": msg })).into_response(),
+                Err(e) => Json(json!({ "success": false, "error": e.to_string() })).into_response(),
+            }
+        }
+        (Method::POST, "/api/stop-job") => {
+            let b = parse_body();
+            let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if state.tool_ctx.jobs.lock().unwrap().stop_job(id) {
+                Json(json!({ "success": true })).into_response()
+            } else {
+                (StatusCode::NOT_FOUND, Json(json!({ "success": false, "error": "Unknown job" }))).into_response()
+            }
+        }
+        (Method::POST, "/api/shutdown") => {
+            let port = state.port;
+            let tun = state.tunnel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                stop_tunnel(&tun);
+                let _ = fs::remove_file(admin_file(port));
+                std::process::exit(0);
+            });
+            Json(json!({ "success": true })).into_response()
+        }
+        _ => (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response(),
+    }
+}
+
+async fn handle_mcp(
+    state: AppState,
+    method: Method,
+    pathname: &str,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+    body: Bytes,
+) -> Response {
+    match (method, pathname) {
+        (Method::POST, "/call") => {
+            let b: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = b.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let deadline = Instant::now() + Duration::from_millis(state.tool_ctx.budget_ms);
+            match execute_tool(&state.tool_ctx, name, args, deadline, "").await {
+                Ok(result) => Json(json!({ "success": true, "result": result })).into_response(),
+                Err(e) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "success": false, "error": e.to_string() })),
+                )
+                    .into_response(),
+            }
+        }
+        (Method::HEAD, "/mcp") => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (
+                    header::HeaderName::from_static("mcp-protocol-version"),
+                    DEFAULT_PROTOCOL_VERSION,
+                ),
+            ],
+        )
+            .into_response(),
+        (Method::POST, "/mcp") => {
+            let parsed: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(_) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": null,
+                            "error": { "code": -32700, "message": "Parse error" }
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+            let is_batch = parsed.is_array();
+            let messages = if is_batch {
+                parsed.as_array().cloned().unwrap_or_default()
+            } else {
+                vec![parsed]
+            };
+
+            let is_init = messages
+                .iter()
+                .any(|m| m.get("method").and_then(|v| v.as_str()) == Some("initialize"));
+            let mut session_id = headers
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+                .or_else(|| query.get("sessionId").cloned())
+                .unwrap_or_default();
+            if is_init {
+                session_id = random_hex(16);
+                state.hub.lock().unwrap().touch_session(&session_id, None, None);
+            } else if !session_id.is_empty() {
+                state.hub.lock().unwrap().touch_session(&session_id, None, None);
+            }
+
+            let mut outs = Vec::new();
+            for m in messages {
+                if let Some(out) = handle_rpc(m, &session_id, &state.hub, &state.tool_ctx, || {
+                    state.write_activity()
+                })
+                .await
+                {
+                    outs.push(out);
+                }
+            }
+
+            let proto_ver = state
+                .hub
+                .lock()
+                .unwrap()
+                .sessions
+                .get(&session_id)
+                .map(|s| s.protocol_version.clone())
+                .unwrap_or_else(|| DEFAULT_PROTOCOL_VERSION.to_string());
+
+            if outs.is_empty() {
+                let mut resp = StatusCode::ACCEPTED.into_response();
+                if let Ok(v) = HeaderValue::from_str(&proto_ver) {
+                    resp.headers_mut().insert("mcp-protocol-version", v);
+                }
+                if !session_id.is_empty() {
+                    if let Ok(v) = HeaderValue::from_str(&session_id) {
+                        resp.headers_mut().insert("mcp-session-id", v);
+                    }
+                }
+                return resp;
+            }
+
+            let payload = if is_batch { Value::Array(outs) } else { outs.remove(0) };
+            let sse_id = query
+                .get("sessionId")
+                .map(|s| s.as_str())
+                .unwrap_or(&session_id);
+            if !sse_id.is_empty() {
+                if let Some(tx) = state.hub.lock().unwrap().sse_senders.get(sse_id) {
+                    let _ = tx.send(payload.to_string());
+                }
+            }
+
+            let accept = headers
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let wants_only_sse = accept.contains("text/event-stream")
+                && !accept.contains("application/json")
+                && !accept.contains("*/*");
+
+            let mut resp = if wants_only_sse {
+                let sse_body = format!("event: message\ndata: {payload}\n\n");
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "text/event-stream; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-cache, no-transform"),
+                    ],
+                    sse_body,
+                )
+                    .into_response()
+            } else {
+                Json(payload).into_response()
+            };
+            if let Ok(v) = HeaderValue::from_str(&proto_ver) {
+                resp.headers_mut().insert("mcp-protocol-version", v);
+            }
+            if !session_id.is_empty() {
+                if let Ok(v) = HeaderValue::from_str(&session_id) {
+                    resp.headers_mut().insert("mcp-session-id", v);
+                }
+            }
+            resp
+        }
+        (Method::GET, "/mcp") => {
+            let accept = headers
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !accept.contains("text/event-stream") {
+                let ro = *state.tool_ctx.read_only.read().unwrap();
+                let ds = *state.tool_ctx.disable_shell.read().unwrap();
+                let tools = tool_definitions(ro, ds, state.tool_ctx.sandbox.is_some());
+                let names: Vec<String> = tools
+                    .iter()
+                    .filter_map(|t| t["name"].as_str().map(|s| s.to_string()))
+                    .collect();
+                return Json(json!({
+                    "status": "online",
+                    "service": "Easy MCP",
+                    "protocolVersion": DEFAULT_PROTOCOL_VERSION,
+                    "transports": ["streamable-http", "sse"],
+                    "toolsCount": tools.len(),
+                    "tools": names,
+                }))
+                .into_response();
+            }
+
+            let sid = headers
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| random_hex(16));
+            let (tx, rx) = mpsc::unbounded_channel::<String>();
+            state.hub.lock().unwrap().touch_session(&sid, None, None);
+            state.hub.lock().unwrap().sse_senders.insert(sid.clone(), tx);
+
+            let init_comment = tokio_stream::once(Ok::<Event, std::convert::Infallible>(
+                Event::default().comment("connected"),
+            ));
+            let msg_stream = UnboundedReceiverStream::new(rx)
+                .map(|data| Ok::<Event, std::convert::Infallible>(Event::default().event("message").data(data)));
+            Sse::new(init_comment.chain(msg_stream))
+                .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping"))
+                .into_response()
+        }
+        (Method::DELETE, "/mcp") => {
+            if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+                let mut hub = state.hub.lock().unwrap();
+                hub.sessions.remove(sid);
+                hub.sse_senders.remove(sid);
+            }
+            StatusCode::OK.into_response()
+        }
+        (Method::GET, "/sse") => {
+            let sid = random_hex(8);
+            let sse_tok = random_hex(16);
+            let (tx, rx) = mpsc::unbounded_channel::<String>();
+            {
+                let mut hub = state.hub.lock().unwrap();
+                hub.sse_senders.insert(sid.clone(), tx);
+                hub.sse_tokens.insert(sid.clone(), sse_tok.clone());
+            }
+            let endpoint = format!("/messages?token={sse_tok}&sessionId={sid}");
+            let init_stream = tokio_stream::once(Ok::<Event, std::convert::Infallible>(
+                Event::default().event("endpoint").data(endpoint),
+            ));
+            let msg_stream = UnboundedReceiverStream::new(rx)
+                .map(|data| Ok::<Event, std::convert::Infallible>(Event::default().event("message").data(data)));
+            Sse::new(init_stream.chain(msg_stream))
+                .keep_alive(KeepAlive::new().interval(Duration::from_secs(25)).text("ping"))
+                .into_response()
+        }
+        (Method::POST, "/messages") => {
+            let sid = query.get("sessionId").cloned().unwrap_or_default();
+            let msg: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            if !sid.is_empty() {
+                state.hub.lock().unwrap().touch_session(&sid, None, None);
+            }
+            if let Some(out) = handle_rpc(msg, &sid, &state.hub, &state.tool_ctx, || {
+                state.write_activity()
+            })
+            .await
+            {
+                if let Some(tx) = state.hub.lock().unwrap().sse_senders.get(&sid) {
+                    let _ = tx.send(out.to_string());
+                }
+            }
+            StatusCode::ACCEPTED.into_response()
+        }
+        _ => (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response(),
+    }
+}

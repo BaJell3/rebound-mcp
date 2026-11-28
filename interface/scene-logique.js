@@ -38,19 +38,41 @@
     return out;
   }
 
-  const MOTS = new Set('function const let var local end then if else elseif for while return import from export class def async await new true false nil null None True False in of do and or not self this try catch except with yield break continue switch case match fn pub use struct impl'.split(' '));
+  const MOTS = new Set('function const let var local end then if else elseif for while return import from export class def async await new true false nil null None True False in of do and or not self this try catch except with yield break continue switch case match fn pub use struct impl type interface enum extends implements static readonly private public protected'.split(' '));
   const COMMENTAIRE = { lua: '--', luau: '--', sql: '--', hs: '--', py: '#', sh: '#', ps1: '#', psm1: '#', rb: '#', yml: '#', yaml: '#', toml: '#', r: '#', ini: ';' };
   const echappe = t => t.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
   const regexCache = {};
   function jetons(ext) {
+    if (ext === 'html' || ext === 'htm' || ext === 'xml' || ext === 'svg') {
+      return regexCache._html ||= /(<!--[\s\S]*?(?:-->|$)|<\/?[A-Za-z][\w:-]*|\/?>|"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?|\b[A-Za-z_:][\w:-]*(?==))/g;
+    }
+    if (ext === 'css' || ext === 'scss') {
+      return regexCache._css ||= /(\/\*[\s\S]*?(?:\*\/|$)|"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?|#[0-9a-fA-F]{3,8}\b|--[\w-]+|\b\d[\d._]*(?:px|em|rem|%|vh|vw|s|ms|deg|fr)?\b|[A-Za-z-]+(?=\s*:)|@[A-Za-z-]+)/g;
+    }
+    if (ext === 'json') {
+      return regexCache._json ||= /("(?:[^"\\]|\\.)*"\s*(?=:)|"(?:[^"\\]|\\.)*"|\b(?:true|false|null)\b|-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)/g;
+    }
     const c = COMMENTAIRE[ext] || '//';
     return regexCache[c] ||= new RegExp(`(${c.replace(/[/]/g, '\\/')}.*$|"(?:[^"\\\\]|\\\\.)*"?|'(?:[^'\\\\]|\\\\.)*'?|\`[^\`]*\`?|\\b\\d[\\d._]*\\b|[A-Za-z_]\\w*)`, 'g');
   }
   // Syntax-highlighted HTML for one line; all text goes through echappe (content comes from AI-edited files).
   function surligner(ligne, ext) {
     let out = '', i = 0;
+    const isHtml = ext === 'html' || ext === 'htm' || ext === 'xml' || ext === 'svg';
+    const isCss = ext === 'css' || ext === 'scss';
+    const isJson = ext === 'json';
     for (const m of ligne.matchAll(jetons(ext))) {
-      const s = m[0], cls = /^["'`]/.test(s) ? 's' : /^\d/.test(s) ? 'n' : MOTS.has(s) ? 'k' : /^[A-Za-z_]/.test(s) ? '' : 'c';
+      const s = m[0];
+      let cls = '';
+      if (isHtml) {
+        cls = s.startsWith('<!--') ? 'c' : s.startsWith('<') || s.endsWith('>') ? 'k' : /^["']/.test(s) ? 's' : 'n';
+      } else if (isCss) {
+        cls = s.startsWith('/*') ? 'c' : /^["']/.test(s) ? 's' : /^#|^\d/.test(s) ? 'n' : 'k';
+      } else if (isJson) {
+        cls = /^"/.test(s) ? (ligne[m.index + s.length] === ':' ? 'k' : 's') : /^-?\d/.test(s) ? 'n' : 'k';
+      } else {
+        cls = /^["'`]/.test(s) ? 's' : /^\d/.test(s) ? 'n' : MOTS.has(s) ? 'k' : /^[A-Za-z_]/.test(s) ? '' : 'c';
+      }
       out += echappe(ligne.slice(i, m.index)) + (cls ? `<span class="${cls}">${echappe(s)}</span>` : echappe(s));
       i = m.index + s.length;
     }
@@ -67,6 +89,20 @@
   // Change markers for scrollbar: position (0 to 1) and kind of each changed line.
   const reperes = types => types.map((t, i) => ({ t, pos: i / Math.max(1, types.length) })).filter(r => r.t === '+' || r.t === '-');
 
-  const api = { diffLignes, fenetre, surligner, echappe, choisirEntree, reperes };
+  // Recording format: prefer hardware-accelerated H.264 (avc3 allows window resize without crashing MediaRecorder),
+  // avoiding CPU-heavy browser AV1/VP9 that drop frames on screen capture. Bitrate is capped for UI/code content.
+  function choisirFilm(supporte, ffmpeg, largeur, hauteur) {
+    const H264_AVC3 = 'video/mp4;codecs=avc3.640033', H264_AVC1 = 'video/mp4;codecs=avc1.640033';
+    const H264_WEBM = 'video/webm;codecs=h264', VP8 = 'video/webm;codecs=vp8', VP9 = 'video/webm;codecs=vp9';
+    const choix = [H264_AVC3, H264_AVC1, H264_WEBM, VP8, VP9, 'video/webm'];
+    const type = choix.find(m => supporte(m)) || 'video/webm';
+    const pixels = Math.max(1, (largeur || 1920) * (hauteur || 1080));
+    const debit = ffmpeg
+      ? Math.min(6e6, Math.max(2.5e6, Math.round(pixels * 2.5)))
+      : Math.min(3.5e6, Math.max(1.5e6, Math.round(pixels * 1.4)));
+    return { type, ext: type.startsWith('video/mp4') ? 'mp4' : 'webm', debit };
+  }
+
+  const api = { diffLignes, fenetre, surligner, echappe, choisirEntree, reperes, choisirFilm };
   if (typeof module !== 'undefined') module.exports = api; else racine.SceneLogique = api;
 })(this);

@@ -32,8 +32,19 @@ Fork of [mrkaylabs/easy-mcp](https://github.com/mrkaylabs/easy-mcp) (MIT). Same 
 - Top bar (sandbox state, folder, copy MCP link, stop) and tabs: **Studio**, **Session**, **Launch**, **Settings**. Several themes.
 - **Studio**: live file tree (read in blue, written in green, created files slide in, deleted ones are struck out), the edited file with removed lines fading out in red and new lines typed in green with syntax colors, change markers in the scrollbar, a terminal that scrolls the AI's commands, and a gradient halo while the AI works.
 - **Site preview**: the project's HTML page in a frame, reloaded on every write, outlined in blue when the AI touches it. Served by a separate local-only server (secret URL, never behind the tunnel, jailed to the folder, no `.git`, no secret files, Host header checked).
-- **In-window fullscreen** (Esc to leave) and a **Record** button that saves a `.webm` video of the window.
+- **In-window fullscreen** (Esc to leave) and a **Record** button that saves a video of the window. With `ffmpeg` installed it is re-encoded with the best encoder your machine has (graphics card AV1 first, then HEVC, software AV1, H.264); without it the browser records in the most compact codec it offers.
 - Several folders at once, each with its own port and tunnel.
+
+## Native Rust binary (cross-platform)
+
+`rust/` contains a single-binary Rust implementation (`easy-mcp`) covering the MCP server, Studio UI server (with embedded frontend assets), local preview server, idle supervisor, and Docker sandbox controller:
+
+```
+cd rust
+cargo build --release
+```
+
+Run `easy-mcp ui` (or `easy-mcp` with no arguments) to launch the Studio UI, or `easy-mcp serve /path/to/project` for headless MCP.
 
 ## Quick start
 
@@ -48,13 +59,15 @@ node easy-mcp.js /path/to/your/project
 
 Launched without a folder it refuses (upstream shared its own code). On Windows, `INSTALLER.cmd` sets up the window, shortcuts and the optional sandbox; `README-WINDOWS.txt` (English) and `LISEZ-MOI.txt` (French) are the step-by-step guides.
 
-Then paste the MCP link into your client: Gemini Web → `gemini.google.com/customize/connectors` → add a custom connector. Upstream documents tunnel modes (Cloudflare quick tunnel, or Tailscale Funnel for a fixed address) and options; they still apply.
+Then paste the MCP link into your client: Gemini Web -> `gemini.google.com/customize/connectors` -> add a custom connector. Upstream documents tunnel modes (Cloudflare quick tunnel, or Tailscale Funnel for a fixed address) and options; they still apply.
 
 ## Tests
 
 ```
-node test-durci.js && node test-historique.js && node test-git-lecture.js && node test-multi.js && node test-batch.js && node test-correctifs.js && node test-scene.js
+node test-durci.js && node test-historique.js && node test-git-lecture.js && node test-multi.js && node test-batch.js && node test-correctifs.js && node test-scene.js && node test-langue.js && node test-compat-agents.js && node test-multisession.js
 ```
+
+Rust end-to-end suite (requires compiled binary): `node test-rust.js`.
 
 Windows only: `pwsh -File superviseur/test-logique.ps1`, `pwsh -File test-fermeture.ps1`, `pwsh -File reglages/test-donnees.ps1`. `test-bac-a-sable.js` needs Docker.
 

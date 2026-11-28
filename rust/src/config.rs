@@ -1,0 +1,297 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
+
+use anyhow::{Context, Result};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Returns `~/.easy-mcp` on all platforms. Windows: USERPROFILE first, like Node's os.homedir()
+/// (dirs::home_dir ignores it, which made isolated test homes write into the real profile).
+pub fn easy_mcp_home() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let home = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir);
+    #[cfg(not(target_os = "windows"))]
+    let home = dirs::home_dir();
+    home.unwrap_or_else(|| PathBuf::from(".")).join(".easy-mcp")
+}
+
+/// Returns the platform-appropriate local state directory:
+/// - Windows: `%LOCALAPPDATA%`
+/// - Linux: `$XDG_DATA_HOME/easy-mcp` or `~/.local/share/easy-mcp`
+/// - macOS: `~/Library/Application Support/easy-mcp`
+pub fn local_state_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local);
+        }
+    }
+    dirs::data_local_dir()
+        .unwrap_or_else(easy_mcp_home)
+        .join("easy-mcp")
+}
+
+pub fn config_file() -> PathBuf {
+    easy_mcp_home().join("config.json")
+}
+
+pub fn token_file() -> PathBuf {
+    easy_mcp_home().join("token")
+}
+
+pub fn recent_projects_file() -> PathBuf {
+    easy_mcp_home().join("recent-projects.json")
+}
+
+pub fn activity_file(port: u16) -> PathBuf {
+    easy_mcp_home().join(format!("activite-{port}.json"))
+}
+
+pub fn admin_file(port: u16) -> PathBuf {
+    easy_mcp_home().join(format!("admin-{port}.json"))
+}
+
+pub fn ui_server_file() -> PathBuf {
+    local_state_dir().join("easy-mcp-interface.json")
+}
+
+pub fn sandbox_state_file() -> PathBuf {
+    local_state_dir().join("easy-mcp-bac-a-sable.json")
+}
+
+pub fn supervisor_state_file() -> PathBuf {
+    local_state_dir().join("easy-mcp-superviseur.json")
+}
+
+pub fn supervisor_log_file() -> PathBuf {
+    local_state_dir().join("easy-mcp-superviseur.log")
+}
+
+pub fn random_hex(num_bytes: usize) -> String {
+    let mut buf = vec![0u8; num_bytes];
+    rand::rng().fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+pub fn load_json_object(path: &Path) -> Map<String, Value> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+pub fn load_config() -> Map<String, Value> {
+    load_json_object(&config_file())
+}
+
+pub fn save_config_patch(patch: Map<String, Value>) -> Result<()> {
+    let path = config_file();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut current = load_config();
+    for (k, v) in patch {
+        current.insert(k, v);
+    }
+    let json = serde_json::to_string_pretty(&Value::Object(current))? + "\n";
+    write_atomic(&path, json.as_bytes(), false)?;
+    Ok(())
+}
+
+pub fn write_atomic(path: &Path, bytes: &[u8], owner_only: bool) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{fname}.{}.{}.tmp", std::process::id(), random_hex(4)));
+    fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    if owner_only {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    let _ = owner_only;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("atomic rename failed: {}", path.display()));
+    }
+    Ok(())
+}
+
+pub fn load_or_create_token(explicit: Option<&str>, rotate: bool) -> String {
+    if let Some(t) = explicit.filter(|s| !s.trim().is_empty()) {
+        return t.trim().to_string();
+    }
+    if let Ok(env_t) = std::env::var("EASY_MCP_TOKEN") {
+        if !env_t.trim().is_empty() {
+            return env_t.trim().to_string();
+        }
+    }
+    let path = token_file();
+    if !rotate {
+        if let Ok(saved) = fs::read_to_string(&path) {
+            let trimmed = saved.trim();
+            if trimmed.len() >= 32 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                return trimmed.to_string();
+            }
+        }
+    }
+    let fresh = random_hex(24);
+    let _ = write_atomic(&path, format!("{fresh}\n").as_bytes(), true);
+    fresh
+}
+
+pub fn load_recent_projects() -> Vec<String> {
+    fs::read_to_string(recent_projects_file())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn add_recent_project(dir: &str) -> Vec<String> {
+    let mut list = vec![dir.to_string()];
+    for item in load_recent_projects() {
+        if !list.iter().any(|x| x.eq_ignore_ascii_case(&item)) {
+            list.push(item);
+        }
+    }
+    list.truncate(10);
+    if let Ok(json) = serde_json::to_string_pretty(&list) {
+        let _ = write_atomic(&recent_projects_file(), json.as_bytes(), false);
+    }
+    list
+}
+
+/// Locates the repository root (the directory containing `interface/` and `bac-a-sable/`),
+/// checking the executable directory, its ancestors, and the current working directory.
+pub fn find_repo_root() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1) {
+            if ancestor.join("interface").join("index.html").is_file() {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            if ancestor.join("interface").join("index.html").is_file() {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Loads read-only lent folders (`@name/path`) from `EASY_MCP_LECTURE` or config `lecture`.
+pub fn load_read_only_folders() -> HashMap<String, PathBuf> {
+    let raw: Value = std::env::var("EASY_MCP_LECTURE")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .or_else(|| load_config().get("lecture").cloned())
+        .unwrap_or(Value::Object(Map::new()));
+
+    let mut out = HashMap::new();
+    let Some(obj) = raw.as_object() else {
+        return out;
+    };
+    for (name, val) in obj {
+        let valid_name = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-');
+        if !valid_name {
+            continue;
+        }
+        if let Some(p) = val.as_str() {
+            let pb = PathBuf::from(p);
+            if pb.exists() {
+                let resolved = fs::canonicalize(&pb).unwrap_or(pb);
+                out.insert(name.clone(), resolved);
+            }
+        }
+    }
+    out
+}
+
+/// Returns read-only lent folders with automatic hot-reload when `config.json` changes on disk.
+pub fn current_read_only_folders() -> Arc<HashMap<String, PathBuf>> {
+    if std::env::var("EASY_MCP_LECTURE").is_ok() {
+        return Arc::new(load_read_only_folders());
+    }
+    type CacheEntry = (PathBuf, Option<SystemTime>, Arc<HashMap<String, PathBuf>>);
+    static CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
+    let cfg_path = config_file();
+    let mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+    let mut guard = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+    if let Some((ref p, cached_m, ref map)) = *guard {
+        if *p == cfg_path && cached_m == mtime {
+            return Arc::clone(map);
+        }
+    }
+    let fresh = Arc::new(load_read_only_folders());
+    *guard = Some((cfg_path, mtime, Arc::clone(&fresh)));
+    fresh
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminRecord {
+    pub pid: u32,
+    pub port: u16,
+    pub admin: String,
+    // Defaults: records written by server.js lack these fields; they must still parse so dead ones get cleaned up.
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub sandbox: bool,
+    #[serde(rename = "startedAt", default)]
+    pub started_at: String,
+}
+
+/// Path for display: drops the Windows verbatim prefix (`\\?\`) that `fs::canonicalize` adds.
+pub fn display_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+pub fn expand_env_vars(input: &str) -> String {
+    let mut out = input.to_string();
+    // Expand Windows-style %VAR%
+    let mut cursor = 0;
+    while let Some(rel_start) = out[cursor..].find('%') {
+        let start = cursor + rel_start;
+        if let Some(rel_end) = out[start + 1..].find('%') {
+            let end = start + 1 + rel_end;
+            let var_name = &out[start + 1..end];
+            if !var_name.is_empty() && var_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                if let Ok(val) = std::env::var(var_name) {
+                    out.replace_range(start..=end, &val);
+                    cursor = start + val.len();
+                    continue;
+                }
+            }
+            cursor = end + 1;
+            continue;
+        }
+        break;
+    }
+    // Expand leading ~
+    if let Some(rest) = out.strip_prefix("~/").or_else(|| out.strip_prefix("~\\")) {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest).to_string_lossy().into_owned();
+        }
+    }
+    out
+}

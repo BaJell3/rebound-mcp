@@ -2,3 +2,4 @@ node_modules/
 *.log
 *.ouverture
 *.bak
+rust/target/

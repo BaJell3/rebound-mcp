@@ -113,13 +113,13 @@ const REGISTRE = process.env.EASY_MCP_REGISTRE || loadConfig().registre || '';
 function serverInstructions() {
   const lines = ["Before any task, read AGENTS.md at the root of the shared folder if it exists, then the files it points to.",
     "Your tool calls per response are limited: group them with batch (up to 50 calls in one, consecutive reads run in parallel), read_files for multiple files, and search_files / find_files instead of opening files one by one.",
-    "Grouped reads: batch_read (read-only calls, in parallel, no confirmation prompts); writes grouped into a single batch (the user confirms each write: one prompt for the whole batch).",
+    "Grouped reads: batch_read (read-only calls, in parallel, zero confirmation prompts). For writes, ALWAYS group multiple file creations with write_files, multiple edits in one file with edit_file edits[], or mixed write sequences into a single batch so the user gets at most ONE confirmation prompt per turn.",
     `Every reply returns in under ${Math.round(BUDGET_MS / 1000)} s: an oversized batch stops and lists the calls NOT run (resend them); a longer command continues as a background job (job_status).`,
     "If a call timed out on your side, it may still have executed: check with list_changes (files), git_status, or list_jobs before retrying it.",
     "Git repository in a subfolder: use the repo parameter on git tools (get_current_project lists repositories in the folder).",
     "Every write, move, or deletion is recorded: list_changes lists them, undo_change reverts them (tell the user after an error).",
     "Paths outside this folder are inaccessible, except read-only lent folders read via @name/path (list_directory on \"@\" lists them): for any tool below, suggest it to the user to run locally."];
-  if (Object.keys(LECTURE).length) lines.push('Read-only folders: ' + Object.keys(LECTURE).map(n => '@' + n).join(', ') + '.');
+  if (Object.keys(getLecture()).length) lines.push('Read-only folders: ' + Object.keys(getLecture()).map(n => '@' + n).join(', ') + '.');
   // Drive sync maintained by Gemini itself (its Google Drive access): re-read on every connection, empty = no instruction.
   const drive = (process.env.EASY_MCP_DRIVE ?? loadConfig().driveGemini ?? 'IA-Projets').trim();
   if (drive) lines.push(`Google Drive: keep the folder "${drive}/${path.basename(projectRoot)}" up to date at the root of this account's Drive using your Drive access (create it if missing). At the end of each task, copy the project state notes there (NEXT_SESSION.md, DECISIONS.md, modified notes) so they remain available when this PC is off. If you cannot write to Drive, tell the user.`);
@@ -290,7 +290,7 @@ setInterval(() => { if ([...jobs.values()].some(j => j.status === 'running')) wr
 // the admin secret here, stored next to the token (same user-profile protection). Removed on exit.
 const adminFile = path.join(os.homedir(), '.easy-mcp', `admin-${PORT}.json`);
 function writeAdminFile() {
-  try { fs.writeFileSync(adminFile, JSON.stringify({ pid: process.pid, port: PORT, admin: ADMIN_SECRET }), { mode: 0o600 }); }
+  try { fs.writeFileSync(adminFile, JSON.stringify({ pid: process.pid, port: PORT, admin: ADMIN_SECRET, project: projectRoot, sandbox: !!SANDBOX, startedAt: new Date(startedAt).toISOString() }), { mode: 0o600 }); }
   catch (err) { console.error(`Admin file not written (${adminFile}): ${err.message}`); }
 }
 process.on('exit', () => { try { fs.unlinkSync(adminFile); } catch {} });   // already gone: ignore
@@ -312,12 +312,18 @@ process.on('exit', () => {
 });
 for (const s of ['SIGINT', 'SIGTERM', 'SIGBREAK', 'SIGHUP']) process.on(s, () => process.exit(0));
 
-function recordCall(tool, ok, ms, cible = '') {
+let callSeq = 0;
+function recordCall(tool, ok, ms, cible = '', sessionId = '', isBatch = false) {
   lastCallAt = new Date().toISOString();
   writeActivity();
   totalCalls++;
   if (!ok) totalErrors++;
-  recentCalls.unshift({ ts: new Date().toISOString(), tool, ok, ms, cible });
+  if (sessionId) {
+    const s = touchSession(sessionId);
+    s.calls++;
+    if (!ok) s.errors++;
+  }
+  recentCalls.unshift({ id: ++callSeq, ts: new Date().toISOString(), tool, ok, ms, cible, ...(isBatch ? { isBatch: true } : {}), ...(sessionId ? { sessionId } : {}) });
   if (recentCalls.length > 100) recentCalls.length = 100;
 }
 
@@ -336,19 +342,30 @@ function realpathOrAncestor(abs) {
 }
 // Read-only lent folders (skills, shared notes...): config "lecture" { name: path } or EASY_MCP_LECTURE (JSON).
 // Gemini accesses them via "@name/path"; no write tool accepts them (resolveInProject rejects "@").
-const LECTURE = (() => {
+let _lectureCache = { mtime: -1, map: {} };
+function getLecture() {
+  if (process.env.EASY_MCP_LECTURE) {
+    try {
+      const l = JSON.parse(process.env.EASY_MCP_LECTURE);
+      return Object.fromEntries(Object.entries(l).filter(([n, d]) => /^[\w.-]+$/.test(n) && typeof d === 'string' && fs.existsSync(d)).map(([n, d]) => [n, path.resolve(d)]));
+    } catch (e) { console.error(`Read-only folders unreadable: ${e.message}`); return {}; }
+  }
+  let mtime = 0;
+  try { mtime = fs.statSync(CONFIG_FILE).mtimeMs; } catch {}
+  if (mtime === _lectureCache.mtime) return _lectureCache.map;
   let l = {};
-  try { l = process.env.EASY_MCP_LECTURE ? JSON.parse(process.env.EASY_MCP_LECTURE) : (loadConfig().lecture || {}); }
-  catch (e) { console.error(`Read-only folders unreadable: ${e.message}`); }
-  return Object.fromEntries(Object.entries(l).filter(([n, d]) => /^[\w.-]+$/.test(n) && typeof d === 'string' && fs.existsSync(d)).map(([n, d]) => [n, path.resolve(d)]));
-})();
+  try { l = loadConfig().lecture || {}; } catch (e) { console.error(`Read-only folders unreadable: ${e.message}`); }
+  const map = Object.fromEntries(Object.entries(l).filter(([n, d]) => /^[\w.-]+$/.test(n) && typeof d === 'string' && fs.existsSync(d)).map(([n, d]) => [n, path.resolve(d)]));
+  _lectureCache = { mtime, map };
+  return map;
+}
 const SECRET_NAME = /^\.env|^\.netrc$|^\.npmrc$|^\.pypirc$|^id_(rsa|ed25519|ecdsa)|\.(pem|key|p12|pfx|kdbx)$|secret|credential|(^|[._-])tokens?(\.(json|txt)|$)|password|cookie/i;
 function resolveRead(p) {
   const m = /^@([^/\\]*)(?:[/\\](.*))?$/.exec(String(p || ''));
   if (!m) return resolveInProject(p);
-  if (!m[1]) throw new Error(`Read-only folders: ${Object.keys(LECTURE).map(n => '@' + n).join(', ') || 'none'}`);
-  const root = LECTURE[m[1]];
-  if (!root) throw new Error(`Unknown read-only folder: @${m[1]} (known: ${Object.keys(LECTURE).map(n => '@' + n).join(', ') || 'none'})`);
+  if (!m[1]) throw new Error(`Read-only folders: ${Object.keys(getLecture()).map(n => '@' + n).join(', ') || 'none'}`);
+  const root = getLecture()[m[1]];
+  if (!root) throw new Error(`Unknown read-only folder: @${m[1]} (known: ${Object.keys(getLecture()).map(n => '@' + n).join(', ') || 'none'})`);
   return jailIn(root, m[2] || '.', p);
 }
 function resolveInProject(p) {
@@ -361,7 +378,7 @@ function jailIn(rootDir, p, shown = p) {
   const abs = path.resolve(rootDir, String(p || '.'));
   p = shown;
   // durci: Windows alternate data streams (file::$DATA) and 8.3 short names (DIR~1).
-  if (process.platform === 'win32' && (abs.slice(2).includes(':') || /[\\/][^\\/]*~\d/.test(abs))) {
+  if (/::\$|\$DATA/i.test(abs) || (process.platform === 'win32' && (abs.slice(2).includes(':') || /[\\/][^\\/]*~\d/.test(abs)))) {
     throw new Error(`Path not allowed (stream or short name): ${p}`);
   } // --dangerously-skip-jail: any path on the machine
   const lecture = rootDir !== projectRoot;
@@ -405,7 +422,7 @@ function assertNotGitInternal(abs) {
   }
 }
 function relOf(abs) {
-  for (const [n, d] of Object.entries(LECTURE)) { const r = path.relative(d, abs); if (!r.startsWith('..') && !path.isAbsolute(r) && path.relative(projectRoot, abs).startsWith('..')) return '@' + n + (r ? '/' + r.split(path.sep).join('/') : ''); }
+  for (const [n, d] of Object.entries(getLecture())) { const r = path.relative(d, abs); if (!r.startsWith('..') && !path.isAbsolute(r) && path.relative(projectRoot, abs).startsWith('..')) return '@' + n + (r ? '/' + r.split(path.sep).join('/') : ''); }
   const r = path.relative(projectRoot, abs);
   if (r.startsWith('..') || path.isAbsolute(r)) return abs.split(path.sep).join('/');
   return r === '' ? '.' : r.split(path.sep).join('/');
@@ -442,24 +459,52 @@ function snapshot(abs) {
   return step;
 }
 // Snapshot before state for each path, run mutation, record journal entry. Returns change number.
-function withHistory(tool, absList, summary, fn) {
+function withHistory(tool, absList, summary, fn, sessionId = '') {
   const uniques = [...new Set(absList)];
   const steps = uniques.map(snapshot);
   const avant = uniques.map(lireScene);
   fn();
   const list = loadChanges();
   const id = (list.length ? list[list.length - 1].id : 0) + 1;
-  list.push({ id, ts: new Date().toISOString(), tool, summary, steps, undone: false });
+  list.push({ id, ts: new Date().toISOString(), tool, summary, steps, undone: false, ...(sessionId ? { sessionId } : {}) });
   saveChanges(list);
-  uniques.forEach((abs, i) => sceneEcrit(tool, abs, avant[i]));
+  uniques.forEach((abs, i) => sceneEcrit(tool, abs, avant[i], sessionId, id));
   return id;
 }
 
 // Live Studio feed for the Easy MCP window: files read, before/after content on writes, command outputs.
 // Local display only (never sent to Gemini); secret files are never exposed.
-const SCENE_MAX = 40, SCENE_TEXTE_MAX = 200 * 1024, ARBRE_MAX = 3000;
-const scene = []; let sceneSeq = 0;
-function pushScene(ev) { scene.push({ seq: ++sceneSeq, ts: new Date().toISOString(), ...ev }); if (scene.length > SCENE_MAX) scene.shift(); }
+const SCENE_MAX = 120, SCENE_TEXTE_MAX = 200 * 1024, ARBRE_MAX = 3000;
+const scene = []; let sceneSeq = 0; let sceneSaveTimer = null;
+function sceneFile() { return path.join(histDir(), 'scene.json'); }
+function saveSceneNow() {
+  if (sceneSaveTimer) { clearTimeout(sceneSaveTimer); sceneSaveTimer = null; }
+  try {
+    const f = sceneFile();
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f + '.tmp', JSON.stringify({ seq: sceneSeq, events: scene }));
+    fs.renameSync(f + '.tmp', f);
+  } catch {}
+}
+function scheduleSaveScene() {
+  if (sceneSaveTimer) return;
+  sceneSaveTimer = setTimeout(saveSceneNow, 200);
+  if (sceneSaveTimer.unref) sceneSaveTimer.unref();
+}
+function loadScene() {
+  scene.length = 0; sceneSeq = 0;
+  try {
+    const raw = JSON.parse(fs.readFileSync(sceneFile(), 'utf8'));
+    const evs = Array.isArray(raw && raw.events) ? raw.events.filter(e => e && typeof e === 'object') : [];
+    const trimmed = evs.slice(-SCENE_MAX);
+    scene.push(...trimmed);
+    const maxEvSeq = trimmed.reduce((m, e) => Math.max(m, Number(e.seq) || 0), 0);
+    sceneSeq = Math.max(Number(raw && raw.seq) || 0, maxEvSeq);
+  } catch {}
+}
+loadScene();
+process.on('exit', saveSceneNow);
+function pushScene(ev) { scene.push({ seq: ++sceneSeq, ts: new Date().toISOString(), ...ev }); if (scene.length > SCENE_MAX) scene.shift(); scheduleSaveScene(); }
 const estSecret = rel => rel.split('/').some(s => SECRET_NAME.test(s));
 // File text for Studio; null if missing, folder, binary, too large, or secret file.
 function texteScene(abs) {
@@ -470,21 +515,29 @@ function texteScene(abs) {
 }
 // A read error for Studio display must not fail Gemini's write: show the error in Studio instead.
 function lireScene(abs) { try { return { texte: texteScene(abs) }; } catch (e) { return { texte: null, erreur: e.message }; } }
-function sceneEcrit(outil, abs, av) {
+function sceneEcrit(outil, abs, av, sessionId = '', changeId = 0) {
   const ap = lireScene(abs);
-  pushScene({ type: 'ecrit', outil, chemin: relOf(abs), avant: av.texte, apres: ap.texte, existe: fs.existsSync(abs), erreur: av.erreur || ap.erreur || '' });
+  pushScene({ type: 'ecrit', outil, chemin: relOf(abs), avant: av.texte, apres: ap.texte, existe: fs.existsSync(abs), erreur: av.erreur || ap.erreur || '', ...(changeId ? { changeId } : {}), ...(sessionId ? { sessionId } : {}) });
 }
 const SCENE_LU = new Set(['read_file', 'read_files', 'list_directory', 'find_files', 'search_files', 'get_file_info']);
-function sceneAppel(name, tool, a, texte, ok) {
-  if (tool.shell) return pushScene({ type: 'cmd', commande: String(a.command || ''), sortie: texte.slice(-4000), ok });
+function sceneAppel(name, tool, a, texte, ok, sessionId = '') {
+  if (tool.shell) return pushScene({ type: 'cmd', commande: String(a.command || ''), sortie: texte.slice(-4000), ok, ...(sessionId ? { sessionId } : {}) });
   if (!SCENE_LU.has(name)) return;
+  const inclureContenu = ok && (name === 'read_file' || name === 'read_files');
   for (const p of (Array.isArray(a.paths) ? a.paths : [a.path || '.']).slice(0, 50)) {
-    let chemin = String(p); try { chemin = relOf(resolveRead(chemin)); } catch {} // rejected path: show as Gemini sent it
-    pushScene({ type: 'lu', outil: name, chemin, ok });
+    let chemin = String(p), abs = null;
+    try { abs = resolveRead(chemin); chemin = relOf(abs); } catch {} // rejected path: show as Gemini sent it
+    let contenu;
+    if (inclureContenu && abs) {
+      const lu = lireScene(abs);
+      if (lu.texte !== null) contenu = lu.texte;
+    }
+    pushScene({ type: 'lu', outil: name, chemin, ok, ...(contenu !== undefined ? { contenu } : {}), ...(sessionId ? { sessionId } : {}) });
   }
 }
-function sceneData(depuis, arbre) {
-  const out = { seq: sceneSeq, evenements: scene.filter(e => e.seq > depuis),
+function sceneData(depuis, arbre, sessionFilter = '') {
+  const out = { seq: sceneSeq, evenements: scene.filter(e => e.seq > depuis && (!sessionFilter || e.sessionId === sessionFilter)),
+    sessions: listSessions(),
     apercu: apercuPort ? `http://127.0.0.1:${apercuPort}/${APERCU_SECRET}/` : '', apercuErreur };
   if (arbre) {
     const { files, cut } = listProjectFiles(projectRoot, Date.now() + 2000);
@@ -622,7 +675,7 @@ const SKIP_WALK = /^(\.venv.*|venv|\.obsidian|\.claude-archives)$/i;
 const LIST_MAX = 20000; // a repo listed with git ls-files takes ~0.2 s for 5,000 files (measured 2026-11-27)
 function walkReadable(base, deadline = Date.now() + BUDGET_MS) {
   if (!relOf(base).startsWith('@')) return listProjectFiles(base, deadline);
-  const files = walkFiles(base, [], 0, Object.values(LECTURE).includes(base)).filter(f => { try { resolveRead(relOf(f)); return true; } catch { return false; } });
+  const files = walkFiles(base, [], 0, Object.values(getLecture()).includes(base)).filter(f => { try { resolveRead(relOf(f)); return true; } catch { return false; } });
   return { files, cut: files.length > LIST_MAX ? `listing stopped at ${LIST_MAX} files` : '' };
 }
 function gitFiles(dir) { // null: not a safely readable repo (dangerous config, missing git, or error)
@@ -689,7 +742,7 @@ function runCommand(command, timeoutMs = 120000, waitUntil = Infinity) {
   });
 }
 // Docker client cannot reach sandbox (Docker Desktop stopped, container missing or stopped): observed 2026-11-27.
-const SANDBOX_OFF = /failed to connect to the docker API|error during connect|Cannot connect to the Docker daemon|Error response from daemon: (No such container|container [0-9a-f]+ is not running)/i;
+const SANDBOX_OFF = /failed to connect to the docker API|error during connect|Cannot connect to the Docker daemon|Error response from daemon: (No such container|container [0-9a-f]+ is not running)|spawn .*docker.* ENOENT|docker not found/i;
 const SANDBOX_OFF_TEXT = 'The Linux sandbox is off (Docker Desktop is not running, or the sandbox container is gone). Ask the user to open the "Easy MCP" window and start the sandbox, then retry. File tools and git_status / git_diff keep working meanwhile.';
 const sandboxOff = (exitCode, output) => SANDBOX && exitCode !== 0 && SANDBOX_OFF.test(String(output).slice(0, 600));
 
@@ -700,7 +753,9 @@ const sandboxOff = (exitCode, output) => SANDBOX && exitCode !== 0 && SANDBOX_OF
 // while .git/config contains one (the AI could write it from inside the sandbox). User global config is trusted.
 // core.hooksPath and core.fsmonitor are excluded: command-line flags always override them (runGitRaw, gitFiles).
 // "worktree =" (core.worktree) would move the working tree outside the jail; extensions.worktreeConfig triggers config.worktree, checked too.
-const GIT_CONFIG_DANGER = /^\s*\[\s*(filter|include|includeif)\b|sshcommand|program|command|askpass|editor|pager|textconv|helper|proxy|uploadpack|receivepack|^\s*worktree\s*=/im;
+// Match only real git sections or exact config keys (key = ...) that can execute programs, include files, or move worktree.
+// Anchoring keys avoids false positives on custom keys (e.g. verif.commande), comments, or remote URLs.
+const GIT_CONFIG_DANGER = /^\s*(?:\[\s*(?:filter|include|includeif|pager|alias)\b|(?:[a-z0-9]*command|gitproxy|program|cmd|external|askpass|editor|pager|textconv|helper|proxy|uploadpack|receivepack|worktree)\s*=)/im;
 function gitConfigText(dir) {
   const d = path.join(dir, '.git');
   return fs.readFileSync(path.join(d, 'config'), 'utf8') + (fs.existsSync(path.join(d, 'config.worktree')) ? '\n' + fs.readFileSync(path.join(d, 'config.worktree'), 'utf8') : '');
@@ -776,7 +831,7 @@ function runGitRaw(gitArgs, timeoutMs, onHost, dir = projectRoot) {
     : ['git', safeArgs];
   return new Promise((resolve) => {
     execFile(gitFile, gitArgv, { cwd: dir, shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, env }, (err, stdout, stderr) => {
-      if (err && err.code === 'ENOENT') return resolve({ exitCode: -1, output: 'git not found on this machine' });
+      if (err && err.code === 'ENOENT') return resolve({ exitCode: -1, output: onHost ? 'git not found on this machine' : 'docker not found on this machine' });
       const stopped = err && err.killed ? `\n[git stopped after ${Math.round(timeoutMs / 1000)} s (time limit): result incomplete, try again or narrow it]` : '';
       resolve({ exitCode: err ? (typeof err.code === 'number' ? err.code : -1) : 0, output: (((stdout || '') + (stderr || '')).trim() + stopped).trim() });
     });
@@ -847,7 +902,7 @@ async function runBatch({ calls, stop_on_error }, ctx) {
   const one = async (c, k) => {
     const label = `===== [${k + 1}] ${c && c.tool} =====\n`;
     if (!c || /^batch/.test(c.tool)) { out[k] = label + '[error] nested batch is not allowed'; return false; }
-    try { out[k] = label + await callTool(c.tool, c.arguments, { deadline }); return true; }
+    try { out[k] = label + await callTool(c.tool, c.arguments, { deadline, sessionId: ctx.sessionId }); return true; }
     catch (e) { out[k] = label + `[error] ${e.message}`; return false; }
   };
   while (i < calls.length && !stopped) {
@@ -908,13 +963,13 @@ const TOOLS = [
     description: 'Create or overwrite a text file in the project folder. Every change is kept in history and can be reverted with undo_change.',
     inputSchema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'] },
     write: true,
-    run: ({ path: p, content }) => {
+    run: ({ path: p, content }, ctx) => {
       const abs = resolveInProject(p);
       assertNotGitInternal(abs);
       const id = withHistory('write_file', [abs], `write ${relOf(abs)}`, () => {
         fs.mkdirSync(path.dirname(abs), { recursive: true });
         fs.writeFileSync(abs, content, 'utf8');
-      });
+      }, ctx && ctx.sessionId);
       return `Wrote ${relOf(abs)} (${Buffer.byteLength(content)} bytes)` + undoHint(id);
     }
   },
@@ -923,12 +978,12 @@ const TOOLS = [
     description: 'Create or overwrite several text files at once (one history entry: undo_change reverts them all).',
     inputSchema: { type: 'object', properties: { files: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'] } } }, required: ['files'] },
     write: true,
-    run: ({ files }) => {
+    run: ({ files }, ctx) => {
       const abs = files.map(f => { const a = resolveInProject(f.path); assertNotGitInternal(a); return a; });
       const id = withHistory('write_files', abs, `write ${files.length} file(s)`, () => files.forEach((f, i) => {
         fs.mkdirSync(path.dirname(abs[i]), { recursive: true });
         fs.writeFileSync(abs[i], f.content, 'utf8');
-      }));
+      }), ctx && ctx.sessionId);
       return abs.map(a => `Wrote ${relOf(a)}`).join('\n') + undoHint(id);
     }
   },
@@ -938,7 +993,7 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { path: { type: 'string' }, old_text: { type: 'string' }, new_text: { type: 'string' }, replace_all: { type: 'boolean' },
       edits: { type: 'array', items: { type: 'object', properties: { old_text: { type: 'string' }, new_text: { type: 'string' }, replace_all: { type: 'boolean' } }, required: ['old_text', 'new_text'] } } }, required: ['path'] },
     write: true,
-    run: ({ path: p, old_text, new_text, replace_all, edits }) => {
+    run: ({ path: p, old_text, new_text, replace_all, edits }, ctx) => {
       const abs = resolveInProject(p);
       assertNotGitInternal(abs);
       const list = Array.isArray(edits) && edits.length ? edits : [{ old_text, new_text, replace_all }];
@@ -952,7 +1007,7 @@ const TOOLS = [
         if (text.indexOf(e.old_text, first + 1) >= 0) throw new Error(`old_text is not unique${where}; add context or set replace_all; nothing was changed`);
         text = text.slice(0, first) + e.new_text + text.slice(first + e.old_text.length);
       });
-      const id = withHistory('edit_file', [abs], `edit ${relOf(abs)}`, () => fs.writeFileSync(abs, text, 'utf8'));
+      const id = withHistory('edit_file', [abs], `edit ${relOf(abs)}`, () => fs.writeFileSync(abs, text, 'utf8'), ctx && ctx.sessionId);
       return `Edited ${relOf(abs)} (${list.length} edit(s))` + undoHint(id);
     }
   },
@@ -961,7 +1016,7 @@ const TOOLS = [
     description: 'Move or rename a file or folder inside the project. Refuses to overwrite an existing destination. Revertible with undo_change.',
     inputSchema: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' } }, required: ['from', 'to'] },
     write: true,
-    run: ({ from, to }) => {
+    run: ({ from, to }, ctx) => {
       const src = resolveInProject(from), dst = resolveInProject(to);
       assertNotGitInternal(src); assertNotGitInternal(dst);
       if (relOf(src) === '.') throw new Error('Cannot move the project folder itself');
@@ -970,7 +1025,7 @@ const TOOLS = [
       const id = withHistory('move_path', [src, dst], `move ${relOf(src)} -> ${relOf(dst)}`, () => {
         fs.mkdirSync(path.dirname(dst), { recursive: true });
         fs.renameSync(src, dst);
-      });
+      }, ctx && ctx.sessionId);
       return `Moved ${relOf(src)} → ${relOf(dst)}` + undoHint(id);
     }
   },
@@ -979,12 +1034,12 @@ const TOOLS = [
     description: 'Delete a file or folder in the project. A copy is kept in history: undo_change brings it back.',
     inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
     write: true,
-    run: ({ path: p }) => {
+    run: ({ path: p }, ctx) => {
       const abs = resolveInProject(p);
       assertNotGitInternal(abs);
       if (relOf(abs) === '.') throw new Error('Cannot delete the project folder itself');
       if (!fs.existsSync(abs)) throw new Error(`Not found: ${p}`);
-      const id = withHistory('delete_path', [abs], `delete ${relOf(abs)}`, () => fs.rmSync(abs, { recursive: true }));
+      const id = withHistory('delete_path', [abs], `delete ${relOf(abs)}`, () => fs.rmSync(abs, { recursive: true }), ctx && ctx.sessionId);
       return `Deleted ${relOf(abs)}` + undoHint(id);
     }
   },
@@ -1022,7 +1077,7 @@ const TOOLS = [
     description: 'List files and folders in a project directory.',
     inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
     run: ({ path: p }) => {
-      if (p === '@') return 'Read-only folders:\n' + (Object.entries(LECTURE).map(([n, d]) => `[DIR]  @${n}/  (${d})`).join('\n') || '(none)');
+      if (p === '@') return 'Read-only folders:\n' + (Object.entries(getLecture()).map(([n, d]) => `[DIR]  @${n}/  (${d})`).join('\n') || '(none)');
       const abs = resolveRead(p || '.');
       const entries = fs.readdirSync(abs, { withFileTypes: true });
       const lines = entries.map(e => {
@@ -1193,7 +1248,11 @@ const TOOLS = [
 function setProject(p) {
   const abs = path.resolve(String(p));
   if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) throw new Error(`Not a folder: ${p}`);
-  projectRoot = abs;
+  if (abs !== projectRoot) {
+    saveSceneNow();
+    projectRoot = abs;
+    loadScene();
+  }
   const i = recentProjects.indexOf(abs);
   if (i >= 0) recentProjects.splice(i, 1);
   recentProjects.unshift(abs);
@@ -1217,9 +1276,63 @@ function toolList() {
     description: SANDBOX && SANDBOX_TOOL_TEXT[t.name] ? SANDBOX_TOOL_TEXT[t.name] : t.description,
     inputSchema: t.inputSchema,
     annotations: READ_ONLY_TOOLS.has(t.name)
-      ? { readOnlyHint: true, destructiveHint: false, openWorldHint: t.name === 'fetch_url' }
-      : { readOnlyHint: false, destructiveHint: !UNDOABLE_TOOLS.has(t.name), openWorldHint: false }
+      ? { title: t.name.replace(/_/g, ' '), readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: t.name === 'fetch_url' }
+      : { title: t.name.replace(/_/g, ' '), readOnlyHint: false, destructiveHint: !UNDOABLE_TOOLS.has(t.name), idempotentHint: false, openWorldHint: false }
   }));
+}
+
+function baseNameOf(p) {
+  const s = String(p || '').replace(/[\\/]+$/, '');
+  const parts = s.split(/[\\/]/);
+  return parts[parts.length - 1] || s;
+}
+function describeCallTarget(name, a) {
+  if (!a || typeof a !== 'object') return '';
+  if (name === 'read_file') {
+    const range = (a.offset || a.limit) ? `:${Number(a.offset) || 1}${a.limit ? '-' + ((Number(a.offset) || 1) + Number(a.limit) - 1) : '+'}` : '';
+    return `${a.path || ''}${range}`;
+  }
+  if (name === 'read_files' && Array.isArray(a.paths)) {
+    return a.paths.map(baseNameOf).join(', ');
+  }
+  if (name === 'write_file') {
+    const ln = typeof a.content === 'string' ? a.content.split('\n').length : 0;
+    return `${a.path || ''}${ln ? ` (${ln} ln)` : ''}`;
+  }
+  if (name === 'write_files' && Array.isArray(a.files)) {
+    return a.files.map(f => baseNameOf(f && f.path)).filter(Boolean).join(', ');
+  }
+  if (name === 'edit_file') {
+    const n = Array.isArray(a.edits) && a.edits.length > 1 ? ` (${a.edits.length} edits)` : '';
+    return `${a.path || ''}${n}`;
+  }
+  if (name === 'search_files') {
+    const scope = a.glob || a.path;
+    return `${a.query || ''}${scope ? ` [${scope}]` : ''}`;
+  }
+  if (name === 'find_files') {
+    return `${a.pattern || ''}${a.path ? ` [${a.path}]` : ''}`;
+  }
+  if (name === 'list_directory') {
+    return String(a.path || '.');
+  }
+  if (name === 'move_path') {
+    return `${a.from || ''} → ${a.to || ''}`;
+  }
+  if (name === 'undo_change') {
+    return a.id ? `#${a.id}` : 'latest';
+  }
+  if ((name === 'batch' || name === 'batch_read') && Array.isArray(a.calls)) {
+    const items = a.calls.slice(0, 3).map(c => {
+      if (!c) return '';
+      const ca = c.arguments || {};
+      const t = ca.path ? baseNameOf(ca.path) : (Array.isArray(ca.paths) ? ca.paths.map(baseNameOf).join(',') : (ca.command || ca.query || ca.pattern || ''));
+      return t ? `${c.tool}(${t})` : c.tool;
+    }).filter(Boolean);
+    const extra = a.calls.length > 3 ? ` +${a.calls.length - 3}` : '';
+    return items.length ? `${items.join(', ')}${extra}` : `${a.calls.length} calls`;
+  }
+  return String(a.path || (Array.isArray(a.paths) && a.paths.join(', ')) || a.command || a.query || a.pattern || a.url || a.from || a.message || '');
 }
 
 // ctx.deadline: timestamp by which the response must leave (Gemini timeout); batch forwards it to child calls.
@@ -1230,18 +1343,20 @@ async function callTool(name, toolArgs, ctx = { deadline: Date.now() + BUDGET_MS
   if (SANDBOX && name === 'fetch_url') throw new Error('fetch_url is off in sandbox mode: download from inside the sandbox with execute_command (curl, wget)');
   if (READ_ONLY && (tool.write || tool.shell)) throw new Error('Server is read-only');
   if (DISABLE_SHELL && tool.shell) throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
+  const sessionId = (ctx && ctx.sessionId) || '';
   const t0 = Date.now(), a = toolArgs || {};
+  const isBatch = name === 'batch' || name === 'batch_read';
   // Readable target for the window live view (never the written content).
-  const cible = String(a.path || (Array.isArray(a.paths) && a.paths.join(', ')) || a.command || a.query || a.pattern || a.url || a.from || a.message || (Array.isArray(a.calls) && `${a.calls.length} calls`) || '').slice(0, 120);
-  const cle = ++activeSeq; activeCalls.set(cle, { id: cle, tool: name, cible, debut: new Date(t0).toISOString() });
+  const cible = describeCallTarget(name, a).slice(0, 140);
+  const cle = ++activeSeq; activeCalls.set(cle, { id: cle, tool: name, cible, ...(isBatch ? { isBatch: true } : {}), ...(sessionId ? { sessionId } : {}), debut: new Date(t0).toISOString() });
   try {
     const result = await tool.run(a, ctx);
-    recordCall(name, true, Date.now() - t0, cible);
-    sceneAppel(name, tool, a, String(result), true);
+    recordCall(name, true, Date.now() - t0, cible, sessionId, isBatch);
+    sceneAppel(name, tool, a, String(result), true, sessionId);
     return String(result);
   } catch (err) {
-    recordCall(name, false, Date.now() - t0, cible);
-    sceneAppel(name, tool, a, String(err && err.message || err), false);
+    recordCall(name, false, Date.now() - t0, cible, sessionId, isBatch);
+    sceneAppel(name, tool, a, String(err && err.message || err), false, sessionId);
     throw err;
   } finally { activeCalls.delete(cle); }
 }
@@ -1250,27 +1365,41 @@ async function callTool(name, toolArgs, ctx = { deadline: Date.now() + BUDGET_MS
 // MCP JSON-RPC
 // ---------------------------------------------------------------------------
 
-async function handleRpc(msg) {
+const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
+async function handleRpc(msg, sessionId = '') {
   const { id, method, params } = msg || {};
   const reply = (result) => ({ jsonrpc: '2.0', id, result });
   const fail = (code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
   switch (method) {
-    case 'initialize':
+    case 'initialize': {
+      const ver = typeof params?.protocolVersion === 'string' && params.protocolVersion.trim() ? params.protocolVersion.trim() : DEFAULT_PROTOCOL_VERSION;
+      if (sessionId) touchSession(sessionId, { client: String(params?.clientInfo?.name || ''), protocolVersion: ver });
       return reply({
-        protocolVersion: params?.protocolVersion || '2025-03-26',
-        capabilities: { tools: {} },
-        serverInfo: { name: 'Easy MCP', version: '3.4.0' },
+        protocolVersion: ver,
+        capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false }, prompts: { listChanged: false }, logging: {} },
+        serverInfo: { name: 'Easy MCP', version: '3.5.0' },
         instructions: serverInstructions()
       });
+    }
     case 'notifications/initialized':
+    case 'notifications/cancelled':
+    case 'notifications/roots/list_changed':
       return null;
     case 'ping':
       return reply({});
+    case 'logging/setLevel':
+      return reply({});
+    case 'resources/list':
+      return reply({ resources: [] });
+    case 'resources/templates/list':
+      return reply({ resourceTemplates: [] });
+    case 'prompts/list':
+      return reply({ prompts: [] });
     case 'tools/list':
       return reply({ tools: toolList() });
     case 'tools/call': {
       try {
-        const text = await callTool(params?.name, params?.arguments);
+        const text = await callTool(params?.name, params?.arguments, { deadline: Date.now() + BUDGET_MS, sessionId });
         return reply({ content: [{ type: 'text', text }], isError: false });
       } catch (err) {
         return reply({ content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true });
@@ -1282,12 +1411,69 @@ async function handleRpc(msg) {
 }
 
 // ---------------------------------------------------------------------------
-// SSE sessions
+// SSE & Streamable HTTP sessions
 // ---------------------------------------------------------------------------
 
 const sseSessions = new Map(); // sessionId -> res (legacy SSE transport)
 const sseSessionTokens = new Map(); // sessionId -> per-session token sent in SSE endpoint URLs (never the master TOKEN)
-const mcpSessions = new Map(); // sessionId -> { createdAt } (Streamable HTTP)
+const mcpSessions = new Map(); // sessionId -> { id, slot, label, client, createdAt, lastSeen, calls, errors }
+function allocSessionSlot(now) {
+  const used = new Set();
+  const activeIds = new Set();
+  for (const c of activeCalls.values()) if (c.sessionId) activeIds.add(c.sessionId);
+  for (const s of mcpSessions.values()) {
+    const busy = activeIds.has(s.id) || (s.calls === 0 && (now - s.createdAt) < 1500);
+    if (busy && s.slot) used.add(s.slot);
+  }
+  let slot = 1;
+  while (used.has(slot)) slot++;
+  return slot;
+}
+function touchSession(sessionId, extra = {}) {
+  if (!sessionId) return null;
+  const now = Date.now();
+  let s = mcpSessions.get(sessionId);
+  if (!s) {
+    const slot = allocSessionSlot(now);
+    s = { id: sessionId, slot, label: `S${slot}`, client: '', createdAt: now, lastSeen: now, calls: 0, errors: 0 };
+    mcpSessions.set(sessionId, s);
+    if (mcpSessions.size > 40) {
+      const cutoff = now - 600 * 1000;
+      for (const [k, v] of mcpSessions) if (v.lastSeen < cutoff && !sseSessions.has(k)) mcpSessions.delete(k);
+    }
+  }
+  s.lastSeen = now;
+  if (extra.client) s.client = extra.client;
+  if (extra.protocolVersion) s.protocolVersion = extra.protocolVersion;
+  return s;
+}
+function listSessions() {
+  const now = Date.now();
+  const activeBySession = new Map();
+  for (const c of activeCalls.values()) if (c.sessionId) activeBySession.set(c.sessionId, (activeBySession.get(c.sessionId) || 0) + 1);
+  // Keep only active or very recently active sessions (30 s) and collapse strictly one entry per slot.
+  const bySlot = new Map();
+  const sorted = [...mcpSessions.values()].sort((a, b) => {
+    const aAct = activeBySession.get(a.id) || 0;
+    const bAct = activeBySession.get(b.id) || 0;
+    if (aAct !== bAct) return bAct - aAct;
+    return b.lastSeen - a.lastSeen;
+  });
+  for (const s of sorted) {
+    const active = activeBySession.get(s.id) || 0;
+    const isLive = active > 0 || (sseSessions.has(s.id) && (now - s.lastSeen) < 30000);
+    if (!isLive && (now - s.lastSeen) > 30000) continue;
+    if (!isLive && s.calls === 0 && (now - s.createdAt) > 5000) continue;
+    const key = s.slot || s.label;
+    if (!bySlot.has(key)) {
+      bySlot.set(key, {
+        id: s.id, slot: s.slot || 1, label: s.label, client: s.client, calls: s.calls, errors: s.errors,
+        active, createdAt: new Date(s.createdAt).toISOString(), lastSeen: new Date(s.lastSeen).toISOString()
+      });
+    }
+  }
+  return [...bySlot.values()].sort((a, b) => a.slot - b.slot).slice(0, 4);
+}
 
 // ---------------------------------------------------------------------------
 // Native folder picker (server runs on the user's own machine)
@@ -1381,9 +1567,15 @@ function isPublicPath(p) {
   return PUBLIC_PATHS.has(p) || p.startsWith('/.well-known/oauth-protected-resource/');
 }
 function bearerOf(req, url) {
-  const header = req.headers.authorization || '';
-  return header.startsWith('Bearer ') ? header.slice(7)
-    : (req.headers['x-easy-mcp-token'] || url.searchParams.get('token') || req._pathToken || '');
+  const header = String(req.headers.authorization || '').trim();
+  const m = /^Bearer\s+(.+)$/i.exec(header);
+  return (m && m[1].trim())
+    || req.headers['x-easy-mcp-token']
+    || req.headers['x-api-key']
+    || url.searchParams.get('token')
+    || url.searchParams.get('api_key')
+    || req._pathToken
+    || '';
 }
 function authorized(req, url) {
   if (!TOKEN) return false; // fail closed
@@ -1418,11 +1610,15 @@ function hostAllowed(req) {
   return false;
 }
 
-function dashboardData() {
+function dashboardData(sessionFilter = '') {
   const q = TOKEN ? `?token=${TOKEN}` : '';
+  const callsFiltered = sessionFilter ? recentCalls.filter(c => c.sessionId === sessionFilter) : recentCalls;
+  const activeFiltered = [...activeCalls.values()].filter(c => !sessionFilter || c.sessionId === sessionFilter);
   return {
     status: 'online',
     version: '3.2.0',
+    port: PORT,
+    sandbox: !!SANDBOX,
     project: projectRoot,
     recentProjects,
     readOnly: READ_ONLY,
@@ -1431,6 +1627,7 @@ function dashboardData() {
     toolsCount: TOOLS.length,
     toolNames: TOOLS.map(t => t.name),
     sseSessions: sseSessions.size,
+    sessions: listSessions(),
     uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
     startedAt: new Date(startedAt).toISOString(),
     totalCalls,
@@ -1440,11 +1637,12 @@ function dashboardData() {
     tunnelMode,
     tunnelError: tunnelError || null,
     mcpUrl: publicUrl ? `${publicUrl}/mcp${TOKEN ? '/' + TOKEN : ''}` : null,
+    sseUrl: publicUrl ? `${publicUrl}/sse${TOKEN ? '/' + TOKEN : ''}` : null,
     dashboardUrl: `http://127.0.0.1:${PORT}/`,
-    recentCalls,
-    activeCalls: [...activeCalls.values()],
+    recentCalls: callsFiltered,
+    activeCalls: activeFiltered,
     // Safety net: recent changes for the Undo button in the Easy MCP window.
-    changes: (() => { try { return loadChanges().reverse().slice(0, 8).map(c => ({ id: c.id, ts: c.ts, summary: c.summary, undone: c.undone })); } catch (e) { return [{ id: 0, ts: new Date().toISOString(), summary: e.message, undone: true }]; } })()
+    changes: (() => { try { return loadChanges().reverse().filter(c => !sessionFilter || c.sessionId === sessionFilter).slice(0, 8).map(c => ({ id: c.id, ts: c.ts, summary: c.summary, undone: c.undone, sessionId: c.sessionId || '' })); } catch (e) { return [{ id: 0, ts: new Date().toISOString(), summary: e.message, undone: true }]; } })()
   };
 }
 
@@ -2405,12 +2603,14 @@ function validRedirectUri(u) {
 const oauthCodes = new Map(); // code -> { exp, challenge, method, clientId, redirectUri }
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
-  // Token-in-path form: /mcp/<token> (one-paste link, no '?' for strict URL fields)
-  const pathTokenMatch = url.pathname.match(/^\/mcp\/([^/]+)$/);
+  // Token-in-path & trailing slash normalization: /mcp/<token>[/], /mcp/, /sse/<token>[/], /sse/
+  const pathTokenMatch = url.pathname.match(/^\/(mcp|sse)\/([^/]+)\/?$/);
   if (pathTokenMatch) {
-    try { req._pathToken = decodeURIComponent(pathTokenMatch[1]); } // durci: bad %-escape crashed Node
+    try { req._pathToken = decodeURIComponent(pathTokenMatch[2]); } // durci: bad %-escape crashed Node
     catch { res.writeHead(400); return res.end(); }
-    url.pathname = '/mcp';
+    url.pathname = '/' + pathTokenMatch[1];
+  } else if (url.pathname === '/mcp/' || url.pathname === '/sse/') {
+    url.pathname = url.pathname.slice(0, -1);
   }
 
   // Browser-to-localhost hardening: block Private Network Access preflights,
@@ -2425,8 +2625,8 @@ const server = http.createServer(async (req, res) => {
   if (corsPath) {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, DELETE, HEAD');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Mcp-Session-Id, x-easy-mcp-token, mcp-protocol-version, mcp-method, mcp-name, *');
-    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, *');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, x-easy-mcp-token, x-api-key, mcp-method, mcp-name, *');
+    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, MCP-Protocol-Version, *');
     res.setHeader('Access-Control-Max-Age', '86400');
   }
   if (req.method === 'OPTIONS') {
@@ -2625,10 +2825,15 @@ const server = http.createServer(async (req, res) => {
       return res.end(DASHBOARD_HTML.replace('__EASY_MCP_ADMIN__', ADMIN_SECRET));
     }
     if (req.method === 'GET' && url.pathname === '/api/dashboard') {
-      return sendJson(res, 200, dashboardData());
+      return sendJson(res, 200, dashboardData(url.searchParams.get('session') || ''));
     }
     if (req.method === 'GET' && url.pathname === '/api/scene') {
-      return sendJson(res, 200, sceneData(Number(url.searchParams.get('depuis')) || 0, url.searchParams.get('arbre') === '1'));
+      return sendJson(res, 200, sceneData(Number(url.searchParams.get('depuis')) || 0, url.searchParams.get('arbre') === '1', url.searchParams.get('session') || ''));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/shutdown') {
+      sendJson(res, 200, { success: true });
+      setTimeout(() => process.exit(0), 50);
+      return;
     }
     if (req.method === 'GET' && url.pathname === '/api/status') {
       const d = dashboardData();
@@ -2697,29 +2902,51 @@ const server = http.createServer(async (req, res) => {
       try { return sendJson(res, 200, { success: true, result: await callTool(name, toolArgs) }); }
       catch (err) { return sendJson(res, 400, { success: false, error: err.message }); }
     }
+    if (url.pathname === '/mcp' && req.method === 'HEAD') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'MCP-Protocol-Version': DEFAULT_PROTOCOL_VERSION });
+      return res.end();
+    }
     if (url.pathname === '/mcp' && req.method === 'POST') {
       const raw = await readBody(req);
       let parsed;
       try { parsed = JSON.parse(raw || '{}'); } catch { return sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); }
       const messages = Array.isArray(parsed) ? parsed : [parsed];
       const isInit = messages.some(m => m && m.method === 'initialize');
-      let sessionId = req.headers['mcp-session-id'];
+      let sessionId = req.headers['mcp-session-id'] || url.searchParams.get('sessionId') || '';
       if (isInit) {
         sessionId = crypto.randomBytes(16).toString('hex');
-        mcpSessions.set(sessionId, { createdAt: Date.now() });
+        touchSession(sessionId);
+      } else if (sessionId) {
+        touchSession(sessionId);
       }
       const outs = [];
       for (const m of messages) {
-        const out = await handleRpc(m);
+        const out = await handleRpc(m, sessionId);
         if (out) outs.push(out);
       }
-      if (!outs.length) { res.writeHead(202); return res.end(); }
+      const sessRec = sessionId && mcpSessions.get(sessionId);
+      const protoVer = (sessRec && sessRec.protocolVersion) || req.headers['mcp-protocol-version'] || DEFAULT_PROTOCOL_VERSION;
+      if (!outs.length) {
+        const h202 = { 'MCP-Protocol-Version': protoVer };
+        if (sessionId) h202['Mcp-Session-Id'] = sessionId;
+        res.writeHead(202, h202);
+        return res.end();
+      }
       const payload = Array.isArray(parsed) ? outs : outs[0];
       const sseId = url.searchParams.get('sessionId') || sessionId;
       const sseRes = sseId && sseSessions.get(sseId);
       if (sseRes) { try { sseRes.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`); } catch {} }
+      const accept = String(req.headers.accept || '');
+      const wantsOnlySse = accept.includes('text/event-stream') && !accept.includes('application/json') && !accept.includes('*/*');
+      if (wantsOnlySse) {
+        const sseBody = `event: message\ndata: ${JSON.stringify(payload)}\n\n`;
+        const headers = { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', 'MCP-Protocol-Version': protoVer };
+        if (sessionId) headers['Mcp-Session-Id'] = sessionId;
+        res.writeHead(200, headers);
+        return res.end(sseBody);
+      }
       const body = JSON.stringify(payload);
-      const headers = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) };
+      const headers = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), 'MCP-Protocol-Version': protoVer };
       if (sessionId) headers['Mcp-Session-Id'] = sessionId;
       res.writeHead(200, headers);
       return res.end(body);
@@ -2731,13 +2958,27 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, {
           status: 'online',
           service: 'Easy MCP',
-          protocolVersion: '2025-03-26',
+          protocolVersion: DEFAULT_PROTOCOL_VERSION,
+          transports: ['streamable-http', 'sse'],
           toolsCount: TOOLS.length,
           tools: TOOLS.map(t => t.name)
         });
       }
-      // Legacy SSE transport: pad to flush proxy buffers, then send the endpoint event.
       if (req.socket) { req.socket.setKeepAlive(true, 10000); req.socket.setNoDelay(true); }
+      const existingSid = req.headers['mcp-session-id'];
+      if (existingSid) {
+        // Streamable HTTP (2025-03-26+) server-to-client notification stream for an existing session.
+        touchSession(existingSid);
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no', 'Mcp-Session-Id': existingSid, 'MCP-Protocol-Version': DEFAULT_PROTOCOL_VERSION });
+        res.write(': connected\n\n');
+        sseSessions.set(existingSid, res);
+        const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 20000);
+        const cleanup = () => { clearInterval(ping); if (sseSessions.get(existingSid) === res) sseSessions.delete(existingSid); };
+        req.on('close', cleanup);
+        res.on('close', cleanup);
+        return;
+      }
+      // Legacy SSE transport: pad to flush proxy buffers, then send the endpoint event.
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
       const proto = req.headers['x-forwarded-proto'] || 'https';
       const host = req.headers['x-forwarded-host'] || req.headers.host;
@@ -2756,7 +2997,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/mcp' && req.method === 'DELETE') {
       const sessionId = req.headers['mcp-session-id'];
-      if (sessionId) mcpSessions.delete(sessionId);
+      if (sessionId) {
+        mcpSessions.delete(sessionId);
+        const s = sseSessions.get(sessionId);
+        if (s) { try { s.end(); } catch {} sseSessions.delete(sessionId); }
+      }
       res.writeHead(200);
       return res.end();
     }
@@ -2776,7 +3021,8 @@ const server = http.createServer(async (req, res) => {
       const sessionId = url.searchParams.get('sessionId');
       const sse = sseSessions.get(sessionId);
       const msg = JSON.parse(await readBody(req) || '{}');
-      const out = await handleRpc(msg);
+      if (sessionId) touchSession(sessionId);
+      const out = await handleRpc(msg, sessionId || '');
       if (out && sse) sse.write(`event: message\ndata: ${JSON.stringify(out)}\n\n`);
       res.writeHead(202);
       return res.end();

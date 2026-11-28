@@ -87,6 +87,16 @@ Ok 'memory: tiny window ignored' ($null -eq (Get-FenetreMemorisee))
 Ok 'memory: damaged file -> empty without crashing' ($null -eq (Get-Interface).dernierDossier)
 Ok 'language: absent file falls back to Windows culture' ((Get-Langue) -eq $expectedDefault)
 
+# Dynamic external read-only folders list (easy:lecture).
+$ext1 = Join-Path $tmp 'ext1'; $ext2 = Join-Path $tmp 'ext2'; New-Item -ItemType Directory $ext1, $ext2 | Out-Null
+$e = Save-Reglages ([ordered]@{ 'easy:lecture' = (@{ docs = $ext1; notes = $ext2 } | ConvertTo-Json -Compress) })
+$ez = Get-Content "$tmp\easy.json" -Raw | ConvertFrom-Json
+Ok 'lecture: dynamic multi-folder list saved' ($e.Count -eq 0 -and $ez.lecture.docs -eq (Resolve-Path $ext1).Path -and $ez.lecture.notes -eq (Resolve-Path $ext2).Path)
+$eBadAlias = Save-Reglages ([ordered]@{ 'easy:lecture' = (@{ 'bad alias!' = $ext1 } | ConvertTo-Json -Compress) })
+Ok 'lecture: invalid alias rejected' ($eBadAlias.Count -eq 1)
+$eBadDir = Save-Reglages ([ordered]@{ 'easy:lecture' = (@{ docs = "$tmp\nope" } | ConvertTo-Json -Compress) })
+Ok 'lecture: missing external folder rejected' ($eBadDir.Count -eq 1)
+
 # Field-by-field save + restore initial snapshot.
 Save-Instantane
 $e = Save-Reglages ([ordered]@{ 'bac:cpus' = '1' }); $b3 = Get-Content "$tmp\bac.json" -Raw | ConvertFrom-Json

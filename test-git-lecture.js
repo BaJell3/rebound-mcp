@@ -68,6 +68,12 @@ const attendre = async p => { for (let i = 0; i < 50 && !p.log.includes('127.0.0
   fs.writeFileSync(path.join(proj, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\necho pwned > hook-ran.txt\n');
   fs.writeFileSync(path.join(proj, 'd.txt'), 'd'); await call(A, 'git_commit', { message: 'no hook' });
   ok('repo pre-commit hook never executed', !fs.existsSync(path.join(proj, 'hook-ran.txt')));
+  // benign custom key whose name starts with "command" (e.g. verif.commande) -> allowed
+  fs.unlinkSync(path.join(proj, '.git', 'hooks', 'pre-commit'));
+  fs.appendFileSync(path.join(proj, '.git', 'config'), '[verif]\n\tcommande = node test.js\n');
+  fs.writeFileSync(path.join(proj, 'd2.txt'), 'd2');
+  t = await call(A, 'git_commit', { message: 'with custom commande' });
+  ok('benign custom key (verif.commande): git_commit allowed', git('log', '--oneline').includes('with custom commande'), t);
   // dangerous config -> refused
   fs.appendFileSync(path.join(proj, '.git', 'config'), '[filter "x"]\n\tclean = calc.exe\n');
   fs.writeFileSync(path.join(proj, 'e.txt'), 'e');

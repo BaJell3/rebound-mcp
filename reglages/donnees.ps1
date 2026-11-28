@@ -39,12 +39,8 @@ $Champs = @(
      Aide = 'cfg.registry.help'; Verifie = ${function:Test-Registre} }
   @{ Fichier = 'easy'; Cle = 'driveGemini'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.drive_gemini.label'; Type = 'texte'; Requis = $false; Motif = '^[^\\/:*?"<>|]{1,80}$'
      Aide = 'cfg.drive_gemini.help' }
-  @{ Fichier = 'easy'; Cle = 'lecture.competences'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.read_skills.label'; Type = 'dossier'; Requis = $false
-     Aide = 'cfg.read_skills.help' }
-  @{ Fichier = 'easy'; Cle = 'lecture.partage'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.read_shared.label'; Type = 'dossier'; Requis = $false
-     Aide = 'cfg.read_shared.help' }
-  @{ Fichier = 'easy'; Cle = 'lecture.autre'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.read_other.label'; Type = 'dossier'; Requis = $false
-     Aide = 'cfg.read_other.help' }
+  @{ Fichier = 'easy'; Cle = 'lecture'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.read_folders.label'; Type = 'dossiers-map'; Requis = $false
+     Aide = 'cfg.read_folders.help' }
   @{ Fichier = 'easy'; Cle = 'tunnel'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.tunnel.label'; Type = 'choix'; Requis = $true
      Choix = [ordered]@{ funnel = 'cfg.tunnel.funnel'; cloudflare = 'cfg.tunnel.cloudflare'; none = 'cfg.tunnel.none' }
      Aide = 'cfg.tunnel.help' }
@@ -99,7 +95,18 @@ function Get-Reglages {
   foreach ($c in $Champs) {
     $v = Get-Valeur $objets[$c.Fichier] $c.Cle
     if ($null -eq $v) { $v = $c.Defaut }
-    $r["$($c.Fichier):$($c.Cle)"] = if ($null -eq $v) { '' } else { [string]$v }
+    if ($c.Type -eq 'dossiers-map') {
+      $map = [ordered]@{}
+      if ($v -and $v.PSObject) {
+        foreach ($prop in $v.PSObject.Properties) {
+          $pv = [string]$prop.Value
+          if ($prop.Name -and $pv.Trim()) { $map[$prop.Name] = $pv.Trim() }
+        }
+      }
+      $r["$($c.Fichier):$($c.Cle)"] = if ($map.Count) { ($map | ConvertTo-Json -Compress) } else { '{}' }
+    } else {
+      $r["$($c.Fichier):$($c.Cle)"] = if ($null -eq $v) { '' } else { [string]$v }
+    }
   }
   $r
 }
@@ -117,6 +124,22 @@ function Test-Champ($Champ, [string]$Texte) {
     'nombre'  { $n = 0; if (-not [int]::TryParse($t, [ref]$n) -or $n -lt $Champ.Min -or $n -gt $Champ.Max) { return @{ Erreur = (Get-Texte 'err.field_int_range' @{ label = $lib; min = $Champ.Min; max = $Champ.Max }) } }; $v = $n }
     'choix'   { if (-not $Champ.Choix.Contains($t)) { return @{ Erreur = (Get-Texte 'err.field_unknown_choice' @{ label = $lib; val = $t }) } }; $v = $t }
     'oui-non' { if ($t -notin 'True', 'False') { return @{ Erreur = (Get-Texte 'err.field_bool' @{ label = $lib }) } }; $v = $t -eq 'True' }
+    'dossiers-map' {
+      $map = [ordered]@{}
+      if ($t -and $t -ne '{}') {
+        try { $obj = $t | ConvertFrom-Json } catch { return @{ Erreur = (Get-Texte 'err.field_custom' @{ label = $lib; err = $_.Exception.Message }) } }
+        foreach ($prop in $obj.PSObject.Properties) {
+          $a = ([string]$prop.Name).Trim()
+          $raw = ([string]$prop.Value).Trim()
+          if (-not $a -and -not $raw) { continue }
+          if ($a -notmatch '^[A-Za-z0-9_.-]{1,40}$') { return @{ Erreur = (Get-Texte 'err.field_alias_invalid' @{ label = $lib; alias = $a }) } }
+          $p = [Environment]::ExpandEnvironmentVariables($raw)
+          if (-not $p -or -not (Test-Path -LiteralPath $p -PathType Container)) { return @{ Erreur = (Get-Texte 'err.field_dir_not_found' @{ label = $lib; path = $p }) } }
+          $map[$a] = (Resolve-Path -LiteralPath $p).Path
+        }
+      }
+      $v = $map
+    }
     default   { $v = $t }
   }
   if ($Champ.Motif -and "$v" -notmatch $Champ.Motif) { return @{ Erreur = (Get-Texte 'err.field_pattern' @{ label = $lib; help = $aide }) } }
