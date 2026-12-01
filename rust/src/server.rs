@@ -21,14 +21,19 @@ use tokio_stream::StreamExt;
 
 use crate::config::{
     activity_file, add_recent_project, admin_file, display_path, load_config, load_or_create_token,
-    random_hex, save_config_patch, write_atomic, AdminRecord, APP_VERSION,
+    random_hex, save_config_patch, slugify_folder, write_atomic, AdminRecord, APP_VERSION,
 };
 use crate::history::{load_changes, undo_change};
 use crate::jobs::JobManager;
 use crate::mcp::{handle_rpc, SessionHub, DEFAULT_PROTOCOL_VERSION};
 use crate::preview::start_preview_server;
-use crate::scene::{list_project_files, SceneLog, TREE_MAX};
-use crate::security::{host_allowed, is_loopback_host, is_secret_rel_path, rel_of, safe_equal};
+use crate::scene::{
+    choose_preview_entry, highlight_line, list_project_files, pre_render_event, read_scene_text,
+    SceneLog, TREE_MAX,
+};
+use crate::security::{
+    host_allowed, is_loopback_host, is_secret_rel_path, rel_of, resolve_read, safe_equal,
+};
 use crate::tools::{execute_tool, tool_definitions, ToolContext};
 use crate::tunnel::{start_tunnel, stop_tunnel, TunnelState};
 
@@ -38,9 +43,11 @@ pub struct ServerOptions {
     pub token: Option<String>,
     pub rotate_token: bool,
     pub tunnel_mode: Option<String>,
+    pub path_slug: Option<String>,
     pub read_only: bool,
     pub enable_shell: bool,
     pub skip_jail: bool,
+    pub trust_mode: Option<String>,
 }
 
 #[derive(Clone)]
@@ -48,6 +55,7 @@ struct AppState {
     port: u16,
     token: String,
     admin_secret: String,
+    url_slug: Option<String>,
     started_at: Instant,
     started_iso: String,
     tool_ctx: ToolContext,
@@ -92,7 +100,9 @@ impl AppState {
         let ro = *self.tool_ctx.read_only.read().unwrap();
         let ds = *self.tool_ctx.disable_shell.read().unwrap();
         let sj = *self.tool_ctx.skip_jail.read().unwrap();
-        let tools = tool_definitions(ro, ds, self.tool_ctx.sandbox.is_some());
+        let tm = self.tool_ctx.active_trust_mode();
+        let tools = tool_definitions(sj, self.tool_ctx.sandbox.is_some(), &tm);
+        let tools_hash = crate::tools::tools_list_hash(&tools);
         let tool_names: Vec<String> = tools
             .iter()
             .filter_map(|t| t["name"].as_str().map(|s| s.to_string()))
@@ -184,6 +194,8 @@ impl AppState {
             "readOnly": ro,
             "disableShell": ds,
             "skipJail": sj,
+            "trustMode": tm,
+            "toolsHash": tools_hash,
             "toolsCount": tools.len(),
             "toolNames": tool_names,
             "sseSessions": sse_count,
@@ -266,10 +278,17 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
         .await
         .unwrap_or(0);
 
+    let url_slug = opts
+        .path_slug
+        .or_else(|| std::env::var("EASY_MCP_PATH_SLUG").ok())
+        .map(|s| s.trim().trim_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+
     let state = AppState {
         port: opts.port,
         token: token.clone(),
         admin_secret,
+        url_slug: url_slug.clone(),
         started_at: Instant::now(),
         started_iso: Utc::now().to_rfc3339(),
         tool_ctx: ToolContext {
@@ -277,10 +296,12 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
             read_only: Arc::new(RwLock::new(read_only)),
             disable_shell: Arc::new(RwLock::new(disable_shell)),
             skip_jail: Arc::new(RwLock::new(opts.skip_jail)),
+            trust_mode_override: opts.trust_mode,
             sandbox,
             sandbox_dir,
             jobs: Arc::new(Mutex::new(JobManager::default())),
             scene: Arc::new(Mutex::new(SceneLog::load_for_project(&project_canon))),
+            access: Arc::new(Mutex::new(crate::tools::AccessStore::default())),
             write_lock: Arc::new(Mutex::new(())),
             git_lock: Arc::new(Mutex::new(())),
             budget_ms,
@@ -294,6 +315,8 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
                 .to_string(),
             error: String::new(),
             child: None,
+            funnel_port: None,
+            funnel_path: None,
         })),
         preview_port: Arc::new(RwLock::new(preview_port)),
         preview_secret,
@@ -310,7 +333,7 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
         })?;
 
     println!(
-        "Easy MCP (Rust) listening on http://127.0.0.1:{} — project: {}",
+        "rebound-mcp (Rust) listening on http://127.0.0.1:{} — project: {}",
         opts.port,
         project_canon.display()
     );
@@ -336,8 +359,9 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
         let mode = tunnel_mode.clone();
         let p = opts.port;
         let tok = token.clone();
+        let slug = url_slug.clone();
         tokio::spawn(async move {
-            if let Err(e) = start_tunnel(tun.clone(), &mode, p, tok).await {
+            if let Err(e) = start_tunnel(tun.clone(), &mode, p, tok, slug).await {
                 tun.lock().unwrap().error = e.to_string();
             }
         });
@@ -449,8 +473,24 @@ async fn dispatch_request(
     Query(query): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
-    // 1. Parse path & optional /mcp/<token> or /sse/<token>
-    let raw_path = uri.path();
+    // 1. Parse path & optional /<slug>/mcp/<token> or /mcp/<token> or /sse/<token>
+    let raw_path_full = uri.path();
+    let raw_path = if let Some(ref slug) = state.url_slug {
+        let prefix = format!("/{slug}");
+        if let Some(rest) = raw_path_full.strip_prefix(&prefix) {
+            if rest.is_empty() {
+                "/"
+            } else if rest.starts_with('/') {
+                rest
+            } else {
+                raw_path_full
+            }
+        } else {
+            raw_path_full
+        }
+    } else {
+        raw_path_full
+    };
     let mut path_token: Option<String> = None;
     let mut pathname = raw_path.to_string();
 
@@ -586,11 +626,24 @@ async fn handle_admin(
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
             let want_tree = query.get("arbre").map(|s| s == "1").unwrap_or(false);
+            let pre_render = query.get("pre").map(|s| s == "1").unwrap_or(false);
             let sess = query.get("session").map(|s| s.as_str()).unwrap_or("");
 
-            let (seq, events) = {
+            let (seq, raw_events) = {
                 let sc = state.tool_ctx.scene.lock().unwrap();
                 (sc.seq, sc.since(depuis, sess))
+            };
+            let events = if pre_render && !raw_events.is_empty() {
+                tokio::task::spawn_blocking(move || {
+                    raw_events
+                        .iter()
+                        .map(|e| pre_render_event(e, 40))
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default()
+            } else {
+                raw_events
             };
             let sessions = state.hub.lock().unwrap().list_sessions();
             let pport = *state.preview_port.read().unwrap();
@@ -610,7 +663,7 @@ async fn handle_admin(
             if want_tree {
                 let root = state.tool_ctx.project_root.read().unwrap().clone();
                 let ro_folders = state.tool_ctx.current_read_only_folders();
-                let (rels, is_cut) = tokio::task::spawn_blocking(move || {
+                let (rels, is_cut, entree_apercu) = tokio::task::spawn_blocking(move || {
                     let (files, cut) = list_project_files(&root, Duration::from_secs(2));
                     let total = files.len();
                     let rels: Vec<String> = files
@@ -619,14 +672,165 @@ async fn handle_admin(
                         .filter(|r| !is_secret_rel_path(r))
                         .take(TREE_MAX)
                         .collect();
-                    (rels, total > TREE_MAX || cut)
+                    let entree = choose_preview_entry(&rels);
+                    (rels, total > TREE_MAX || cut, entree)
                 })
                 .await
-                .unwrap_or_else(|_| (Vec::new(), true));
+                .unwrap_or_else(|_| (Vec::new(), true, String::new()));
                 out.insert("arbreCoupe".into(), json!(is_cut));
                 out.insert("arbre".into(), json!(rels));
+                if !entree_apercu.is_empty() {
+                    out.insert("entreeApercu".into(), json!(entree_apercu));
+                }
             }
+            let access_reqs: Vec<Value> = {
+                let st = state.tool_ctx.access.lock().unwrap();
+                st.requests
+                    .iter()
+                    .filter(|r| r.status == "pending")
+                    .filter_map(|r| serde_json::to_value(r).ok())
+                    .collect()
+            };
+            out.insert("accessRequests".into(), json!(access_reqs));
             Json(Value::Object(out)).into_response()
+        }
+        (Method::GET, "/api/scene-file") => {
+            let rel = query.get("path").map(|s| s.as_str()).unwrap_or("").trim().to_string();
+            if rel.is_empty() || is_secret_rel_path(&rel) {
+                return Json(json!({ "ok": false, "texte": null })).into_response();
+            }
+            let root = state.tool_ctx.project_root.read().unwrap().clone();
+            let ro_folders = state.tool_ctx.current_read_only_folders();
+            let skip_jail = *state.tool_ctx.skip_jail.read().unwrap();
+            let res = tokio::task::spawn_blocking(move || {
+                let Ok(abs) = resolve_read(&root, &ro_folders, &rel, skip_jail) else {
+                    return json!({ "ok": false, "texte": null });
+                };
+                let (txt, err) = read_scene_text(&root, &ro_folders, &abs);
+                match txt {
+                    Some(t) => {
+                        let ext = rel.rsplit('.').next().unwrap_or("");
+                        let lines: Vec<&str> = if t.is_empty() { Vec::new() } else { t.split('\n').collect() };
+                        let total = lines.len();
+                        let rendered: Vec<String> = lines
+                            .iter()
+                            .take(2500)
+                            .map(|l| highlight_line(l, ext))
+                            .collect();
+                        json!({
+                            "ok": true,
+                            "texte": t,
+                            "lignesHtml": rendered,
+                            "totalLignes": total,
+                            "existe": abs.exists(),
+                        })
+                    }
+                    None => json!({ "ok": false, "texte": null, "erreur": err }),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| json!({ "ok": false, "texte": null }));
+            Json(res).into_response()
+        }
+        (Method::GET, "/api/access-requests") => {
+            let list = state.tool_ctx.access.lock().unwrap().requests.clone();
+            Json(json!({ "requests": list })).into_response()
+        }
+        (Method::POST, "/api/access-requests/decide") => {
+            let b = parse_body();
+            let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let decision = b.get("decision").and_then(|v| v.as_str()).unwrap_or("deny").trim();
+            let note = b.get("note").and_then(|v| v.as_str()).unwrap_or("");
+            let updated = state.tool_ctx.access.lock().unwrap().decide(id, decision, note);
+            match updated {
+                Some(req) => {
+                    if req.status == "approved_always" {
+                        if req.kind == "task" && !req.program.is_empty() {
+                            let mut cfg = crate::config::load_config();
+                            let rules = cfg
+                                .entry("rules")
+                                .or_insert_with(|| json!({}))
+                                .as_object_mut();
+                            if let Some(rmap) = rules {
+                                let arr = rmap
+                                    .entry("tasks")
+                                    .or_insert_with(|| json!([]))
+                                    .as_array_mut();
+                                if let Some(tasks) = arr {
+                                    let existing_cwd = tasks
+                                        .iter()
+                                        .find(|t| t.get("name").and_then(|x| x.as_str()) == Some(&req.target))
+                                        .and_then(|t| t.get("cwd").and_then(|x| x.as_str()))
+                                        .unwrap_or("")
+                                        .to_string();
+                                    tasks.retain(|t| t.get("name").and_then(|x| x.as_str()) != Some(&req.target));
+                                    tasks.push(json!({
+                                        "name": req.target,
+                                        "program": req.program,
+                                        "args": req.args,
+                                        "cwd": existing_cwd,
+                                        "policy": "auto"
+                                    }));
+                                }
+                            }
+                            let mut patch = Map::new();
+                            if let Some(r) = cfg.get("rules") {
+                                patch.insert("rules".into(), r.clone());
+                            }
+                            let _ = save_config_patch(patch);
+                        } else if req.kind == "read_only_override" && !req.target.is_empty() {
+                            let mut cfg = crate::config::load_config();
+                            if let Some(ro_list) = cfg
+                                .get_mut("rules")
+                                .and_then(|r| r.get_mut("readOnlyFiles"))
+                                .and_then(|v| v.as_array_mut())
+                            {
+                                ro_list.retain(|item| {
+                                    item.as_str().is_none_or(|pat| {
+                                        !crate::security::matches_rule_pattern(pat, &req.target, &req.target, false)
+                                    })
+                                });
+                                let mut patch = Map::new();
+                                if let Some(r) = cfg.get("rules") {
+                                    patch.insert("rules".into(), r.clone());
+                                }
+                                let _ = save_config_patch(patch);
+                            }
+                        } else if req.kind == "folder" && !req.target.is_empty() {
+                            let mut cfg = crate::config::load_config();
+                            let canon = fs::canonicalize(&req.target)
+                                .map(|p| display_path(&p))
+                                .unwrap_or_else(|_| req.target.clone());
+                            let entry = cfg.entry("lecture").or_insert_with(|| json!({}));
+                            if !entry.is_object() {
+                                *entry = json!({});
+                            }
+                            if let Some(map) = entry.as_object_mut() {
+                                let already = map.values().any(|v| {
+                                    v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&canon))
+                                });
+                                if !already {
+                                    let base = slugify_folder(&canon);
+                                    let mut alias = base.clone();
+                                    let mut n = 2usize;
+                                    while map.contains_key(&alias) {
+                                        alias = format!("{base}-{n}");
+                                        n += 1;
+                                    }
+                                    map.insert(alias, json!(canon));
+                                }
+                            }
+                            let mut patch = Map::new();
+                            if let Some(l) = cfg.get("lecture") {
+                                patch.insert("lecture".into(), l.clone());
+                            }
+                            let _ = save_config_patch(patch);
+                        }
+                    }
+                    Json(json!({ "success": true, "request": req })).into_response()
+                }
+                None => (StatusCode::NOT_FOUND, Json(json!({ "error": "Request not found" }))).into_response(),
+            }
         }
         (Method::GET, "/api/settings") => {
             let ro = *state.tool_ctx.read_only.read().unwrap();
@@ -692,7 +896,7 @@ async fn handle_admin(
             let mut patch = Map::new();
             patch.insert("tunnel".into(), json!(mode));
             let _ = save_config_patch(patch);
-            let res = start_tunnel(state.tunnel.clone(), mode, state.port, state.token.clone()).await;
+            let res = start_tunnel(state.tunnel.clone(), mode, state.port, state.token.clone(), state.url_slug.clone()).await;
             let tun = state.tunnel.lock().unwrap();
             let err = res
                 .err()
@@ -915,16 +1119,16 @@ async fn handle_mcp(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
             if !accept.contains("text/event-stream") {
-                let ro = *state.tool_ctx.read_only.read().unwrap();
-                let ds = *state.tool_ctx.disable_shell.read().unwrap();
-                let tools = tool_definitions(ro, ds, state.tool_ctx.sandbox.is_some());
+                let sj = *state.tool_ctx.skip_jail.read().unwrap();
+                let tm = state.tool_ctx.active_trust_mode();
+                let tools = tool_definitions(sj, state.tool_ctx.sandbox.is_some(), &tm);
                 let names: Vec<String> = tools
                     .iter()
                     .filter_map(|t| t["name"].as_str().map(|s| s.to_string()))
                     .collect();
                 return Json(json!({
                     "status": "online",
-                    "service": "Easy MCP",
+                    "service": "rebound-mcp",
                     "protocolVersion": DEFAULT_PROTOCOL_VERSION,
                     "transports": ["streamable-http", "sse"],
                     "toolsCount": tools.len(),
@@ -968,7 +1172,10 @@ async fn handle_mcp(
                 hub.sse_senders.insert(sid.clone(), tx);
                 hub.sse_tokens.insert(sid.clone(), sse_tok.clone());
             }
-            let endpoint = format!("/messages?token={sse_tok}&sessionId={sid}");
+            let endpoint = match &state.url_slug {
+                Some(slug) => format!("/{slug}/messages?token={sse_tok}&sessionId={sid}"),
+                None => format!("/messages?token={sse_tok}&sessionId={sid}"),
+            };
             let init_stream = tokio_stream::once(Ok::<Event, std::convert::Infallible>(
                 Event::default().event("endpoint").data(endpoint),
             ));

@@ -15,6 +15,7 @@ const pub = fs.existsSync(path.join(ROOT, 'publish.json'))
   ? JSON.parse(fs.readFileSync(path.join(ROOT, 'publish.json'), 'utf8')).include
   : walk('.').map(f => f.replace(/^\.\//, ''));
 const ALLOWED_FR = new Set(['interface/textes.json', 'LISEZ-MOI.txt']);
+const BINARY = /\.(png|ico|gif|mp4|jpg|webp)$/i; // images hold random bytes, not text
 const FR_CHARS = /[\u00e9\u00e8\u00e0\u00f9\u00e7\u00ea\u00e2\u00ee\u00f4\u00fb\u0153\u00ef\u00eb\u00fc\u00c9\u00c8\u00c0\u00d9\u00c7\u00ca\u00c2\u00ce\u00d4\u00db\u0152\u00cf\u00cb\u00dc\u00ab\u00bb]/;
 
 const errors = [];
@@ -23,7 +24,7 @@ const errors = [];
 for (const rel of pub) {
   const full = path.join(ROOT, rel);
   if (!fs.existsSync(full)) { errors.push(`${rel}:1: published file missing on disk`); continue; }
-  if (ALLOWED_FR.has(rel)) continue;
+  if (ALLOWED_FR.has(rel) || BINARY.test(rel)) continue;
   const lines = fs.readFileSync(full, 'utf8').split(/\r?\n/);
   lines.forEach((line, idx) => {
     if (FR_CHARS.test(line)) {
@@ -94,7 +95,7 @@ for (const rel of pub) {
       for (const m of line.matchAll(/Get-Texte\s+['"]([^'"]+)['"]/g)) checkKey(rel, n, m[1]);
       if (rel === 'reglages/donnees.ps1') {
         for (const m of line.matchAll(/\b(?:Groupe|Libelle|Aide)\s*=\s*['"]([^'"]+)['"]/g)) checkKey(rel, n, m[1]);
-        for (const m of line.matchAll(/['"](cfg\.tunnel\.[a-z_]+)['"]/g)) checkKey(rel, n, m[1]);
+        for (const m of line.matchAll(/['"](cfg\.(?:tunnel|trust_mode|funnel_port)\.[a-z0-9_]+)['"]/g)) checkKey(rel, n, m[1]);
       }
     }
   });

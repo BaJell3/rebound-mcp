@@ -238,10 +238,11 @@ if (-not $Verifier) {
   $pw = (Get-Command pwsh).Source
   $desk = $Bureau
   $ws = New-Object -ComObject WScript.Shell
-  $l = $ws.CreateShortcut((Join-Path $desk 'Easy MCP.lnk'))   # single shortcut: unified window (status, actions, settings)
+  $l = $ws.CreateShortcut((Join-Path $desk 'rebound-mcp.lnk'))   # single shortcut: unified window (status, actions, settings)
   $l.TargetPath = $pw
   $l.Arguments = "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$(Join-Path $App 'interface\serveur.ps1')`""
   $l.WorkingDirectory = Join-Path $App 'interface'
+  $l.IconLocation = Join-Path $App 'rust\icone.ico'
   $l.Save()
   . (Join-Path $App 'superviseur\logique.ps1')
   [void](Set-DemarrageWindows $true)

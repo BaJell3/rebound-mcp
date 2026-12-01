@@ -7,8 +7,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-use crate::config::{easy_mcp_home, random_hex, write_atomic};
-use crate::security::{assert_not_git_internal, rel_of, resolve_in_project, sha256_hex};
+use crate::config::{current_rules, easy_mcp_home, random_hex, write_atomic};
+use crate::security::{assert_not_git_internal, assert_write_allowed, rel_of, resolve_in_project, sha256_hex};
 
 const HIST_MAX: usize = 1000;
 const HIST_DIR_MAX_FILES: usize = 5000;
@@ -62,8 +62,13 @@ pub fn load_changes(project_root: &Path) -> Result<Vec<ChangeRecord>> {
 
 pub fn save_changes(project_root: &Path, list: &mut Vec<ChangeRecord>) -> Result<()> {
     let dir = hist_dir(project_root);
-    if list.len() > HIST_MAX {
-        let drop_count = list.len() - HIST_MAX;
+    let max_changes = crate::config::load_config()
+        .get("historyMaxChanges")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(10, 10_000))
+        .unwrap_or(HIST_MAX);
+    if list.len() > max_changes {
+        let drop_count = list.len() - max_changes;
         for c in list.drain(0..drop_count) {
             for s in c.steps {
                 if let Some(copy) = s.copy {
@@ -205,10 +210,12 @@ pub fn undo_change(
         bail!("Change #{} already undone", c.id);
     }
 
+    let rules = current_rules();
     let mut affected = Vec::new();
     for s in &c.steps {
         let abs = resolve_in_project(project_root, &s.path, skip_jail)?;
         assert_not_git_internal(project_root, &abs, disable_shell)?;
+        assert_write_allowed(&rules, &s.path, &abs, &s.path)?;
         affected.push(abs);
     }
     let uniques = dedup_paths(&affected);

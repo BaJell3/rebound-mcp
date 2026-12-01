@@ -5,9 +5,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{bail, Result};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+
+use crate::config::{display_path, RulesConfig};
 
 pub fn sha256_hex(s: &str) -> String {
     let mut hasher = Sha256::new();
@@ -23,6 +25,13 @@ pub fn safe_equal(a: &str, b: &str) -> bool {
 }
 
 pub fn is_secret_segment(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        ".env.example" | ".env.sample" | ".env.template"
+    ) {
+        return false;
+    }
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(
@@ -292,7 +301,8 @@ pub fn host_allowed(host: &str, port: u16, public_url: &str) -> bool {
     {
         return true;
     }
-    if h.ends_with(".trycloudflare.com") || h.ends_with(".ts.net") {
+    let bare = h.split(':').next().unwrap_or("");
+    if bare.ends_with(".trycloudflare.com") || bare.ends_with(".ts.net") {
         return true;
     }
     if !public_url.is_empty() {
@@ -310,4 +320,201 @@ pub fn host_allowed(host: &str, port: u16, public_url: &str) -> bool {
         }
     }
     false
+}
+
+pub fn matches_rule_pattern(pattern: &str, rel: &str, abs: &str, allow_substring: bool) -> bool {
+    let p = pattern.trim();
+    if p.is_empty() {
+        return false;
+    }
+    let rel_n = rel.replace('\\', "/");
+    let abs_n = abs.replace('\\', "/");
+    let has_meta = p
+        .chars()
+        .any(|c| matches!(c, '*' | '+' | '?' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | '\\'));
+    if has_meta {
+        if let Ok(re) = RegexBuilder::new(p).case_insensitive(true).build() {
+            return re.is_match(&rel_n) || re.is_match(&abs_n);
+        }
+    }
+    let pl = p.replace('\\', "/").to_ascii_lowercase();
+    let rl = rel_n.to_ascii_lowercase();
+    let al = abs_n.to_ascii_lowercase();
+    if allow_substring {
+        return rl == pl
+            || rl.split('/').any(|seg| seg == pl)
+            || rl.contains(&pl)
+            || al.contains(&pl);
+    }
+    rl == pl || rl.ends_with(&format!("/{pl}")) || al.ends_with(&format!("/{pl}"))
+}
+
+pub fn is_path_blocked_by_rules(rules: &RulesConfig, rel: &str, abs: &Path) -> bool {
+    let abs_s = display_path(abs);
+    rules
+        .blocked_paths
+        .iter()
+        .any(|pat| matches_rule_pattern(pat, rel, &abs_s, true))
+}
+
+pub fn assert_read_allowed(rules: &RulesConfig, rel: &str, abs: &Path, shown: &str) -> Result<()> {
+    if is_secret_rel_path(rel) {
+        bail!("Secret file is never lent: {shown}");
+    }
+    if is_path_blocked_by_rules(rules, rel, abs) {
+        bail!("Path blocked by rules: {shown}");
+    }
+    Ok(())
+}
+
+pub fn assert_write_allowed(rules: &RulesConfig, rel: &str, abs: &Path, shown: &str) -> Result<()> {
+    if is_path_blocked_by_rules(rules, rel, abs) {
+        bail!("Path blocked by rules: {shown}");
+    }
+    let abs_s = display_path(abs);
+    if rules
+        .read_only_files
+        .iter()
+        .any(|pat| matches_rule_pattern(pat, rel, &abs_s, false))
+    {
+        bail!("Protected file cannot be modified: {shown}");
+    }
+    Ok(())
+}
+
+pub fn read_rule_warning(rules: &RulesConfig, rel: &str, abs: &Path) -> String {
+    let abs_s = display_path(abs);
+    if rules
+        .warn_on_read
+        .iter()
+        .any(|pat| matches_rule_pattern(pat, rel, &abs_s, false))
+    {
+        format!("\n[rule note: protected/generated file ({rel}) - do not edit directly]")
+    } else {
+        String::new()
+    }
+}
+
+pub fn assert_command_allowed(rules: &RulesConfig, command: &str) -> Result<()> {
+    if rules.block_unsafe_git {
+        static FORCE_RE: OnceLock<Regex> = OnceLock::new();
+        static NOVERIFY_RE: OnceLock<Regex> = OnceLock::new();
+        static ADD_ALL_RE: OnceLock<Regex> = OnceLock::new();
+        let force_re = FORCE_RE.get_or_init(|| {
+            Regex::new(r#"(?i)(?:^|[\s;&|(])git\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+)*push\b[^;&|\n]*(?:\s|^)(-f|--force(?:-with-lease)?)(?:\s|=|$)"#).unwrap()
+        });
+        let noverify_re = NOVERIFY_RE.get_or_init(|| {
+            Regex::new(r#"(?i)(?:^|[\s;&|(])git\s+[^;&|\n]*(?:\s|^)--no-verify(?:\s|$)"#).unwrap()
+        });
+        let add_all_re = ADD_ALL_RE.get_or_init(|| {
+            Regex::new(r#"(?:^|[\s;&|(])git\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+)*add\b[^;&|\n]*(?:\s|^)(-A|--all)(?:\s|$)"#).unwrap()
+        });
+        if force_re.is_match(command) || noverify_re.is_match(command) || add_all_re.is_match(command) {
+            bail!("Unsafe git command blocked by rules (force-push, --no-verify, and git add -A are not allowed)");
+        }
+    }
+    for pat in &rules.blocked_paths {
+        if matches_rule_pattern(pat, command, command, true) {
+            bail!("Command blocked by rules (blocked path): {pat}");
+        }
+    }
+    for pat in &rules.blocked_commands {
+        let matched = RegexBuilder::new(pat)
+            .case_insensitive(true)
+            .build()
+            .map(|re| re.is_match(command))
+            .unwrap_or_else(|_| command.to_ascii_lowercase().contains(&pat.to_ascii_lowercase()));
+        if matched {
+            bail!("Command blocked by rules");
+        }
+    }
+    Ok(())
+}
+
+fn git_config_text(repo: &Path) -> Result<String> {
+    let dotgit = repo.join(".git");
+    let mut txt = fs::read_to_string(dotgit.join("config")).unwrap_or_default();
+    let wt = dotgit.join("config.worktree");
+    if wt.is_file() {
+        if let Ok(w) = fs::read_to_string(wt) {
+            txt.push('\n');
+            txt.push_str(&w);
+        }
+    }
+    Ok(txt)
+}
+
+pub fn assert_host_git_safe(repo: &Path, shown: &str) -> Result<()> {
+    let dotgit = repo.join(".git");
+    if !dotgit.exists() {
+        bail!("No git repository in {shown}");
+    }
+    if !dotgit.is_dir() {
+        bail!(".git is a file (linked worktree): git refused on host");
+    }
+    static DANGER_RE: OnceLock<Regex> = OnceLock::new();
+    let danger_re = DANGER_RE.get_or_init(|| {
+        Regex::new(r"(?im)^\s*(?:\[\s*(?:filter|include|includeif|pager|alias)\b|(?:[a-z0-9]*command|gitproxy|program|cmd|external|askpass|editor|pager|textconv|helper|proxy|uploadpack|receivepack|worktree)\s*=)").unwrap()
+    });
+    let cfg = git_config_text(repo)?;
+    if let Some(m) = danger_re.find(&cfg) {
+        bail!(
+            ".git/config contains \"{}\", which could launch a program: git refused on host (needs user review)",
+            m.as_str().trim()
+        );
+    }
+    Ok(())
+}
+
+pub fn repo_hooks(repo: &Path, names: &[&str]) -> Vec<String> {
+    static HOOKS_PATH_RE: OnceLock<Regex> = OnceLock::new();
+    let re = HOOKS_PATH_RE.get_or_init(|| Regex::new(r"(?im)^\s*hookspath\s*=\s*(.+?)\s*$").unwrap());
+    let cfg = git_config_text(repo).unwrap_or_default();
+    let hooks_dir = if let Some(caps) = re.captures(&cfg) {
+        let raw = caps[1].trim().trim_matches('"');
+        let p = PathBuf::from(raw);
+        if p.is_absolute() { p } else { repo.join(p) }
+    } else {
+        repo.join(".git").join("hooks")
+    };
+    names
+        .iter()
+        .filter(|n| hooks_dir.join(n).is_file())
+        .map(|n| n.to_string())
+        .collect()
+}
+
+#[cfg(test)]
+mod rules_tests {
+    use super::*;
+
+    #[test]
+    fn secret_allows_templates_blocks_env() {
+        assert!(is_secret_segment(".env"));
+        assert!(is_secret_segment(".env.local"));
+        assert!(!is_secret_segment(".env.example"));
+        assert!(!is_secret_segment(".env.sample"));
+        assert!(!is_secret_segment(".env.template"));
+    }
+
+    #[test]
+    fn rule_patterns_and_unsafe_git() {
+        let mut r = RulesConfig::default();
+        r.blocked_paths = vec!["private-dir".into(), r"\.obsidian".into()];
+        r.read_only_files = vec!["KANBAN.md".into(), "recu-verif.json".into()];
+        r.warn_on_read = vec!["KANBAN.md".into()];
+        r.blocked_commands = vec![r"\brm\s+-rf\s+/".into()];
+
+        assert!(assert_read_allowed(&r, "private-dir/a.txt", Path::new("D:/p/private-dir/a.txt"), "private-dir/a.txt").is_err());
+        assert!(assert_read_allowed(&r, ".obsidian/app.json", Path::new("D:/p/.obsidian/app.json"), ".obsidian/app.json").is_err());
+        assert!(assert_write_allowed(&r, "KANBAN.md", Path::new("D:/p/KANBAN.md"), "KANBAN.md").is_err());
+        assert!(assert_write_allowed(&r, ".git/recu-verif.json", Path::new("D:/p/.git/recu-verif.json"), ".git/recu-verif.json").is_err());
+        assert!(!read_rule_warning(&r, "KANBAN.md", Path::new("D:/p/KANBAN.md")).is_empty());
+
+        assert!(assert_command_allowed(&r, "git push --force origin main").is_err());
+        assert!(assert_command_allowed(&r, "git commit --no-verify -m x").is_err());
+        assert!(assert_command_allowed(&r, "git add -A").is_err());
+        assert!(assert_command_allowed(&r, "git add -- a.txt").is_ok());
+        assert!(assert_command_allowed(&r, "rm -rf /tmp").is_err());
+    }
 }

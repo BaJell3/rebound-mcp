@@ -295,19 +295,25 @@ pub fn ensure_startup_entry(enabled: bool) -> &'static str {
     #[cfg(target_os = "windows")]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
-            let startup = std::path::PathBuf::from(appdata)
+            let startup_dir = std::path::PathBuf::from(appdata)
                 .join("Microsoft")
                 .join("Windows")
                 .join("Start Menu")
                 .join("Programs")
-                .join("Startup")
-                .join("Easy MCP Supervisor.cmd");
+                .join("Startup");
+            let startup = startup_dir.join("rebound-mcp Supervisor.cmd");
+            let legacy_startup = startup_dir.join("Easy MCP Supervisor.cmd");
             if !enabled {
-                if startup.exists() {
-                    let _ = fs::remove_file(&startup);
-                    return "removed";
+                let mut removed = false;
+                for p in [&startup, &legacy_startup] {
+                    if p.exists() && fs::remove_file(p).is_ok() {
+                        removed = true;
+                    }
                 }
-                return "absent";
+                return if removed { "removed" } else { "absent" };
+            }
+            if legacy_startup.exists() {
+                let _ = fs::remove_file(&legacy_startup);
             }
             if let Ok(exe) = std::env::current_exe() {
                 let raw = exe.to_string_lossy();
@@ -361,7 +367,7 @@ pub fn ensure_startup_entry(enabled: bool) -> &'static str {
             if let Ok(exe) = std::env::current_exe() {
                 let _ = fs::create_dir_all(desktop.parent().unwrap_or(Path::new(".")));
                 let content = format!(
-                    "[Desktop Entry]\nType=Application\nName=Easy MCP Supervisor\nExec={} supervisor\nHidden=false\nX-GNOME-Autostart-enabled=true\n",
+                    "[Desktop Entry]\nType=Application\nName=rebound-mcp Supervisor\nExec={} supervisor\nHidden=false\nX-GNOME-Autostart-enabled=true\n",
                     exe.display()
                 );
                 if fs::write(&desktop, content).is_ok() {

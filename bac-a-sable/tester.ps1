@@ -9,7 +9,7 @@ try {
   Start-Conteneurs
   Write-Etape 'Isolation'
   Test-Isolement
-  Write-Etape 'Easy MCP relay'
+  Write-Etape 'rebound-mcp relay'
   & node (Join-Path (Split-Path $Racine) 'test-bac-a-sable.js') $Cfg.conteneurTravail $Cfg.dossierTravail
   $code = $LASTEXITCODE
 } catch { Write-Host $_.Exception.Message -ForegroundColor Red }

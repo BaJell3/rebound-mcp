@@ -1,10 +1,11 @@
-GEMINI SANDBOX
-==============
+GEMINI SANDBOX -- rebound-mcp
+==============================
 
 What it is
 ----------
-Gemini (gemini.google.com) gets a Linux "box" on your PC where it works on its own:
-it runs commands, installs tools, writes and tests code while you chat with it.
+rebound-mcp (hardened fork of Easy MCP by Anh Phong, MIT License) gives Gemini (gemini.google.com)
+a Linux "box" on your PC where it works on its own: it runs commands, installs tools,
+writes and tests code while you chat with it.
 The box can reach the Internet, but NOT your PC, your local network, or your other devices
 (this is verified on every startup; otherwise it refuses to start).
 
@@ -65,7 +66,7 @@ C. Gemini (step 10) -- attach the connector
    1. The connectors page opens (check top right that you are on the right Google account).
       Otherwise: gemini.google.com -> "Settings" -> "Connected apps".
    2. "Add custom app" (or "Add connector"):
-      - Name: Easy MCP
+      - Name: rebound-mcp
       - URL (or "Server URL"): Ctrl+V (the link is already copied; it ends with /mcp/ followed by a long key)
       - Authentication / OAuth: leave empty ("None"); the key is already in the link.
       Then "Save" / "Add".
@@ -102,19 +103,19 @@ Using it
   red = error): right-click -> "Start on..." and pick the folder to share with Gemini.
   It starts with Windows. If you don't see it, click the small ^ arrow near the clock and
   drag it onto the taskbar.
-- In Gemini: "@Easy MCP" followed by your request.
+- In Gemini: "@rebound-mcp" followed by your request.
 - You don't have to stop it manually: after 15 minutes with no request from Gemini, the icon warns
   and shuts everything down (RAM returns to your games). Use "Keep running 1 h" in the menu to prevent this.
-- The "Easy MCP" desktop shortcut opens a local web window (theme & language selectable at the top): status,
+- The "rebound-mcp" desktop shortcut opens a local web window (theme & language selectable at the top): status,
   Start / Stop, copy link, rotate key, log, and settings to change locations (shared folder, Drive sync, backups),
   memory or CPUs lent to the box. Applied on next startup.
   Each setting saves as soon as you change it (invalid input = red error under the field);
   "Restore initial settings" reverts the session. The window also remembers the last selected folder,
   theme, language, window size and position.
-- The Easy MCP session panel (shown when Easy MCP is running) remembers "read-only" and "shell"
+- The rebound-mcp session panel (shown when the server is running) remembers "read-only" and "shell"
   across launches; "leave folder" applies to the current session only.
 - Safety net: every file written, edited, moved or deleted by Gemini keeps its previous state.
-  The "Easy MCP" window lists recent changes with an "Undo" button; Gemini can also undo
+  The "rebound-mcp" window lists recent changes with an "Undo" button; Gemini can also undo
   itself ("undo your last change").
 - Read-only folders: in settings, "Read-only folder" (@competences, @partage, @autre)
   lets Gemini read an extra folder without ever writing to it (e.g. your notes or AI skills).
@@ -137,11 +138,16 @@ Troubleshooting
   sites; allow the listed domains.
 - "Virtualization is disabled": enable SVM (AMD) or VT-x (Intel) in BIOS.
 - Docker won't start: open Docker Desktop and read its message (often: reboot your PC).
-- Gemini cannot reach Easy MCP: restart the sandbox, then re-paste the link (Ctrl+V) in
+- Gemini cannot reach rebound-mcp: restart the sandbox, then re-paste the link (Ctrl+V) in
   gemini.google.com/customize/connectors.
 - Detailed log: %LOCALAPPDATA%\BacASable\installation.log
 
 For an AI agent (Claude Code, Codex...): GUIDE-AGENT-bac-a-sable.md describes the entire setup step by step.
+
+Credits & Origin
+----------------
+- rebound-mcp is a hardened fork of Easy MCP (https://github.com/mrkaylabs/easy-mcp), created by Anh Phong (MIT License).
+- Thanks to Anh Phong (mrkaylabs) and the open-source projects Rust, Node.js, Docker, Tailscale, Cloudflare, and rclone.
 
 Limitations
 -----------

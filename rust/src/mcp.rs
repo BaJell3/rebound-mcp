@@ -16,11 +16,14 @@ pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CallRecord {
+    pub id: u64,
     pub ts: String,
     pub tool: String,
     pub ok: bool,
     pub ms: u64,
     pub cible: String,
+    #[serde(rename = "isBatch", skip_serializing_if = "std::ops::Not::not")]
+    pub is_batch: bool,
     #[serde(rename = "sessionId", skip_serializing_if = "String::is_empty")]
     pub session_id: String,
 }
@@ -30,6 +33,9 @@ pub struct ActiveCall {
     pub id: u64,
     pub tool: String,
     pub cible: String,
+    pub debut: String,
+    #[serde(rename = "isBatch", skip_serializing_if = "std::ops::Not::not")]
+    pub is_batch: bool,
     #[serde(rename = "sessionId", skip_serializing_if = "String::is_empty")]
     pub session_id: String,
 }
@@ -54,10 +60,33 @@ pub struct SessionHub {
     pub sse_tokens: HashMap<String, String>,
     pub active_calls: HashMap<u64, ActiveCall>,
     pub active_seq: u64,
+    pub call_seq: u64,
     pub recent_calls: VecDeque<CallRecord>,
     pub total_calls: u64,
     pub total_errors: u64,
     pub last_call_at: Option<String>,
+}
+
+fn readable_client_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Agent".to_string();
+    }
+    let low = trimmed.to_lowercase();
+    if low.contains("gemini") {
+        return "Gemini".to_string();
+    }
+    if low.contains("claude") {
+        return "Claude".to_string();
+    }
+    if low.contains("cursor") {
+        return "Cursor".to_string();
+    }
+    if low.contains("antigravity") || low.contains("agy") {
+        return "Antigravity".to_string();
+    }
+    let clean: String = trimmed.chars().take(18).collect();
+    clean
 }
 
 impl SessionHub {
@@ -134,49 +163,88 @@ impl SessionHub {
         let mut sorted: Vec<&McpSession> = self.sessions.values().collect();
         sorted.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
 
-        let mut by_slot: HashMap<String, Value> = HashMap::new();
+        // Collapse idle reconnects from the same client and hide empty 0-call handshakes
+        let mut by_key: HashMap<String, (&McpSession, u64, bool)> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
         for s in sorted {
             let active = active_by_session.get(s.id.as_str()).copied().unwrap_or(0);
+            if s.calls == 0 && active == 0 {
+                continue;
+            }
             let is_live = active > 0 || self.sse_senders.contains_key(&s.id);
-            if !is_live && (now - s.last_seen).num_seconds() > 120 {
+            if !is_live && (now - s.last_seen).num_seconds() > 300 {
                 continue;
             }
-            if !is_live && s.calls == 0 && (now - s.created_at).num_seconds() > 15 {
-                continue;
-            }
-            let entry = json!({
-                "id": s.id,
-                "slot": s.slot,
-                "label": s.label,
-                "client": s.client,
-                "calls": s.calls,
-                "errors": s.errors,
-                "active": active,
-                "createdAt": s.created_at.to_rfc3339(),
-                "lastSeen": s.last_seen.to_rfc3339(),
-            });
-            let key = s.slot.to_string();
-            if !by_slot.contains_key(&key) {
-                by_slot.insert(key, entry);
-            } else if is_live {
-                by_slot.insert(s.id.clone(), entry);
+            let base_name = readable_client_name(&s.client);
+            let key = if active > 0 {
+                format!("{base_name}:{}", s.id)
+            } else {
+                base_name.clone()
+            };
+            if let Some((prev, prev_act, prev_live)) = by_key.get_mut(&key) {
+                *prev_act += active;
+                *prev_live = *prev_live || is_live;
+                if s.last_seen > prev.last_seen {
+                    *prev = s;
+                }
+            } else {
+                order.push(key.clone());
+                by_key.insert(key, (s, active, is_live));
             }
         }
-        let mut out: Vec<Value> = by_slot.into_values().collect();
-        out.sort_by_key(|v| v.get("slot").and_then(|s| s.as_u64()).unwrap_or(99));
-        out.truncate(20);
+
+        // Assign clean labels: "Gemini" (or "Gemini #2" only when 2+ concurrent)
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
+        for key in &order {
+            if let Some((s, _, _)) = by_key.get(key) {
+                *name_counts.entry(readable_client_name(&s.client)).or_insert(0) += 1;
+            }
+        }
+        let mut seen_names: HashMap<String, usize> = HashMap::new();
+        let mut out: Vec<Value> = Vec::new();
+        for key in order {
+            if let Some((s, active, _)) = by_key.get(&key) {
+                let base = readable_client_name(&s.client);
+                let total = *name_counts.get(&base).unwrap_or(&1);
+                let idx = {
+                    let e = seen_names.entry(base.clone()).or_insert(0);
+                    *e += 1;
+                    *e
+                };
+                let label = if total > 1 {
+                    format!("{base} #{idx}")
+                } else {
+                    base
+                };
+                out.push(json!({
+                    "id": s.id,
+                    "slot": s.slot,
+                    "label": label,
+                    "client": s.client,
+                    "calls": s.calls,
+                    "errors": s.errors,
+                    "active": active,
+                    "createdAt": s.created_at.to_rfc3339(),
+                    "lastSeen": s.last_seen.to_rfc3339(),
+                }));
+            }
+        }
+        out.truncate(12);
         out
     }
 
     pub fn start_active_call(&mut self, tool: &str, cible: &str, session_id: &str) -> u64 {
         self.active_seq += 1;
         let id = self.active_seq;
+        let is_batch = matches!(tool, "batch" | "batch_read");
         self.active_calls.insert(
             id,
             ActiveCall {
                 id,
                 tool: tool.to_string(),
                 cible: cible.to_string(),
+                debut: Utc::now().to_rfc3339(),
+                is_batch,
                 session_id: session_id.to_string(),
             },
         );
@@ -208,12 +276,16 @@ impl SessionHub {
                 }
             }
         }
+        self.call_seq += 1;
+        let is_batch = matches!(tool, "batch" | "batch_read");
         self.recent_calls.push_front(CallRecord {
+            id: self.call_seq,
             ts: now_iso,
             tool: tool.to_string(),
             ok,
             ms,
             cible,
+            is_batch,
             session_id: session_id.to_string(),
         });
         while self.recent_calls.len() > 100 {
@@ -230,8 +302,8 @@ pub fn server_instructions(
     let budget_sec = (budget_ms as f64 / 1000.0).round() as u64;
     let mut lines = vec![
         "Before any task, read AGENTS.md at the root of the shared folder if it exists, then the files it points to.".to_string(),
-        "Your tool calls per response are limited: group them with batch (up to 50 calls in one, consecutive reads run in parallel), read_files for multiple files, and search_files / find_files instead of opening files one by one.".to_string(),
-        "Grouped reads: batch_read (read-only calls, in parallel, zero confirmation prompts). For writes, ALWAYS group multiple file creations with write_files, multiple edits in one file with edit_file edits[], or mixed write sequences into a single batch so the user gets at most ONE confirmation prompt per turn.".to_string(),
+        "Your tool calls per response are limited: ALWAYS use batch_read for multiple read-only calls (up to 50 in parallel, zero confirmation prompts), read_files for multiple files, and search_files / find_files instead of opening files one by one.".to_string(),
+        "NEVER use batch for pure reads (use batch_read instead). For writes, ALWAYS group multiple file creations with write_files, multiple edits in one file with edit_file edits[], or mixed write sequences into a single batch so the user gets at most ONE confirmation prompt per turn.".to_string(),
         format!("Every reply returns in under {budget_sec} s: an oversized batch stops and lists the calls NOT run (resend them); a longer command continues as a background job (job_status)."),
         "If a call timed out on your side, it may still have executed: check with list_changes (files), git_status, or list_jobs before retrying it.".to_string(),
         "Git repository in a subfolder: use the repo parameter on git tools (get_current_project lists repositories in the folder).".to_string(),
@@ -243,6 +315,15 @@ pub fn server_instructions(
         let mut names: Vec<String> = read_only_folders.keys().map(|k| format!("@{k}")).collect();
         names.sort();
         lines.push(format!("Read-only folders: {}.", names.join(", ")));
+    }
+    lines.push("Slash commands (/name) in user messages refer to skills: ALWAYS call use_skill(name) first (strip the leading '/') to load and follow the skill's instructions before acting. Call list_skills to discover available skills.".to_string());
+    let project_skills: Vec<String> = crate::skills::discover_skills(project_root, read_only_folders)
+        .into_iter()
+        .filter(|s| s.source == "project")
+        .map(|s| format!("/{}", s.name))
+        .collect();
+    if !project_skills.is_empty() {
+        lines.push(format!("Project skills: {}.", project_skills.join(", ")));
     }
 
     let cfg = load_config();
@@ -305,6 +386,22 @@ pub fn server_instructions(
         }
     }
 
+    let rules = crate::config::current_rules();
+    if !rules.instructions_file.is_empty() {
+        let expanded = crate::config::expand_env_vars(&rules.instructions_file);
+        if let Ok(txt) = fs::read_to_string(&expanded) {
+            let trimmed = txt.trim();
+            if !trimmed.is_empty() {
+                lines.push(String::new());
+                lines.push(trimmed.to_string());
+            }
+        }
+    }
+    if !rules.extra_instructions.is_empty() {
+        lines.push(String::new());
+        lines.push(rules.extra_instructions.clone());
+    }
+
     lines.join("\n")
 }
 
@@ -348,7 +445,7 @@ pub async fn handle_rpc(
                     "prompts": { "listChanged": false },
                     "logging": {}
                 },
-                "serverInfo": { "name": "Easy MCP", "version": APP_VERSION },
+                "serverInfo": { "name": "rebound-mcp", "version": APP_VERSION },
                 "instructions": server_instructions(&root, &tool_ctx.current_read_only_folders(), tool_ctx.budget_ms)
             }))
         }
@@ -358,11 +455,43 @@ pub async fn handle_rpc(
         "ping" | "logging/setLevel" => reply(json!({})),
         "resources/list" => reply(json!({ "resources": [] })),
         "resources/templates/list" => reply(json!({ "resourceTemplates": [] })),
-        "prompts/list" => reply(json!({ "prompts": [] })),
+        "prompts/list" => {
+            let root = tool_ctx.project_root.read().unwrap().clone();
+            let skills = crate::skills::discover_skills(&root, &tool_ctx.current_read_only_folders());
+            let prompts: Vec<Value> = skills
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "name": s.name,
+                        "description": s.description,
+                        "arguments": [{ "name": "args", "description": "Optional arguments for the skill", "required": false }]
+                    })
+                })
+                .collect();
+            reply(json!({ "prompts": prompts }))
+        }
+        "prompts/get" => {
+            let pname = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let pargs = params
+                .pointer("/arguments/args")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let root = tool_ctx.project_root.read().unwrap().clone();
+            let skills = crate::skills::discover_skills(&root, &tool_ctx.current_read_only_folders());
+            match crate::skills::resolve_skill(&skills, pname)
+                .and_then(|s| crate::skills::load_skill_text(s, pargs).map(|t| (s.description.clone(), t)))
+            {
+                Ok((desc, text)) => reply(json!({
+                    "description": desc,
+                    "messages": [{ "role": "user", "content": { "type": "text", "text": text } }]
+                })),
+                Err(e) => fail(-32602, e.to_string()),
+            }
+        }
         "tools/list" => {
-            let ro = *tool_ctx.read_only.read().unwrap();
-            let ds = *tool_ctx.disable_shell.read().unwrap();
-            reply(json!({ "tools": tool_definitions(ro, ds, tool_ctx.sandbox.is_some()) }))
+            let sj = *tool_ctx.skip_jail.read().unwrap();
+            let tm = tool_ctx.active_trust_mode();
+            reply(json!({ "tools": tool_definitions(sj, tool_ctx.sandbox.is_some(), &tm) }))
         }
         "tools/call" => {
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");

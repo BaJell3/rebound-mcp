@@ -83,8 +83,16 @@ function Get-MemoireLibreGo { [math]::Round((Get-CimInstance Win32_OperatingSyst
 
 # Windows Startup shortcut: present if $Actif, absent otherwise. Returns what was done.
 function Set-DemarrageWindows([bool]$Actif) {
-  $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'Easy MCP - Supervisor.lnk'
-  if (-not $Actif) { if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk; return 'removed' }; return 'absent' }
+  $startupDir = [Environment]::GetFolderPath('Startup')
+  $lnk = Join-Path $startupDir 'rebound-mcp - Supervisor.lnk'
+  $legacyLnk = Join-Path $startupDir 'Easy MCP - Supervisor.lnk'
+  if (-not $Actif) {
+    $removed = $false
+    foreach ($f in $lnk, $legacyLnk) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f; $removed = $true } }
+    if ($removed) { return 'removed' }
+    return 'absent'
+  }
+  if (Test-Path -LiteralPath $legacyLnk) { Remove-Item -LiteralPath $legacyLnk -ErrorAction SilentlyContinue }
   $pw = (Get-Command pwsh -ErrorAction Stop).Source
   $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
   $s.TargetPath = $pw

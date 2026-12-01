@@ -2,6 +2,7 @@ mod config;
 mod history;
 mod jobs;
 mod mcp;
+mod native_ui;
 mod platform;
 mod preview;
 mod project_tools;
@@ -9,10 +10,12 @@ mod sandbox;
 mod scene;
 mod security;
 mod server;
+mod skills;
 mod supervisor;
 mod tools;
 mod tunnel;
 mod ui;
+mod updater;
 
 use std::path::PathBuf;
 
@@ -24,9 +27,9 @@ use crate::server::{run_mcp_server, ServerOptions};
 
 #[derive(Parser)]
 #[command(
-    name = "easy-mcp",
+    name = "rebound-mcp",
     version,
-    about = "Cross-platform Easy MCP server, Studio UI, supervisor, and Docker sandbox controller"
+    about = "Cross-platform rebound-mcp server, Studio UI, supervisor, and Docker sandbox controller"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -53,18 +56,27 @@ enum Commands {
         no_tunnel: bool,
         #[arg(long)]
         no_open: bool,
+        /// Optional URL path segment (folder slug) for unlimited path-based Funnel/Cloudflare links
+        #[arg(long)]
+        path_slug: Option<String>,
         #[arg(long)]
         read_only: bool,
         #[arg(long)]
         enable_shell: bool,
         #[arg(long)]
         dangerously_skip_jail: bool,
+        /// Tool annotation trust mode (standard | undoable | full)
+        #[arg(long)]
+        trust_mode: Option<String>,
     },
-    /// Launch the Easy MCP Studio web UI (default when run with no arguments)
+    /// Launch the native rebound-mcp Studio desktop window (default when run with no arguments)
     Ui {
-        /// Do not open the browser automatically; print the URL instead
+        /// Do not open any window; print the local API URL instead
         #[arg(long)]
         no_browser: bool,
+        /// Use legacy browser web UI instead of native Slint window
+        #[arg(long)]
+        web: bool,
     },
     /// Run the background sandbox idle supervisor
     Supervisor,
@@ -92,6 +104,7 @@ enum SandboxAction {
 }
 
 fn main() -> Result<()> {
+    updater::cleanup_old_binary();
     let cli = Cli::parse();
     // Bounded Tokio runtime: keeps memory & thread footprint minimal on high-core machines.
     let workers = match &cli.command {
@@ -104,13 +117,22 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
+    // Native Slint window runs on the main OS thread (winit requirement), backed by Tokio in background.
+    let run_native = match &cli.command {
+        None => true,
+        Some(Commands::Ui { no_browser, web }) => !*no_browser && !*web,
+        _ => false,
+    };
+    if run_native {
+        platform::hide_own_console();
+        let (port, token) = rt.block_on(ui::start_ui_backend_bg())?;
+        return native_ui::run_native_window(rt.handle().clone(), port, token);
+    }
+
     rt.block_on(async move {
         match cli.command {
-            None => {
-                platform::hide_own_console();
-                ui::run_ui_server(false).await
-            }
-            Some(Commands::Ui { no_browser }) => {
+            None => unreachable!(),
+            Some(Commands::Ui { no_browser, web: _ }) => {
                 if !no_browser {
                     platform::hide_own_console();
                 }
@@ -151,9 +173,11 @@ fn main() -> Result<()> {
                 cloudflare,
                 no_tunnel,
                 no_open: _,
+                path_slug,
                 read_only,
                 enable_shell,
                 dangerously_skip_jail,
+                trust_mode,
             }) => {
                 let tunnel_mode = if no_tunnel {
                     Some("none".to_string())
@@ -170,9 +194,11 @@ fn main() -> Result<()> {
                     token,
                     rotate_token,
                     tunnel_mode,
+                    path_slug,
                     read_only,
                     enable_shell,
                     skip_jail: dangerously_skip_jail,
+                    trust_mode,
                 })
                 .await
             }

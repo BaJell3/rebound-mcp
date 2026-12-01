@@ -74,6 +74,99 @@ const call = async (name, args) => { const r = await rpc('tools/call', { name, a
   const s2 = await fetch(`${B2}/api/settings`, { headers: { 'X-Easy-Mcp-Admin': admin, Authorization: `Bearer ${TOKEN}` } }).then(r => r.json()).catch(e => ({ erreur: e.message }));
   srv2.kill();
   ok(`read-only persisted on relaunch (${JSON.stringify(s2)})`, s2.readOnly === true);
+  // 9. rules, secrets parity & PreToolUse-compatible hook
+  fs.writeFileSync(path.join(proj, '.env'), 'SECRET=1\n');
+  fs.writeFileSync(path.join(proj, '.env.example'), 'EXAMPLE=1\n');
+  fs.writeFileSync(path.join(proj, 'KANBAN.md'), 'generated\n');
+  fs.mkdirSync(path.join(proj, 'private-vault'), { recursive: true });
+  fs.writeFileSync(path.join(proj, 'private-vault', 'note.txt'), 'hidden\n');
+  const hookJs = path.join(proj, 'hook.js');
+  fs.writeFileSync(hookJs, `let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{const j=JSON.parse(d);const p=(j.tool_input&&j.tool_input.file_path)||'';const c=(j.tool_input&&j.tool_input.command)||'';if(p.includes('hook-deny.txt')||c.includes('hook-denied-cmd')){process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'deny',permissionDecisionReason:'hook denied'}}));}else if(j.tool_name==='Read'){process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',additionalContext:'hook ctx'}}));}});`);
+  fs.writeFileSync(path.join(proj, 'hook-deny.txt'), 'nope');
+  const srv3 = spawn(process.execPath, [SERVER, proj, '--port', String(PORT + 2), '--enable-shell'], {
+    env: {
+      ...process.env,
+      EASY_MCP_TOKEN: TOKEN,
+      EASY_MCP_TUNNEL: 'none',
+      HOME: proj,
+      USERPROFILE: proj,
+      EASY_MCP_READ_ONLY: '0',
+      EASY_MCP_RULES: JSON.stringify({
+        blockedPaths: ['private-vault'],
+        readOnlyFiles: ['KANBAN.md'],
+        warnOnRead: ['KANBAN.md'],
+        blockedCommands: ['bad-cmd'],
+        extraInstructions: 'Always check NEXT_SESSION.md',
+        preToolHook: `"${process.execPath}" "${hookJs}"`
+      })
+    },
+    stdio: 'ignore'
+  });
+  await new Promise(r => setTimeout(r, 1500));
+  const B3 = `http://127.0.0.1:${PORT + 2}`;
+  const rpc3 = async (method, params) => {
+    const r = await fetch(`${B3}/mcp/${TOKEN}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) });
+    const t = await r.text(); const m = t.match(/\{[\s\S]*\}/); return m ? JSON.parse(m[0]) : t;
+  };
+  const call3 = async (name, args) => JSON.stringify(await rpc3('tools/call', { name, arguments: args }));
+  const init3 = await rpc3('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+  ok('rules: extraInstructions included in initialize', (init3?.result?.instructions || '').includes('Always check NEXT_SESSION.md'));
+  ok('secrets: .env refused in project read_file', /Secret file/i.test(await call3('read_file', { path: '.env' })));
+  ok('secrets: .env.example allowed in project read_file', /EXAMPLE=1/.test(await call3('read_file', { path: '.env.example' })));
+  ok('rules: blockedPaths refuses read_file', /blocked by rules/i.test(await call3('read_file', { path: 'private-vault/note.txt' })));
+  ok('rules: readOnlyFiles refuses write_file', /Protected file/i.test(await call3('write_file', { path: 'KANBAN.md', content: 'x' })));
+  const kanbanRead = await call3('read_file', { path: 'KANBAN.md' });
+  ok('rules: warnOnRead & hook additionalContext on read_file', kanbanRead.includes('do not edit directly') && kanbanRead.includes('hook ctx'));
+  ok('rules: blockUnsafeGit refuses git push --force', /Unsafe git command/i.test(await call3('execute_command', { command: 'git push --force' })));
+  ok('rules: blockUnsafeGit refuses git add -A', /Unsafe git command/i.test(await call3('execute_command', { command: 'git add -A' })));
+  ok('rules: blockedCommands refuses command', /Command blocked by rules/i.test(await call3('execute_command', { command: 'echo bad-cmd' })));
+  ok('rules: preToolHook denies blocked read', /hook denied/.test(await call3('read_file', { path: 'hook-deny.txt' })));
+  ok('rules: preToolHook denies blocked command', /hook denied/.test(await call3('execute_command', { command: 'echo hook-denied-cmd' })));
+  // 10. skills & slash commands (/name)
+  const projSkillDir = path.join(proj, '.claude', 'skills', 'my-skill');
+  fs.mkdirSync(projSkillDir, { recursive: true });
+  fs.writeFileSync(path.join(projSkillDir, 'SKILL.md'), '---\nname: my-skill\ndescription: Project test skill\n---\nProject skill body.\n');
+  const extSkills = path.join(proj, 'extra-skills', 'global-only');
+  fs.mkdirSync(extSkills, { recursive: true });
+  fs.writeFileSync(path.join(extSkills, 'SKILL.md'), '---\nname: global-only\ndescription: Extra skill\n---\nExtra skill body.\n');
+  const gemSkillDir = path.join(proj, '.gemini', 'config', 'skills', 'user-global-skill');
+  fs.mkdirSync(gemSkillDir, { recursive: true });
+  fs.writeFileSync(path.join(gemSkillDir, 'SKILL.md'), '---\nname: user-global-skill\ndescription: User global\n---\nUser global body.\n');
+  fs.writeFileSync(path.join(proj, '.easy-mcp', 'config.json'), JSON.stringify({
+    rules: {
+      skillDirs: [path.join(proj, 'extra-skills')]
+    }
+  }));
+  const srv4 = spawn(process.execPath, [SERVER, proj, '--port', String(PORT + 3)], {
+    env: { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', HOME: proj, USERPROFILE: proj, EASY_MCP_READ_ONLY: '1' },
+    stdio: 'ignore'
+  });
+  await new Promise(r => setTimeout(r, 1500));
+  const B4 = `http://127.0.0.1:${PORT + 3}`;
+  const rpc4 = async (method, params) => {
+    const r = await fetch(`${B4}/mcp/${TOKEN}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) });
+    const t = await r.text(); const m = t.match(/\{[\s\S]*\}/); return m ? JSON.parse(m[0]) : t;
+  };
+  const call4 = async (name, args) => JSON.stringify(await rpc4('tools/call', { name, arguments: args }));
+  const init4 = await rpc4('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+  const ins4 = init4?.result?.instructions || '';
+  ok('skills: instructions mention use_skill & project /my-skill', ins4.includes('use_skill') && ins4.includes('/my-skill'));
+  const skList = await call4('list_skills', {});
+  ok('skills: list_skills finds project, skillDirs and auto-discovered global skills', skList.includes('/my-skill') && skList.includes('/global-only') && skList.includes('/user-global-skill'));
+  await new Promise(r => setTimeout(r, 30));
+  fs.writeFileSync(path.join(proj, '.easy-mcp', 'config.json'), JSON.stringify({
+    rules: { autoDiscoverSkills: false, skillDirs: [path.join(proj, 'extra-skills')] }
+  }));
+  const skListOff = await call4('list_skills', {});
+  ok('skills: autoDiscoverSkills=false skips global skills while keeping project & skillDirs', skListOff.includes('/my-skill') && skListOff.includes('/global-only') && !skListOff.includes('/user-global-skill'));
+  const skUse = await call4('use_skill', { name: '/my-skill', args: 'arg1' });
+  ok('skills: use_skill resolves /name in read-only mode with args', skUse.includes('Project skill body.') && skUse.includes('Arguments: arg1'));
+  const prList = await rpc4('prompts/list', {});
+  ok('skills: prompts/list exposes skills', Array.isArray(prList?.result?.prompts) && prList.result.prompts.some(p => p.name === 'my-skill'));
+  const prGet = await rpc4('prompts/get', { name: '/global-only', arguments: { args: 'p1' } });
+  ok('skills: prompts/get returns skill text', (prGet?.result?.messages?.[0]?.content?.text || '').includes('Extra skill body.'));
+  srv4.kill();
+  srv3.kill();
   console.log(res.join('\n'));
   fs.rmSync(proj, { recursive: true, force: true });
   process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);

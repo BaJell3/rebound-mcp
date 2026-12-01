@@ -138,98 +138,249 @@ pub fn open_file_in_editor(path: &Path) {
     }
 }
 
-/// Copies UTF-8 text to the OS clipboard without requiring a GUI crate.
+/// Opens a folder in the OS file manager (Explorer / Finder / xdg-open).
+pub fn open_folder_in_explorer(dir: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("explorer.exe").arg(dir).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(dir).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+/// Copies UTF-8 text to the OS clipboard natively (Win32 Unicode clipboard on Windows, no subprocess).
 pub fn copy_to_clipboard(text: &str) -> bool {
     #[cfg(target_os = "windows")]
-    let attempts: &[(&str, &[&str])] = &[("clip", &[])];
-    #[cfg(target_os = "macos")]
-    let attempts: &[(&str, &[&str])] = &[("pbcopy", &[])];
-    #[cfg(target_os = "linux")]
-    let attempts: &[(&str, &[&str])] = &[
-        ("wl-copy", &[]),
-        ("xclip", &["-selection", "clipboard"]),
-        ("xsel", &["--clipboard", "--input"]),
-    ];
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Foundation::{GlobalFree, HANDLE};
+        use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+        use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+        use windows::Win32::System::Ole::CF_UNICODETEXT;
 
-    for (cmd, args) in attempts {
-        if let Ok(mut child) = Command::new(cmd)
-            .args(*args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                use std::io::Write;
-                let _ = stdin.write_all(text.as_bytes());
+        let wide: Vec<u16> = OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect();
+        let byte_len = wide.len() * std::mem::size_of::<u16>();
+        unsafe {
+            let mut opened = false;
+            for _ in 0..5 {
+                if OpenClipboard(None).is_ok() {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            if let Ok(status) = child.wait() {
-                if status.success() {
+            if !opened {
+                return false;
+            }
+            let _ = EmptyClipboard();
+            let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+                let _ = CloseClipboard();
+                return false;
+            };
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(hmem));
+                let _ = CloseClipboard();
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            let _ = GlobalUnlock(hmem);
+            let ok = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).is_ok();
+            if !ok {
+                let _ = GlobalFree(Some(hmem));
+            }
+            let _ = CloseClipboard();
+            return ok;
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        #[cfg(target_os = "macos")]
+        let attempts: &[(&str, &[&str])] = &[("pbcopy", &[])];
+        #[cfg(target_os = "linux")]
+        let attempts: &[(&str, &[&str])] = &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ];
+
+        for (cmd, args) in attempts {
+            if let Ok(mut child) = Command::new(cmd)
+                .args(*args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if let Ok(status) = child.wait() {
+                    if status.success() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Returns true if an executable is available on PATH (pure Rust PATH lookup, no subprocess).
+pub fn command_exists(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    if p.components().count() > 1 {
+        return p.is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    #[cfg(target_os = "windows")]
+    let exts: Vec<String> = {
+        let has_ext = p.extension().is_some();
+        if has_ext {
+            vec![String::new()]
+        } else {
+            std::env::var("PATHEXT")
+                .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
+                .split(';')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        }
+    };
+    for dir in std::env::split_paths(&path_var) {
+        #[cfg(target_os = "windows")]
+        {
+            for ext in &exts {
+                let candidate = if ext.is_empty() {
+                    dir.join(trimmed)
+                } else {
+                    dir.join(format!("{trimmed}{ext}"))
+                };
+                if candidate.is_file() {
                     return true;
                 }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if dir.join(trimmed).is_file() {
+                return true;
             }
         }
     }
     false
 }
 
-/// Returns true if an executable is available on PATH.
-pub fn command_exists(name: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    let probe = ("where", name);
-    #[cfg(not(target_os = "windows"))]
-    let probe = ("which", name);
-
-    Command::new(probe.0)
-        .arg(probe.1)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-/// Opens a native OS folder or file picker dialog and returns the selected path (or empty string if cancelled).
+/// Opens a native OS folder or file picker dialog (Win32 COM IFileOpenDialog on Windows, zero PowerShell).
 pub fn pick_path_native(kind: &str, start_dir: &str, title: &str) -> String {
     let is_folder = kind == "dossier" || kind == "folder";
 
     #[cfg(target_os = "windows")]
     {
-        let script = if is_folder {
-            format!(
-                "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Windows.Forms; \
-                 [Console]::OutputEncoding=[Text.Encoding]::UTF8; \
-                 $f=New-Object Windows.Forms.Form; $f.TopMost=$true; $f.Opacity=0; $f.Width=1; $f.Height=1; $f.StartPosition='CenterScreen'; $f.Show(); $f.Activate(); \
-                 $d=New-Object Windows.Forms.FolderBrowserDialog; $d.Description='{}'; $d.UseDescriptionForTitle=$true; \
-                 if ('{}' -and (Test-Path -LiteralPath '{}')) {{ $d.SelectedPath='{}' }}; \
-                 if ($d.ShowDialog($f) -eq 'OK') {{ [Console]::Out.Write($d.SelectedPath) }}",
-                title.replace('\'', "''"),
-                start_dir.replace('\'', "''"),
-                start_dir.replace('\'', "''"),
-                start_dir.replace('\'', "''"),
-            )
-        } else {
-            format!(
-                "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Windows.Forms; \
-                 [Console]::OutputEncoding=[Text.Encoding]::UTF8; \
-                 $f=New-Object Windows.Forms.Form; $f.TopMost=$true; $f.Opacity=0; $f.Width=1; $f.Height=1; $f.StartPosition='CenterScreen'; $f.Show(); $f.Activate(); \
-                 $d=New-Object Windows.Forms.OpenFileDialog; $d.Filter='JSON (*.json)|*.json|All files (*.*)|*.*'; \
-                 if ('{}' -and (Test-Path -LiteralPath '{}')) {{ $d.InitialDirectory=(Split-Path '{}') }}; \
-                 if ($d.ShowDialog($f) -eq 'OK') {{ [Console]::Out.Write($d.FileName) }}",
-                start_dir.replace('\'', "''"),
-                start_dir.replace('\'', "''"),
-                start_dir.replace('\'', "''"),
-            )
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{PCWSTR, PWSTR};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
         };
-        if let Ok(out) = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
-            .output()
-        {
-            if out.status.success() {
-                return String::from_utf8_lossy(&out.stdout).trim().to_string();
-            }
+        use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+        use windows::Win32::UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+            FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST,
+            FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        fn to_wide(s: &str) -> Vec<u16> {
+            OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
         }
-        return String::new();
+
+        unsafe {
+            let co_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let should_uninit = co_hr.is_ok();
+            let result = (|| -> windows::core::Result<String> {
+                let dialog: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+                let mut opts = dialog.GetOptions()?;
+                opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+                if is_folder {
+                    opts |= FOS_PICKFOLDERS;
+                } else {
+                    opts |= FOS_FILEMUSTEXIST;
+                }
+                dialog.SetOptions(opts)?;
+
+                if !title.is_empty() {
+                    let title_w = to_wide(title);
+                    let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+                }
+
+                if !is_folder {
+                    let n1 = to_wide("JSON (*.json)");
+                    let s1 = to_wide("*.json");
+                    let n2 = to_wide("All files (*.*)");
+                    let s2 = to_wide("*.*");
+                    let filters = [
+                        COMDLG_FILTERSPEC {
+                            pszName: PCWSTR(n1.as_ptr()),
+                            pszSpec: PCWSTR(s1.as_ptr()),
+                        },
+                        COMDLG_FILTERSPEC {
+                            pszName: PCWSTR(n2.as_ptr()),
+                            pszSpec: PCWSTR(s2.as_ptr()),
+                        },
+                    ];
+                    let _ = dialog.SetFileTypes(&filters);
+                }
+
+                if !start_dir.trim().is_empty() {
+                    let p = Path::new(start_dir.trim());
+                    let init_path = if p.is_dir() {
+                        Some(p)
+                    } else {
+                        p.parent().filter(|par| par.is_dir())
+                    };
+                    if let Some(dir) = init_path {
+                        let dir_w = to_wide(&dir.to_string_lossy());
+                        if let Ok(item) =
+                            SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(dir_w.as_ptr()), None)
+                        {
+                            let _ = dialog.SetFolder(&item);
+                        }
+                    }
+                }
+
+                let owner = GetForegroundWindow();
+                if dialog.Show(Some(owner)).is_err() {
+                    return Ok(String::new());
+                }
+                let item = dialog.GetResult()?;
+                let raw: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+                let path = raw.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(raw.0 as *const _));
+                Ok(path)
+            })();
+            if should_uninit {
+                CoUninitialize();
+            }
+            return result.unwrap_or_default();
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -305,6 +456,7 @@ mod win32 {
         pub fn EnumWindows(cb: unsafe extern "system" fn(isize, isize) -> i32, param: isize) -> i32;
         pub fn IsWindowVisible(hwnd: isize) -> i32;
         pub fn GetWindowTextW(hwnd: isize, buf: *mut u16, len: i32) -> i32;
+        pub fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, flags: u32) -> i32;
     }
 }
 
@@ -369,19 +521,88 @@ pub fn visible_window_starts_with(prefix: &str) -> bool {
     }
 }
 
-/// Returns the PID of the process listening on TCP `port` (any local address), if any.
+/// Returns the PID of the process listening on TCP `port` (native Win32 GetExtendedTcpTable on Windows).
 pub fn listening_pid(port: u16) -> Option<u32> {
     #[cfg(target_os = "windows")]
     {
-        // Numeric columns are not localized: "TCP  127.0.0.1:9494  0.0.0.0:0  LISTENING  1234".
-        let out = Command::new("netstat").args(["-ano", "-p", "TCP"]).output().ok()?;
-        let suffix = format!(":{port}");
-        String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
-            let p: Vec<&str> = l.split_whitespace().collect();
-            (p.len() >= 5 && p[0] == "TCP" && p[1].ends_with(&suffix) && (p[2] == "0.0.0.0:0" || p[2] == "[::]:0"))
-                .then(|| p[p.len() - 1].parse().ok())
-                .flatten()
-        })
+        use windows::Win32::Foundation::NO_ERROR;
+        use windows::Win32::NetworkManagement::IpHelper::{
+            GetExtendedTcpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+            TCP_TABLE_OWNER_PID_LISTENER,
+        };
+        use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+        unsafe {
+            // IPv4 listeners
+            let mut size = 0u32;
+            let _ = GetExtendedTcpTable(
+                None,
+                &mut size,
+                false,
+                AF_INET.0 as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            );
+            if size > 0 {
+                let mut buf = vec![0u8; size as usize];
+                if GetExtendedTcpTable(
+                    Some(buf.as_mut_ptr() as *mut _),
+                    &mut size,
+                    false,
+                    AF_INET.0 as u32,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                ) == NO_ERROR.0
+                {
+                    let tbl = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+                    let rows = std::slice::from_raw_parts(
+                        tbl.table.as_ptr(),
+                        tbl.dwNumEntries as usize,
+                    );
+                    for row in rows {
+                        let p = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                        if p == port {
+                            return Some(row.dwOwningPid);
+                        }
+                    }
+                }
+            }
+            // IPv6 listeners
+            let mut size6 = 0u32;
+            let _ = GetExtendedTcpTable(
+                None,
+                &mut size6,
+                false,
+                AF_INET6.0 as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            );
+            if size6 > 0 {
+                let mut buf = vec![0u8; size6 as usize];
+                if GetExtendedTcpTable(
+                    Some(buf.as_mut_ptr() as *mut _),
+                    &mut size6,
+                    false,
+                    AF_INET6.0 as u32,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                ) == NO_ERROR.0
+                {
+                    let tbl = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+                    let rows = std::slice::from_raw_parts(
+                        tbl.table.as_ptr(),
+                        tbl.dwNumEntries as usize,
+                    );
+                    for row in rows {
+                        let p = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                        if p == port {
+                            return Some(row.dwOwningPid);
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -390,6 +611,28 @@ pub fn listening_pid(port: u16) -> Option<u32> {
             .output()
             .ok()?;
         String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.trim().parse().ok())
+    }
+}
+
+/// Shows a native Yes/No confirmation dialog (No is the default button).
+/// Returns true if the user clicked Yes.
+pub fn confirm_yes_no(title: &str, message: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        let title_w: Vec<u16> = OsStr::new(title).encode_wide().chain(std::iter::once(0)).collect();
+        let msg_w: Vec<u16> = OsStr::new(message).encode_wide().chain(std::iter::once(0)).collect();
+        // MB_YESNO (0x4) | MB_ICONWARNING (0x30) | MB_DEFBUTTON2 (0x100) | MB_SETFOREGROUND (0x10000) | MB_TOPMOST (0x40000)
+        const FLAGS: u32 = 0x0000_0004 | 0x0000_0030 | 0x0000_0100 | 0x0001_0000 | 0x0004_0000;
+        const IDYES: i32 = 6;
+        let res = unsafe { win32::MessageBoxW(0, msg_w.as_ptr(), title_w.as_ptr(), FLAGS) };
+        res == IDYES
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, message);
+        true
     }
 }
 

@@ -451,7 +451,7 @@ async fn start_inner(folder_override: Option<&str>) -> Result<String> {
     start_containers(&cfg).await?;
     step("== 4/5 Isolation proof");
     test_isolation(&cfg).await?;
-    step("== 5/5 Easy MCP + Funnel");
+    step("== 5/5 rebound-mcp + Funnel");
 
     let tmp = std::env::temp_dir();
     let exe = std::env::current_exe()?;
@@ -482,7 +482,7 @@ async fn start_inner(folder_override: Option<&str>) -> Result<String> {
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_secs(1)).await;
         if port_listening(cfg.port) {
-            if let Some(link) = get_funnel_mcp_link() {
+            if let Some(link) = get_funnel_mcp_link_for_port(Some(cfg.port)) {
                 copy_to_clipboard(&link);
                 step("Sandbox running. MCP link copied to clipboard.");
                 return Ok(link);
@@ -490,7 +490,7 @@ async fn start_inner(folder_override: Option<&str>) -> Result<String> {
         }
     }
     bail!(
-        "Funnel or Easy MCP did not start (run \"tailscale funnel status\" to inspect; server log: {}).",
+        "Funnel or rebound-mcp did not start (run \"tailscale funnel status\" to inspect; server log: {}).",
         tmp.join("easy-mcp-bac.err").display()
     )
 }
@@ -498,14 +498,9 @@ async fn start_inner(folder_override: Option<&str>) -> Result<String> {
 pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
     let cfg = load_sandbox_config()?;
     step("== 1/5 Funnel");
-    let _ = Command::new(tailscale_bin())
-        .args(["funnel", "reset"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
+    crate::tunnel::stop_funnel_for_local_port(cfg.port).await;
 
-    step("== 2/5 Easy MCP");
+    step("== 2/5 rebound-mcp");
     let state = read_box_state();
     let mut pids: Vec<u32> = state.as_ref().and_then(|s| s.easy_mcp_pid).into_iter().collect();
     pids.extend(listening_pid(cfg.port));
@@ -572,7 +567,8 @@ pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
     if port_listening(cfg.port) {
         problems.push(format!("port {} still open", cfg.port));
     }
-    if cmd_stdout(&tailscale_bin(), &["funnel", "status"]).await.contains("Funnel on") {
+    let funnel_status = cmd_stdout(&tailscale_bin(), &["funnel", "status"]).await;
+    if crate::tunnel::funnel_route_active(&funnel_status, cfg.port, None) {
         problems.push("Funnel still active".into());
     }
     #[cfg(target_os = "windows")]
@@ -600,13 +596,38 @@ pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
 }
 
 pub fn get_funnel_mcp_link() -> Option<String> {
+    get_funnel_mcp_link_for_port(None)
+}
+
+pub fn get_funnel_mcp_link_for_port(target_port: Option<u16>) -> Option<String> {
     let out = std::process::Command::new(tailscale_bin())
         .args(["funnel", "status"])
         .output()
         .ok()?;
     let txt = String::from_utf8_lossy(&out.stdout);
-    let re = regex::Regex::new(r"https://\S+\.ts\.net").ok()?;
-    let base = re.find(&txt)?.as_str();
+    let host_re = regex::Regex::new(r"https://([^/\s:]+\.ts\.net)").ok()?;
+    let host = host_re.captures(&txt)?.get(1)?.as_str();
+    let routes = crate::tunnel::parse_funnel_routes(&txt);
+    let chosen = target_port
+        .and_then(|tp| routes.iter().find(|(_, _, lp)| *lp == tp))
+        .or_else(|| routes.iter().find(|(_, m, _)| m == "/"))
+        .or_else(|| routes.first());
+    let base = match chosen {
+        Some((pub_p, mount, _)) => {
+            let port_part = if *pub_p == 443 {
+                String::new()
+            } else {
+                format!(":{pub_p}")
+            };
+            let mount_part = if mount.is_empty() || mount == "/" {
+                String::new()
+            } else {
+                mount.trim_end_matches('/').to_string()
+            };
+            format!("https://{host}{port_part}{mount_part}")
+        }
+        None => format!("https://{host}"),
+    };
     let token = load_or_create_token(None, false);
     Some(format!("{base}/mcp/{token}"))
 }

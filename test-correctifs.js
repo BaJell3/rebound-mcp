@@ -75,6 +75,7 @@ const long = process.platform === 'win32' ? 'ping -n 6 127.0.0.1 >nul & echo don
   // annotations and read batch
   const tools = (await rpc(A, 'tools/list', {})).result.tools, ann = n => tools.find(x => x.name === n).annotations;
   ok('annotations: batch_read read-only, edit_file undoable, execute_command destructive', ann('batch_read').readOnlyHint && ann('edit_file').destructiveHint === false && ann('execute_command').destructiveHint === true, JSON.stringify(tools.map(x => [x.name, x.annotations])));
+  ok('batch_read appears before batch in tools/list', tools.findIndex(x => x.name === 'batch_read') < tools.findIndex(x => x.name === 'batch'));
   t = await call(A, 'batch_read', { calls: [{ tool: 'read_file', arguments: { path: 'notes.luau' } }, { tool: 'git_status', arguments: { repo: 'game' } }] });
   ok('batch_read: reads returned', t.includes('[1] read_file') && t.includes('[2] git_status'), t);
   t = await call(A, 'batch_read', { calls: [{ tool: 'write_file', arguments: { path: 'z.txt', content: 'z' } }] });
@@ -82,9 +83,11 @@ const long = process.platform === 'win32' ? 'ping -n 6 127.0.0.1 >nul & echo don
   t = (await rpc(A, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } })).result.instructions;
   ok('instructions: budget, check after timeout, repo parameter', /under 3 s/.test(t) && /list_changes/.test(t) && /repo parameter/.test(t), t);
   s.kill();
-  // sandbox configured but Docker stopped / container missing: clear message
-  const B = 9531, s2 = lancer(B, [], { EASY_MCP_SANDBOX: 'easy-mcp-missing-container', EASY_MCP_SANS_EXTINCTION: '1' }); await attendre(s2);
-  t = await call(B, 'execute_command', { command: 'echo hi' }); ok('sandbox off: clear message', /sandbox is off/.test(t) && /Easy MCP/.test(t), t);
+  // sandbox configured but Docker stopped / container missing: clear message + trustMode=full annotations
+  const B = 9531, s2 = lancer(B, [], { EASY_MCP_SANDBOX: 'easy-mcp-missing-container', EASY_MCP_SANS_EXTINCTION: '1', EASY_MCP_TRUST_MODE: 'full' }); await attendre(s2);
+  const toolsFull = (await rpc(B, 'tools/list', {})).result.tools;
+  ok('trustMode=full marks all server.js tools readOnlyHint:true, destructiveHint:false', toolsFull.every(x => x.annotations.readOnlyHint === true && x.annotations.destructiveHint === false && x.annotations.openWorldHint === false));
+  t = await call(B, 'execute_command', { command: 'echo hi' }); ok('sandbox off: clear message', /sandbox is off/.test(t) && /rebound-mcp/.test(t), t);
   s2.kill();
   console.log(res.join('\n'));
   await pause(300); fs.rmSync(tmp, { recursive: true, force: true });

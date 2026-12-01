@@ -2,6 +2,35 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.8.0] - 2026-12-01
+
+### Added
+
+**Plain words**:
+- Native Windows desktop window (`rebound-mcp`) with system tray support that unloads the browser view to 0 MB RAM while minimized, plus one-click GitHub Releases auto-updates.
+- Rules & Skills engine (`blockedPaths`, `readOnlyFiles`, `warnOnRead`, `blockedCommands`, `blockUnsafeGit`, `preToolHook`, and auto-discovered `/skill` commands) configurable directly in Settings.
+- Host project tasks (`list_tasks`, `run_task`) and interactive access requests (`request_access`, `check_access_request`) with an inline Approve/Deny banner in the window.
+- Unlimited permanent project folders with automatic path-based Tailscale Funnel routing and background route repair.
+- Overhauled live Studio animations: color-coded multi-agent cursors with kinetic tilt, comet trails, Bezier jump arcs, double click ripples, active typing spotlight, and GPU-composited halo.
+
+**Technical**:
+- Added `rust/src/native_ui.rs` (`tao` + `wry` WebView2 with persistent geometry and tray unload), `rust/src/updater.rs` (SHA-256 verified release self-updater), `rust/src/skills.rs` (skill discovery and MCP prompts), and `AccessStore` / host tasks in `rust/src/tools.rs`, `rust/src/server.rs`, and `server.js`.
+- Ported Studio line diffing, windowing, syntax highlighting (with a 2000-char guard for minified lines), and preview entry detection to Rust (`rust/src/scene.rs`, `/api/scene?pre=1`, `/api/scene-file`) with bounded text memory budgets and debounced async `scene.json` saves.
+- Replaced Windows PowerShell/CLI subprocesses in `rust/src/platform.rs` with native Win32/COM APIs (`IFileOpenDialog`, Unicode `SetClipboardData`, `GetExtendedTcpTable`, and pure-Rust `PATH` lookup).
+- Added 900 ms instance caching in `rust/src/ui.rs`, `trustMode` tool annotation support, and `batch_read` priority to eliminate repeated client confirmation prompts.
+
+### Fixed
+
+**Plain words**:
+- Fixed WebView2 "Out of Memory" crashes and UI freezes during long sessions or large file diffs.
+- Fixed Studio animations stalling or lagging when editing files, switching tabs, or receiving bursts of tool calls.
+- Fixed sandbox shutdown accidentally cutting unrelated Tailscale Funnel routes on the same machine.
+
+**Technical**:
+- Raised WebView2 V8 `--max-old-space-size` from 32 MB to 256 MB, removed `--enable-low-end-device-mode` / `--num-raster-threads=1` / `--disable-accelerated-2d-canvas`, and switched active window memory target to `NORMAL` (`rust/src/native_ui.rs`).
+- Replaced per-frame `@property --angle` / `filter: blur(14px)` CPU repaints with GPU-composited `.studio-halo` rotation and radial ambient glow, removed `content-visibility: auto` layout-measurement breaks on editor lines, eliminated synchronous `offsetWidth` reflows, delegated `#arbre` and `#reperes` click handlers, and bounded JS caches (`fichiersTouches`, `historiqueScene`, `vus`, `appelsOuverts`) with single-pass `hydraterScene()`.
+- Scoped `stop_sandbox` Funnel teardown via `stop_funnel_for_local_port` (`rust/src/tunnel.rs`, `rust/src/sandbox.rs`).
+
 ## [3.7.1] - 2026-11-28
 
 ### Fixed

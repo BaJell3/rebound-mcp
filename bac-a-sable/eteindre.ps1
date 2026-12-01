@@ -3,8 +3,19 @@ param([switch]$SansPause, [switch]$GarderDocker)
 . (Join-Path $PSScriptRoot 'boite.ps1')
 $ErrorActionPreference = 'Continue'
 Write-Etape '1/5 Funnel'
-if (Test-Path $Tailscale) { & $Tailscale funnel reset 2>&1 | Out-Null }
-Write-Etape '2/5 Easy MCP'
+if (Test-Path $Tailscale) {
+  $fsBefore = & $Tailscale funnel status 2>&1 | Out-String
+  $curPort = $null
+  foreach ($ln in ($fsBefore -split "`r?`n")) {
+    if ($ln -match '^https://[^/\s:]+(?::(\d+))?') { $curPort = if ($Matches[1]) { $Matches[1] } else { '443' } }
+    elseif ($curPort -and $ln -match "^\|\-\-\s+(\S+)\s+proxy\s+https?://(?:127\.0\.0\.1|localhost):$($Cfg.port)\b") {
+      $mPath = $Matches[1]
+      if ($mPath -and $mPath -ne '/') { & $Tailscale funnel "--https=$curPort" "--set-path=$mPath" off 2>&1 | Out-Null }
+      else { & $Tailscale funnel "--https=$curPort" off 2>&1 | Out-Null }
+    }
+  }
+}
+Write-Etape '2/5 rebound-mcp'
 $e = Get-Etat
 $pids = @()
 if ($e -and $e.easyMcpPid) { $pids += $e.easyMcpPid }
@@ -36,7 +47,11 @@ Start-Sleep 2
 $ok = $true
 $port = Get-NetTCPConnection -LocalPort $Cfg.port -State Listen -ErrorAction SilentlyContinue
 if ($port) { $ok = $false; Write-Host "  port $($Cfg.port) still open" -ForegroundColor Red } else { Write-Host "  port $($Cfg.port) closed" }
-if (Test-Path $Tailscale) { $fs = & $Tailscale funnel status 2>&1 | Out-String; if ($fs -match 'Funnel on') { $ok = $false; Write-Host '  Funnel still active' -ForegroundColor Red } else { Write-Host '  Funnel stopped' } }
+if (Test-Path $Tailscale) {
+  $fs = & $Tailscale funnel status 2>&1 | Out-String
+  if ($fs -match "proxy\s+https?://(?:127\.0\.0\.1|localhost):$($Cfg.port)\b") { $ok = $false; Write-Host '  Funnel still active' -ForegroundColor Red }
+  else { Write-Host '  Funnel stopped' }
+}
 if (-not $GarderDocker) {
   $restes = Get-Process 'Docker Desktop', 'com.docker.backend', 'docker-sandbox', 'vmmem', 'vmmemWSL' -ErrorAction SilentlyContinue
   if ($restes) { $ok = $false; Write-Host "  still running: $(($restes.Name | Select-Object -Unique) -join ', ')" -ForegroundColor Red } else { Write-Host '  Docker and WSL stopped' }

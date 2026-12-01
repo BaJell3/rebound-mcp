@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /*
- * Easy MCP — server
+ * rebound-mcp — server (hardened fork of mrkaylabs/easy-mcp)
  *
  * A small, dependency-free MCP server that exposes one local project folder
  * to web AI clients, plus a plain web dashboard for the human running it.
@@ -75,7 +75,11 @@ let publicUrl = (process.env.EASY_MCP_PUBLIC_URL || '').replace(/\/+$/, '');
 // durci: OAuth off by default — upstream /oauth/authorize hands a code to any
 // registered client without checking TOKEN, so anyone with the URL got access.
 // The token-in-path link (/mcp/<token>) needs no OAuth. EASY_MCP_OAUTH=1 restores it.
-const OAUTH_ENABLED = args.includes('--allow-oauth') || process.env.EASY_MCP_OAUTH === '1';
+const OAUTH_ENABLED = args.includes('--allow-oauth')
+  || process.env.EASY_MCP_OAUTH === '1'
+  || (process.env.EASY_MCP_OAUTH !== '0' && (() => {
+    try { return JSON.parse(fs.readFileSync(path.join(os.homedir(), '.easy-mcp', 'config.json'), 'utf8')).allowOauth === true; } catch { return false; }
+  })());
 // Sandbox mode: every command runs inside this Docker container
 // (`docker exec`), never on the host. The project folder is mounted there at
 // SANDBOX_DIR. Env only: a positional value would be taken for the project.
@@ -112,27 +116,43 @@ const BUDGET_MS = Number(process.env.EASY_MCP_BUDGET_MS || loadConfig().budgetAp
 const REGISTRE = process.env.EASY_MCP_REGISTRE || loadConfig().registre || '';
 function serverInstructions() {
   const lines = ["Before any task, read AGENTS.md at the root of the shared folder if it exists, then the files it points to.",
-    "Your tool calls per response are limited: group them with batch (up to 50 calls in one, consecutive reads run in parallel), read_files for multiple files, and search_files / find_files instead of opening files one by one.",
-    "Grouped reads: batch_read (read-only calls, in parallel, zero confirmation prompts). For writes, ALWAYS group multiple file creations with write_files, multiple edits in one file with edit_file edits[], or mixed write sequences into a single batch so the user gets at most ONE confirmation prompt per turn.",
+    "Your tool calls per response are limited: ALWAYS use batch_read for multiple read-only calls (up to 50 in parallel, zero confirmation prompts), read_files for multiple files, and search_files / find_files instead of opening files one by one.",
+    "NEVER use batch for pure reads (use batch_read instead). For writes, ALWAYS group multiple file creations with write_files, multiple edits in one file with edit_file edits[], or mixed write sequences into a single batch so the user gets at most ONE confirmation prompt per turn.",
     `Every reply returns in under ${Math.round(BUDGET_MS / 1000)} s: an oversized batch stops and lists the calls NOT run (resend them); a longer command continues as a background job (job_status).`,
     "If a call timed out on your side, it may still have executed: check with list_changes (files), git_status, or list_jobs before retrying it.",
     "Git repository in a subfolder: use the repo parameter on git tools (get_current_project lists repositories in the folder).",
     "Every write, move, or deletion is recorded: list_changes lists them, undo_change reverts them (tell the user after an error).",
     "Paths outside this folder are inaccessible, except read-only lent folders read via @name/path (list_directory on \"@\" lists them): for any tool below, suggest it to the user to run locally."];
   if (Object.keys(getLecture()).length) lines.push('Read-only folders: ' + Object.keys(getLecture()).map(n => '@' + n).join(', ') + '.');
+  lines.push('Slash commands (/name) in user messages refer to skills: ALWAYS call use_skill(name) first (strip the leading \'/\') to load and follow the skill\'s instructions before acting. Call list_skills to discover available skills.');
+  const projectSkills = discoverSkills().filter(s => s.source === 'project').map(s => '/' + s.name);
+  if (projectSkills.length) lines.push(`Project skills: ${projectSkills.join(', ')}.`);
   // Drive sync maintained by Gemini itself (its Google Drive access): re-read on every connection, empty = no instruction.
   const drive = (process.env.EASY_MCP_DRIVE ?? loadConfig().driveGemini ?? 'IA-Projets').trim();
   if (drive) lines.push(`Google Drive: keep the folder "${drive}/${path.basename(projectRoot)}" up to date at the root of this account's Drive using your Drive access (create it if missing). At the end of each task, copy the project state notes there (NEXT_SESSION.md, DECISIONS.md, modified notes) so they remain available when this PC is off. If you cannot write to Drive, tell the user.`);
-  if (!REGISTRE) return lines.join('\n');
-  try {
-    const outils = JSON.parse(fs.readFileSync(REGISTRE, 'utf8')).outils || [];
-    lines.push('', "Author's tools and notebooks (use them when applicable, without waiting to be asked):");
-    for (const o of outils.filter(o => o.type === 'carnet' || o.mots || (o.projets || []).length))
-      lines.push(`- ${o.nom}: ${o.sert_a}. When: ${o.quand}. Call: ${o.appel}.`);
-  } catch (err) {
-    console.error(`Tool registry unreadable (${REGISTRE}): ${err.message}`);
-    lines.push('', `Tool registry unreadable (${err.message}): tell the user.`);
+  if (!REGISTRE && !loadRules().extraInstructions && !loadRules().instructionsFile) return lines.join('\n');
+  if (REGISTRE) {
+    try {
+      const outils = JSON.parse(fs.readFileSync(REGISTRE, 'utf8')).outils || [];
+      lines.push('', "Author's tools and notebooks (use them when applicable, without waiting to be asked):");
+      for (const o of outils.filter(o => o.type === 'carnet' || o.mots || (o.projets || []).length))
+        lines.push(`- ${o.nom}: ${o.sert_a}. When: ${o.quand}. Call: ${o.appel}.`);
+    } catch (err) {
+      console.error(`Tool registry unreadable (${REGISTRE}): ${err.message}`);
+      lines.push('', `Tool registry unreadable (${err.message}): tell the user.`);
+    }
   }
+  const rules = loadRules();
+  if (rules.instructionsFile) {
+    try {
+      const p = expandEnvVars(rules.instructionsFile);
+      const txt = fs.readFileSync(p, 'utf8').trim();
+      if (txt) lines.push('', txt);
+    } catch (err) {
+      console.error(`Rules instructionsFile unreadable (${rules.instructionsFile}): ${err.message}`);
+    }
+  }
+  if (rules.extraInstructions) lines.push('', rules.extraInstructions);
   return lines.join('\n');
 }
 let tunnelMode = process.env.EASY_MCP_TUNNEL || loadConfig().tunnel || 'cloudflare';
@@ -203,8 +223,11 @@ async function startTunnel(mode) {
   tunnelError = '';
   if (mode === 'none') { tunnelMode = 'none'; return; }
   if (mode === 'funnel') {
+    const prefFunnel = String(process.env.EASY_MCP_FUNNEL_PORT || loadConfig().portFunnel || 'auto').trim();
+    const funnelPort = ['443', '8443', '10000'].includes(prefFunnel) ? Number(prefFunnel) : 443;
+    const funnelArgs = ['funnel', '--bg', ...(funnelPort !== 443 ? [`--https=${funnelPort}`] : []), String(PORT)];
     // hardened: keep output -- report if Funnel is not enabled on tailnet or tailscale is missing from PATH instead of failing silently.
-    const fr = spawnSync('tailscale', ['funnel', '--bg', String(PORT)], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+    const fr = spawnSync('tailscale', funnelArgs, { encoding: 'utf8', timeout: 20000, windowsHide: true });
     const fout = ((fr.stdout || '') + (fr.stderr || '')).trim();
     const funnelProblem = fr.error?.code === 'ENOENT' ? 'tailscale not found in this process PATH (restart after installing Tailscale)'
       : fr.error?.code === 'ETIMEDOUT' ? `tailscale funnel is waiting for action: ${fout || 'enable Funnel on your tailnet'}`
@@ -222,7 +245,7 @@ async function startTunnel(mode) {
     }
     tunnelMode = 'funnel';
     if (funnelProblem) { tunnelError = funnelProblem; console.error(funnelProblem); return; }
-    publicUrl = 'https://' + dns;
+    publicUrl = funnelPort === 443 ? ('https://' + dns) : (`https://${dns}:${funnelPort}`);
     console.log(`MCP link:  ${publicUrl}/mcp/${TOKEN}`);
     return;
   }
@@ -359,7 +382,288 @@ function getLecture() {
   _lectureCache = { mtime, map };
   return map;
 }
-const SECRET_NAME = /^\.env|^\.netrc$|^\.npmrc$|^\.pypirc$|^id_(rsa|ed25519|ecdsa)|\.(pem|key|p12|pfx|kdbx)$|secret|credential|(^|[._-])tokens?(\.(json|txt)|$)|password|cookie/i;
+const SECRET_NAME = /^\.env(?!\.(example|sample|template)(\.|$))|^\.netrc$|^\.npmrc$|^\.pypirc$|^id_(rsa|ed25519|ecdsa)|\.(pem|key|p12|pfx|kdbx)$|secret|credential|(^|[._-])tokens?(\.(json|txt)|$)|password|cookie/i;
+function isSecretRelPath(rel) {
+  return String(rel || '').split(/[\\/]/).some(seg => SECRET_NAME.test(seg));
+}
+function expandEnvVars(s) {
+  let out = String(s || '').replace(/%([A-Za-z0-9_]+)%/g, (m, k) => process.env[k] ?? m);
+  if (/^~[\\/]/.test(out)) out = path.join(os.homedir(), out.slice(2));
+  return out;
+}
+let _rulesCache = { mtime: -1, val: null };
+function normalizeRules(raw) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const arr = k => Array.isArray(r[k]) ? r[k].map(x => String(x || '').trim()).filter(Boolean) : [];
+  return {
+    blockedPaths: arr('blockedPaths'),
+    readOnlyFiles: arr('readOnlyFiles'),
+    warnOnRead: arr('warnOnRead'),
+    blockedCommands: arr('blockedCommands'),
+    blockUnsafeGit: r.blockUnsafeGit !== false,
+    autoDiscoverSkills: r.autoDiscoverSkills !== false,
+    skillDirs: arr('skillDirs'),
+    extraInstructions: typeof r.extraInstructions === 'string' ? r.extraInstructions.trim() : '',
+    instructionsFile: typeof r.instructionsFile === 'string' ? r.instructionsFile.trim() : '',
+    preToolHook: typeof r.preToolHook === 'string' ? r.preToolHook.trim() : '',
+  };
+}
+function loadRules() {
+  if (process.env.EASY_MCP_RULES) {
+    try { return normalizeRules(JSON.parse(process.env.EASY_MCP_RULES)); }
+    catch (e) { console.error(`Rules unreadable (EASY_MCP_RULES): ${e.message}`); return normalizeRules({}); }
+  }
+  let mtime = 0;
+  try { mtime = fs.statSync(configFile).mtimeMs; } catch {}
+  if (_rulesCache.val && mtime === _rulesCache.mtime) return _rulesCache.val;
+  let raw = {};
+  try { raw = loadConfig().rules || {}; } catch (e) { console.error(`Rules unreadable: ${e.message}`); }
+  const val = normalizeRules(raw);
+  _rulesCache = { mtime, val };
+  return val;
+}
+const REGEX_META = /[*+?^${}()|[\]\\]/;
+function matchesRulePattern(pattern, rel, abs, allowSubstring = false) {
+  const p = String(pattern || '').trim();
+  if (!p) return false;
+  const relN = String(rel || '').split(path.sep).join('/');
+  const absN = String(abs || '').split(path.sep).join('/');
+  if (REGEX_META.test(p)) {
+    try { const re = new RegExp(p, 'i'); return re.test(relN) || re.test(absN); } catch {}
+  }
+  const pl = p.replace(/\\/g, '/').toLowerCase();
+  const rl = relN.toLowerCase(), al = absN.toLowerCase();
+  if (allowSubstring) return rl === pl || rl.split('/').includes(pl) || rl.includes(pl) || al.includes(pl);
+  return rl === pl || rl.endsWith('/' + pl) || al.endsWith('/' + pl);
+}
+function isPathBlockedByRules(rules, abs) {
+  const rel = relOf(abs);
+  return rules.blockedPaths.some(pat => matchesRulePattern(pat, rel, abs, true));
+}
+function assertReadAllowed(abs, shown = relOf(abs)) {
+  const rules = loadRules();
+  const rel = relOf(abs);
+  if (isSecretRelPath(rel)) throw new Error(`Secret file is never lent: ${shown}`);
+  if (rules.blockedPaths.some(pat => matchesRulePattern(pat, rel, abs, true))) {
+    throw new Error(`Path blocked by rules: ${shown}`);
+  }
+}
+function assertWriteAllowed(abs, shown = relOf(abs)) {
+  const rules = loadRules();
+  const rel = relOf(abs);
+  if (rules.blockedPaths.some(pat => matchesRulePattern(pat, rel, abs, true))) {
+    throw new Error(`Path blocked by rules: ${shown}`);
+  }
+  if (rules.readOnlyFiles.some(pat => matchesRulePattern(pat, rel, abs, false))) {
+    throw new Error(`Protected file cannot be modified: ${shown}`);
+  }
+}
+function readRuleWarning(abs) {
+  const rules = loadRules();
+  const rel = relOf(abs);
+  if (rules.warnOnRead.some(pat => matchesRulePattern(pat, rel, abs, false))) {
+    return `\n[rule note: protected/generated file (${rel}) - do not edit directly]`;
+  }
+  return '';
+}
+const UNSAFE_GIT_FORCE = /(?:^|[\s;&|(])git\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+)*push\b[^;&|\n]*(?:\s|^)(-f|--force(?:-with-lease)?)(?:\s|=|$)/i;
+const UNSAFE_GIT_NOVERIFY = /(?:^|[\s;&|(])git\s+[^;&|\n]*(?:\s|^)--no-verify(?:\s|$)/i;
+const UNSAFE_GIT_ADD_ALL = /(?:^|[\s;&|(])git\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+)*add\b[^;&|\n]*(?:\s|^)(-A|--all)(?:\s|$)/;
+function assertCommandAllowed(command) {
+  const rules = loadRules();
+  const cmd = String(command || '');
+  if (rules.blockUnsafeGit && (UNSAFE_GIT_FORCE.test(cmd) || UNSAFE_GIT_NOVERIFY.test(cmd) || UNSAFE_GIT_ADD_ALL.test(cmd))) {
+    throw new Error('Unsafe git command blocked by rules (force-push, --no-verify, and git add -A are not allowed)');
+  }
+  for (const pat of rules.blockedPaths) {
+    if (matchesRulePattern(pat, cmd, cmd, true)) throw new Error(`Command blocked by rules (blocked path): ${pat}`);
+  }
+  for (const pat of rules.blockedCommands) {
+    try { if (new RegExp(pat, 'i').test(cmd)) throw new Error('Command blocked by rules'); }
+    catch (e) { if (e.message === 'Command blocked by rules') throw e; if (cmd.toLowerCase().includes(pat.toLowerCase())) throw new Error('Command blocked by rules'); }
+  }
+}
+function runPreToolHook(toolName, toolInput, ctx) {
+  const hook = loadRules().preToolHook;
+  if (!hook) return Promise.resolve('');
+  return new Promise((resolve, reject) => {
+    const child = spawn(hook, [], { shell: true, cwd: projectRoot, windowsHide: true, env: childEnv() });
+    let out = '', err = '', done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      try { child.kill(); } catch {}
+      reject(new Error('preToolHook timed out after 5 s'));
+    }, 5000);
+    child.stdout.on('data', d => { out += d.toString(); });
+    child.stderr.on('data', d => { err += d.toString(); });
+    child.on('error', e => { clearTimeout(timer); if (!done) { done = true; reject(new Error(`preToolHook failed to start: ${e.message}`)); } });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (done) return;
+      done = true;
+      const trimmed = out.trim();
+      let parsed = null;
+      if (trimmed) {
+        try { parsed = JSON.parse(trimmed); } catch {
+          const last = trimmed.split(/\r?\n/).reverse().find(l => l.trim().startsWith('{'));
+          if (last) { try { parsed = JSON.parse(last); } catch {} }
+        }
+      }
+      const ho = parsed && parsed.hookSpecificOutput;
+      if (ho && ho.permissionDecision === 'deny') {
+        return reject(new Error(ho.permissionDecisionReason || 'Blocked by preToolHook'));
+      }
+      if (code !== 0) {
+        return reject(new Error(`preToolHook exited with code ${code}: ${(err || trimmed || 'no output').trim().slice(0, 300)}`));
+      }
+      resolve(ho && typeof ho.additionalContext === 'string' ? ho.additionalContext.trim() : '');
+    });
+    const payload = {
+      tool_name: toolName,
+      tool_input: toolInput,
+      cwd: projectRoot.split(path.sep).join('/'),
+      session_id: (ctx && ctx.sessionId) ? `rebound-${ctx.sessionId}` : 'rebound-mcp',
+    };
+    try { child.stdin.end(JSON.stringify(payload)); } catch {}
+  });
+}
+const withHookNote = (text, note) => note ? `${text}\n\n[hook note] ${note}` : text;
+
+function unquoteYaml(raw) {
+  const t = String(raw || '').trim();
+  if (t.length >= 2 && ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")))) {
+    return t.slice(1, -1).trim();
+  }
+  return t;
+}
+function parseSkillFrontmatter(raw, fallbackName) {
+  let name = '', description = '';
+  const norm = String(raw || '').replace(/\r\n/g, '\n');
+  let body = norm;
+  if (norm.startsWith('---\n')) {
+    const end = norm.indexOf('\n---', 4);
+    if (end >= 0) {
+      const fm = norm.slice(4, end);
+      body = norm.slice(end + 4);
+      for (const line of fm.split('\n')) {
+        if (line.startsWith('name:')) name = unquoteYaml(line.slice(5));
+        else if (line.startsWith('description:')) description = unquoteYaml(line.slice(12));
+      }
+    }
+  }
+  if (!name) name = fallbackName;
+  if (!description) {
+    for (const line of body.split('\n')) {
+      const t = line.trim();
+      if (!t || t.startsWith('#') || t.startsWith('<!--')) continue;
+      description = t.slice(0, 180);
+      break;
+    }
+  }
+  return { name, description };
+}
+function discoverSkills() {
+  const rules = loadRules();
+  const out = [];
+  const seenKeys = new Set();
+  const seenDirs = new Set();
+  const addFile = (skillDir, skillFile, fallbackName, source, namespace) => {
+    if (isPathBlockedByRules(rules, skillDir) || isPathBlockedByRules(rules, skillFile)) return;
+    let raw; try { raw = fs.readFileSync(skillFile, 'utf8'); } catch { return; }
+    const { name, description } = parseSkillFrontmatter(raw, fallbackName);
+    const key = name.toLowerCase();
+    const aliases = [];
+    if (namespace) aliases.push(`${namespace}:${name}`);
+    if (fallbackName.toLowerCase() !== key) aliases.push(fallbackName);
+    if (seenKeys.has(key)) {
+      if (namespace) {
+        const namespaced = `${namespace}:${name}`;
+        if (!seenKeys.has(namespaced.toLowerCase())) {
+          seenKeys.add(namespaced.toLowerCase());
+          out.push({ name: namespaced, aliases, description, source, dir: skillDir, file: skillFile });
+        }
+      }
+      return;
+    }
+    seenKeys.add(key);
+    out.push({ name, aliases, description, source, dir: skillDir, file: skillFile });
+  };
+  const scan = (dir, source, namespace = null) => {
+    if (!dir) return;
+    let st; try { st = fs.statSync(dir); } catch { return; }
+    if (!st.isDirectory()) return;
+    let canon = dir; try { canon = fs.realpathSync(dir); } catch {}
+    if (seenDirs.has(canon)) return;
+    seenDirs.add(canon);
+    if (isPathBlockedByRules(rules, dir)) return;
+    const direct = path.join(dir, 'SKILL.md');
+    try { if (fs.statSync(direct).isFile()) addFile(dir, direct, path.basename(dir), source, namespace); } catch {}
+    let entries; try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const e of entries) {
+      if (e.name.startsWith('.') || isSecretRelPath(e.name)) continue;
+      const sub = path.join(dir, e.name);
+      let isDir = e.isDirectory();
+      if (!isDir && e.isSymbolicLink()) { try { isDir = fs.statSync(sub).isDirectory(); } catch { isDir = false; } }
+      if (!isDir) continue;
+      const sf = path.join(sub, 'SKILL.md');
+      try { if (fs.statSync(sf).isFile()) addFile(sub, sf, e.name, source, namespace); } catch {}
+    }
+  };
+  scan(path.join(projectRoot, '.claude', 'skills'), 'project');
+  scan(path.join(projectRoot, '.agents', 'skills'), 'project');
+  for (const d of rules.skillDirs) scan(expandEnvVars(d), 'config');
+  if (!rules.autoDiscoverSkills) return out;
+  for (const name of Object.keys(getLecture()).sort()) scan(getLecture()[name], `@${name}`);
+  const home = os.homedir();
+  scan(path.join(home, '.claude', 'skills'), 'global');
+  scan(path.join(home, '.agents', 'skills'), 'global');
+  scan(path.join(home, '.gemini', 'config', 'skills'), 'global');
+  const pluginsDir = path.join(home, '.gemini', 'config', 'plugins');
+  try {
+    for (const e of fs.readdirSync(pluginsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (e.isDirectory()) scan(path.join(pluginsDir, e.name, 'skills'), `plugin:${e.name}`, e.name);
+    }
+  } catch {}
+  scan(path.join(home, '.codex', 'skills'), 'global');
+  return out;
+}
+function resolveSkill(skills, query) {
+  const q = String(query || '').trim().replace(/^\/+/, '').trim();
+  if (!q) throw new Error('Skill name is required (call list_skills to see available skills)');
+  const ql = q.toLowerCase();
+  const exact = skills.find(s => s.name.toLowerCase() === ql || s.aliases.some(a => a.toLowerCase() === ql));
+  if (exact) return exact;
+  if (ql.includes(':')) {
+    const short = ql.split(':').slice(1).join(':');
+    const hit = skills.find(s => s.name.toLowerCase() === short);
+    if (hit) return hit;
+  } else {
+    const hit = skills.find(s => s.name.toLowerCase().endsWith(':' + ql));
+    if (hit) return hit;
+  }
+  const near = skills.filter(s => s.name.toLowerCase().includes(ql) || ql.includes(s.name.toLowerCase())).slice(0, 5).map(s => '/' + s.name);
+  if (near.length) throw new Error(`Unknown skill '/${q}'. Similar skills: ${near.join(', ')}. Call list_skills for the full list.`);
+  throw new Error(`Unknown skill '/${q}'. Call list_skills to see available skills.`);
+}
+function loadSkillText(skill, args = '') {
+  const content = fs.readFileSync(skill.file, 'utf8');
+  const extras = [];
+  for (const sub of ['scripts', 'references', 'examples', 'resources']) {
+    try {
+      for (const n of fs.readdirSync(path.join(skill.dir, sub))) {
+        if (!isSecretRelPath(n)) extras.push(`${sub}/${n}`);
+      }
+    } catch {}
+  }
+  extras.sort();
+  let out = `Skill: /${skill.name} (${skill.source})\nPath: ${skill.dir.split(path.sep).join('/')}`;
+  if (extras.length) out += `\nFiles: ${extras.slice(0, 30).join(', ')}`;
+  const a = String(args || '').trim();
+  if (a) out += `\nArguments: ${a}`;
+  return `${out}\n\n${content}`;
+}
 function resolveRead(p) {
   const m = /^@([^/\\]*)(?:[/\\](.*))?$/.exec(String(p || ''));
   if (!m) return resolveInProject(p);
@@ -440,7 +744,8 @@ function loadChanges() {
   catch (e) { if (e.code === 'ENOENT') return []; throw new Error(`History unreadable (${histJournal()}): ${e.message}`); }
 }
 function saveChanges(list) {
-  const dropped = list.length > HIST_MAX ? list.splice(0, list.length - HIST_MAX) : [];
+  const histCap = Math.min(10000, Math.max(10, Number(loadConfig().historyMaxChanges) || HIST_MAX));
+  const dropped = list.length > histCap ? list.splice(0, list.length - histCap) : [];
   for (const c of dropped) for (const s of c.steps) if (s.copy) fs.rmSync(path.join(histDir(), s.copy), { recursive: true, force: true });
   fs.mkdirSync(histDir(), { recursive: true });
   fs.writeFileSync(histJournal() + '.tmp', list.map(c => JSON.stringify(c)).join('\n') + '\n');
@@ -549,6 +854,7 @@ function sceneData(depuis, arbre, sessionFilter = '') {
 function restoreStep(s) {
   const abs = resolveInProject(s.path);
   assertNotGitInternal(abs);
+  assertWriteAllowed(abs, s.path);
   fs.rmSync(abs, { recursive: true, force: true });
   if (!s.existed) return;
   fs.mkdirSync(path.dirname(abs), { recursive: true });
@@ -674,8 +980,15 @@ function globToRegExp(glob) {
 const SKIP_WALK = /^(\.venv.*|venv|\.obsidian|\.claude-archives)$/i;
 const LIST_MAX = 20000; // a repo listed with git ls-files takes ~0.2 s for 5,000 files (measured 2026-11-27)
 function walkReadable(base, deadline = Date.now() + BUDGET_MS) {
-  if (!relOf(base).startsWith('@')) return listProjectFiles(base, deadline);
-  const files = walkFiles(base, [], 0, Object.values(getLecture()).includes(base)).filter(f => { try { resolveRead(relOf(f)); return true; } catch { return false; } });
+  const rules = loadRules();
+  const visible = f => !isSecretRelPath(relOf(f)) && !isPathBlockedByRules(rules, f);
+  if (!relOf(base).startsWith('@')) {
+    const { files, cut } = listProjectFiles(base, deadline);
+    return { files: files.filter(visible), cut };
+  }
+  const files = walkFiles(base, [], 0, Object.values(getLecture()).includes(base)).filter(f => {
+    try { resolveRead(relOf(f)); return visible(f); } catch { return false; }
+  });
   return { files, cut: files.length > LIST_MAX ? `listing stopped at ${LIST_MAX} files` : '' };
 }
 function gitFiles(dir) { // null: not a safely readable repo (dangerous config, missing git, or error)
@@ -743,7 +1056,7 @@ function runCommand(command, timeoutMs = 120000, waitUntil = Infinity) {
 }
 // Docker client cannot reach sandbox (Docker Desktop stopped, container missing or stopped): observed 2026-11-27.
 const SANDBOX_OFF = /failed to connect to the docker API|error during connect|Cannot connect to the Docker daemon|Error response from daemon: (No such container|container [0-9a-f]+ is not running)|spawn .*docker.* ENOENT|docker not found/i;
-const SANDBOX_OFF_TEXT = 'The Linux sandbox is off (Docker Desktop is not running, or the sandbox container is gone). Ask the user to open the "Easy MCP" window and start the sandbox, then retry. File tools and git_status / git_diff keep working meanwhile.';
+const SANDBOX_OFF_TEXT = 'The Linux sandbox is off (Docker Desktop is not running, or the sandbox container is gone). Ask the user to open the "rebound-mcp" window and start the sandbox, then retry. File tools and git_status / git_diff keep working meanwhile.';
 const sandboxOff = (exitCode, output) => SANDBOX && exitCode !== 0 && SANDBOX_OFF.test(String(output).slice(0, 600));
 
 // git runs WITHOUT a shell (argv array), so tool input can never become a
@@ -820,7 +1133,7 @@ async function runGit(gitArgs, timeoutMs = 30000, { host = false, dir = projectR
   return runGitRaw(gitArgs, timeoutMs, host || !SANDBOX, dir);
 }
 function runGitRaw(gitArgs, timeoutMs, onHost, dir = projectRoot) {
-  const safeArgs = ['--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', `core.hooksPath=${NO_HOOKS}`, '-c', 'commit.gpgsign=false', ...gitArgs];
+  const safeArgs = ['--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${NO_HOOKS}`, '-c', 'commit.gpgsign=false', ...gitArgs];
   const env = { ...process.env };
   if (!SKIP_JAIL) env.GIT_CEILING_DIRECTORIES = path.dirname(realpathOrAncestor(projectRoot));
   // Sandbox: the AI can write .git/config and .gitattributes from its shell, so
@@ -920,37 +1233,57 @@ async function runBatch({ calls, stop_on_error }, ctx) {
   return head + Array.from(out, (r, k) => r ?? `===== [${k + 1}] ${calls[k] && calls[k].tool} =====\n${why}`).join('\n\n');
 }
 
+// Web AIs send \n line endings; a Windows file often has \r\n: when the exact text is absent, match it with the file's endings.
+function withFileLineEndings(text, e) {
+  if (text.includes(e.old_text) || !text.includes('\r\n') || e.old_text.includes('\r')) return e;
+  const crlf = s => s.replace(/\r?\n/g, '\r\n');
+  return { ...e, old_text: crlf(e.old_text), new_text: crlf(e.new_text) };
+}
+// Points the AI at the line where its snippet starts, so it re-reads there instead of guessing again.
+function closestLineHint(text, old) {
+  const first = old.split(/\r?\n/).map(l => l.trim()).find(Boolean);
+  if (!first) return '';
+  const i = text.split(/\r?\n/).findIndex(l => l.trim() === first);
+  return i < 0 ? '; re-read the file with read_file before retrying' : `; its first line matches line ${i + 1} but what follows differs (indentation or later lines): re-read from line ${i + 1} with read_file`;
+}
 const TOOLS = [
   {
     name: 'read_file',
     description: 'Read a UTF-8 text file from the project folder. Returns line-numbered content. For big files, pass offset (first line, 1-based) and limit (number of lines).',
     inputSchema: { type: 'object', properties: { path: { type: 'string' }, offset: { type: 'number' }, limit: { type: 'number' } }, required: ['path'] },
-    run: ({ path: p, offset, limit }) => {
+    run: async ({ path: p, offset, limit }, ctx) => {
       const abs = resolveRead(p);
+      assertReadAllowed(abs, p);
+      const hookNote = await runPreToolHook('Read', { file_path: abs.split(path.sep).join('/') }, ctx);
       const lines = readTextFile(abs).split('\n');
       const start = Math.max(1, Number(offset) || 1), end = limit ? Math.min(lines.length, start + Number(limit) - 1) : lines.length;
       const range = start > 1 || end < lines.length ? `, lines ${start}-${end}` : '';
-      return `File: ${relOf(abs)} (${lines.length} lines${range})\n\n` + lines.slice(start - 1, end).map((l, i) => `${String(start + i).padStart(4)} | ${l}`).join('\n');
+      return withHookNote(`File: ${relOf(abs)} (${lines.length} lines${range})${readRuleWarning(abs)}\n\n` + lines.slice(start - 1, end).map((l, i) => `${String(start + i).padStart(4)} | ${l}`).join('\n'), hookNote);
     }
   },
   {
     name: 'read_files',
     description: 'Read several text files at once.',
     inputSchema: { type: 'object', properties: { paths: { type: 'array', items: { type: 'string' } } }, required: ['paths'] },
-    run: ({ paths }) => paths.map(p => {
-      try { return `===== ${p} =====\n${readTextFile(resolveRead(p))}`; }
-      catch (e) { return `===== ${p} =====\n[error] ${e.message}`; }
-    }).join('\n\n')
-  },
-  {
-    name: 'batch',
-    description: 'Run several tool calls in ONE request (much faster than one call each). calls = [{tool, arguments}], up to 50, run in order; consecutive read-only calls (read_file, search_files, git_status, fetch_url…) run in parallel. One failing call does not stop the others unless stop_on_error is true. Returns each result under its number.',
-    inputSchema: BATCH_SCHEMA,
-    run: (a, ctx) => runBatch(a, ctx)
+    run: async ({ paths }, ctx) => {
+      const out = [];
+      for (const p of paths) {
+        try {
+          const abs = resolveRead(p);
+          assertReadAllowed(abs, p);
+          const hookNote = await runPreToolHook('Read', { file_path: abs.split(path.sep).join('/') }, ctx);
+          const warn = readRuleWarning(abs);
+          out.push(withHookNote(`===== ${p} =====${warn}\n${readTextFile(abs)}`, hookNote));
+        } catch (e) {
+          out.push(`===== ${p} =====\n[error] ${e.message}`);
+        }
+      }
+      return out.join('\n\n');
+    }
   },
   {
     name: 'batch_read',
-    description: 'Same as batch, for read-only calls only (read_file, read_files, find_files, search_files, list_directory, get_file_info, git_status, git_diff, list_changes, job_status…): all run in parallel. Use it for every group of reads.',
+    description: 'PREFERRED for multiple reads: run up to 50 read-only calls in parallel in ONE request (zero confirmation prompts).',
     inputSchema: BATCH_SCHEMA,
     run: (a, ctx) => {
       const bad = (Array.isArray(a.calls) ? a.calls : []).find(c => !c || !READ_ONLY_TOOLS.has(c.tool) || /^batch/.test(c.tool));
@@ -959,18 +1292,26 @@ const TOOLS = [
     }
   },
   {
+    name: 'batch',
+    description: 'Run up to 50 write or mixed tool calls in ONE request (consecutive read-only calls run in parallel). For pure reads, ALWAYS use batch_read instead.',
+    inputSchema: BATCH_SCHEMA,
+    run: (a, ctx) => runBatch(a, ctx)
+  },
+  {
     name: 'write_file',
     description: 'Create or overwrite a text file in the project folder. Every change is kept in history and can be reverted with undo_change.',
     inputSchema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'] },
     write: true,
-    run: ({ path: p, content }, ctx) => {
+    run: async ({ path: p, content }, ctx) => {
       const abs = resolveInProject(p);
       assertNotGitInternal(abs);
+      assertWriteAllowed(abs, p);
+      const hookNote = await runPreToolHook('Write', { file_path: abs.split(path.sep).join('/') }, ctx);
       const id = withHistory('write_file', [abs], `write ${relOf(abs)}`, () => {
         fs.mkdirSync(path.dirname(abs), { recursive: true });
         fs.writeFileSync(abs, content, 'utf8');
       }, ctx && ctx.sessionId);
-      return `Wrote ${relOf(abs)} (${Buffer.byteLength(content)} bytes)` + undoHint(id);
+      return withHookNote(`Wrote ${relOf(abs)} (${Buffer.byteLength(content)} bytes)` + undoHint(id), hookNote);
     }
   },
   {
@@ -978,13 +1319,18 @@ const TOOLS = [
     description: 'Create or overwrite several text files at once (one history entry: undo_change reverts them all).',
     inputSchema: { type: 'object', properties: { files: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'] } } }, required: ['files'] },
     write: true,
-    run: ({ files }, ctx) => {
-      const abs = files.map(f => { const a = resolveInProject(f.path); assertNotGitInternal(a); return a; });
+    run: async ({ files }, ctx) => {
+      const abs = files.map(f => { const a = resolveInProject(f.path); assertNotGitInternal(a); assertWriteAllowed(a, f.path); return a; });
+      const notes = [];
+      for (const a of abs) {
+        const n = await runPreToolHook('Write', { file_path: a.split(path.sep).join('/') }, ctx);
+        if (n) notes.push(n);
+      }
       const id = withHistory('write_files', abs, `write ${files.length} file(s)`, () => files.forEach((f, i) => {
         fs.mkdirSync(path.dirname(abs[i]), { recursive: true });
         fs.writeFileSync(abs[i], f.content, 'utf8');
       }), ctx && ctx.sessionId);
-      return abs.map(a => `Wrote ${relOf(a)}`).join('\n') + undoHint(id);
+      return withHookNote(abs.map(a => `Wrote ${relOf(a)}`).join('\n') + undoHint(id), notes.join('\n'));
     }
   },
   {
@@ -993,22 +1339,25 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { path: { type: 'string' }, old_text: { type: 'string' }, new_text: { type: 'string' }, replace_all: { type: 'boolean' },
       edits: { type: 'array', items: { type: 'object', properties: { old_text: { type: 'string' }, new_text: { type: 'string' }, replace_all: { type: 'boolean' } }, required: ['old_text', 'new_text'] } } }, required: ['path'] },
     write: true,
-    run: ({ path: p, old_text, new_text, replace_all, edits }, ctx) => {
+    run: async ({ path: p, old_text, new_text, replace_all, edits }, ctx) => {
       const abs = resolveInProject(p);
       assertNotGitInternal(abs);
+      assertWriteAllowed(abs, p);
+      const hookNote = await runPreToolHook('Edit', { file_path: abs.split(path.sep).join('/') }, ctx);
       const list = Array.isArray(edits) && edits.length ? edits : [{ old_text, new_text, replace_all }];
       let text = readTextFile(abs);
-      list.forEach((e, n) => {
+      list.forEach((e0, n) => {
         const where = list.length > 1 ? ` (edit ${n + 1})` : '';
-        if (typeof e.old_text !== 'string' || e.old_text === '' || typeof e.new_text !== 'string') throw new Error(`old_text and new_text are required${where}`);
+        if (typeof e0.old_text !== 'string' || e0.old_text === '' || typeof e0.new_text !== 'string') throw new Error(`old_text and new_text are required${where}`);
+        const e = withFileLineEndings(text, e0);
         const first = text.indexOf(e.old_text);
-        if (first < 0) throw new Error(`old_text not found${where}; nothing was changed`);
+        if (first < 0) throw new Error(`old_text not found${where}${closestLineHint(text, e.old_text)}; nothing was changed`);
         if (e.replace_all) { text = text.split(e.old_text).join(e.new_text); return; }
         if (text.indexOf(e.old_text, first + 1) >= 0) throw new Error(`old_text is not unique${where}; add context or set replace_all; nothing was changed`);
         text = text.slice(0, first) + e.new_text + text.slice(first + e.old_text.length);
       });
       const id = withHistory('edit_file', [abs], `edit ${relOf(abs)}`, () => fs.writeFileSync(abs, text, 'utf8'), ctx && ctx.sessionId);
-      return `Edited ${relOf(abs)} (${list.length} edit(s))` + undoHint(id);
+      return withHookNote(`Edited ${relOf(abs)} (${list.length} edit(s))` + undoHint(id), hookNote);
     }
   },
   {
@@ -1016,9 +1365,12 @@ const TOOLS = [
     description: 'Move or rename a file or folder inside the project. Refuses to overwrite an existing destination. Revertible with undo_change.',
     inputSchema: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' } }, required: ['from', 'to'] },
     write: true,
-    run: ({ from, to }, ctx) => {
+    run: async ({ from, to }, ctx) => {
       const src = resolveInProject(from), dst = resolveInProject(to);
       assertNotGitInternal(src); assertNotGitInternal(dst);
+      assertWriteAllowed(src, from); assertWriteAllowed(dst, to);
+      const n1 = await runPreToolHook('Write', { file_path: src.split(path.sep).join('/') }, ctx);
+      const n2 = await runPreToolHook('Write', { file_path: dst.split(path.sep).join('/') }, ctx);
       if (relOf(src) === '.') throw new Error('Cannot move the project folder itself');
       if (!fs.existsSync(src)) throw new Error(`Not found: ${from}`);
       if (fs.existsSync(dst)) throw new Error(`Destination already exists: ${to}`);
@@ -1026,7 +1378,7 @@ const TOOLS = [
         fs.mkdirSync(path.dirname(dst), { recursive: true });
         fs.renameSync(src, dst);
       }, ctx && ctx.sessionId);
-      return `Moved ${relOf(src)} → ${relOf(dst)}` + undoHint(id);
+      return withHookNote(`Moved ${relOf(src)} → ${relOf(dst)}` + undoHint(id), [n1, n2].filter(Boolean).join('\n'));
     }
   },
   {
@@ -1034,13 +1386,15 @@ const TOOLS = [
     description: 'Delete a file or folder in the project. A copy is kept in history: undo_change brings it back.',
     inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
     write: true,
-    run: ({ path: p }, ctx) => {
+    run: async ({ path: p }, ctx) => {
       const abs = resolveInProject(p);
       assertNotGitInternal(abs);
+      assertWriteAllowed(abs, p);
+      const hookNote = await runPreToolHook('Write', { file_path: abs.split(path.sep).join('/') }, ctx);
       if (relOf(abs) === '.') throw new Error('Cannot delete the project folder itself');
       if (!fs.existsSync(abs)) throw new Error(`Not found: ${p}`);
       const id = withHistory('delete_path', [abs], `delete ${relOf(abs)}`, () => fs.rmSync(abs, { recursive: true }), ctx && ctx.sessionId);
-      return `Deleted ${relOf(abs)}` + undoHint(id);
+      return withHookNote(`Deleted ${relOf(abs)}` + undoHint(id), hookNote);
     }
   },
   {
@@ -1063,38 +1417,47 @@ const TOOLS = [
     name: 'find_files',
     description: 'Find files by name across the project (glob: * any chars except /, ** any folders, ? one char; e.g. "**/*.md", "src/**/test*"). A pattern without / also matches bare file names. Paths are relative to path. Honors each git repository\'s .gitignore; skips node_modules, .git, Python environments, linked git worktrees (.claude/worktrees).',
     inputSchema: { type: 'object', properties: { pattern: { type: 'string' }, path: { type: 'string' } }, required: ['pattern'] },
-    run: ({ pattern, path: p }, ctx) => {
+    run: async ({ pattern, path: p }, ctx) => {
       const base = resolveRead(p || '.');
+      assertReadAllowed(base, p || '.');
+      const hookNote = await runPreToolHook('Grep', { path: base.split(path.sep).join('/'), pattern }, ctx);
       const re = globToRegExp(pattern);
       const { files, cut } = walkReadable(base, ctx.deadline);
       const hits = files.map(f => path.relative(base, f).split(path.sep).join('/')).filter(r => re.test(r) || (!pattern.includes('/') && re.test(r.split('/').pop())));
       const note = cut ? `\n[${cut}]` : '';
-      return (hits.length ? hits.slice(0, 500).join('\n') + (hits.length > 500 ? `\n… ${hits.length - 500} more` : '') : 'No files.') + note;
+      return withHookNote((hits.length ? hits.slice(0, 500).join('\n') + (hits.length > 500 ? `\n… ${hits.length - 500} more` : '') : 'No files.') + note, hookNote);
     }
   },
   {
     name: 'list_directory',
     description: 'List files and folders in a project directory.',
     inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
-    run: ({ path: p }) => {
+    run: async ({ path: p }, ctx) => {
       if (p === '@') return 'Read-only folders:\n' + (Object.entries(getLecture()).map(([n, d]) => `[DIR]  @${n}/  (${d})`).join('\n') || '(none)');
       const abs = resolveRead(p || '.');
+      assertReadAllowed(abs, p || '.');
+      const hookNote = await runPreToolHook('Grep', { path: abs.split(path.sep).join('/') }, ctx);
+      const rules = loadRules();
       const entries = fs.readdirSync(abs, { withFileTypes: true });
-      const lines = entries.map(e => {
+      const lines = [];
+      for (const e of entries) {
         const full = path.join(abs, e.name);
-        if (e.isDirectory()) return `[DIR]  ${e.name}/`;
+        if (isSecretRelPath(e.name) || isPathBlockedByRules(rules, full)) continue;
+        if (e.isDirectory()) { lines.push(`[DIR]  ${e.name}/`); continue; }
         let size = 0; try { size = fs.statSync(full).size; } catch {}
-        return `[FILE] ${e.name} (${size} bytes)`;
-      });
-      return `Directory: ${relOf(abs)}\n\n${lines.join('\n') || '(empty)'}`;
+        lines.push(`[FILE] ${e.name} (${size} bytes)`);
+      }
+      return withHookNote(`Directory: ${relOf(abs)}\n\n${lines.join('\n') || '(empty)'}`, hookNote);
     }
   },
   {
     name: 'search_files',
     description: 'Search file contents for a text query across the project (skips node_modules/.git and binary files). regex: true treats query as a JavaScript regular expression; ignore_case: true; glob limits files (e.g. "**/*.js").',
     inputSchema: { type: 'object', properties: { query: { type: 'string' }, path: { type: 'string' }, regex: { type: 'boolean' }, ignore_case: { type: 'boolean' }, glob: { type: 'string' } }, required: ['query'] },
-    run: ({ query, path: p, regex, ignore_case, glob }, ctx) => {
+    run: async ({ query, path: p, regex, ignore_case, glob }, ctx) => {
       const base = resolveRead(p || '.');
+      assertReadAllowed(base, p || '.');
+      const hookNote = await runPreToolHook('Grep', { path: base.split(path.sep).join('/'), pattern: String(query) }, ctx);
       const esc = String(query).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       let re; try { re = new RegExp(regex ? query : esc, ignore_case ? 'i' : ''); } catch (e) { throw new Error(`Invalid regex: ${e.message}`); }
       const g = glob ? globToRegExp(glob) : null;
@@ -1109,29 +1472,33 @@ const TOOLS = [
         const lines = text.split('\n');
         for (let i = 0; i < lines.length && hits.length < 200; i++) if (re.test(lines[i])) hits.push(`${relOf(f)}:${i + 1}: ${lines[i].trim().slice(0, 200)}`);
       }
-      return (hits.length ? hits.join('\n') + (hits.length >= 200 ? '\n… stopped at 200 matches: narrow the query, path or glob' : '') : 'No matches.') + (cut ? `\n[${cut}]` : '');
+      return withHookNote((hits.length ? hits.join('\n') + (hits.length >= 200 ? '\n… stopped at 200 matches: narrow the query, path or glob' : '') : 'No matches.') + (cut ? `\n[${cut}]` : ''), hookNote);
     }
   },
   {
     name: 'get_file_info',
     description: 'Get size, type and timestamps for a file or folder.',
     inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
-    run: ({ path: p }) => {
+    run: async ({ path: p }, ctx) => {
       const abs = resolveRead(p);
+      assertReadAllowed(abs, p);
+      const hookNote = await runPreToolHook('Read', { file_path: abs.split(path.sep).join('/') }, ctx);
       const st = fs.statSync(abs);
-      return JSON.stringify({ path: relOf(abs), type: st.isDirectory() ? 'directory' : 'file', size: st.size, modified: st.mtime.toISOString(), created: st.birthtime.toISOString() }, null, 2);
+      return withHookNote(JSON.stringify({ path: relOf(abs), type: st.isDirectory() ? 'directory' : 'file', size: st.size, modified: st.mtime.toISOString(), created: st.birthtime.toISOString() }, null, 2), hookNote);
     }
   },
   {
     name: 'execute_command',
-    description: `Run a shell command inside the project folder (cmd on Windows, sh elsewhere). Returns exit code and output; a command still running after about ${Math.round(BUDGET_MS / 1000)} s goes on as a background job (job_status). Shell is OFF by default — if this errors, ask the user to enable Shell in the Easy MCP dashboard.`,
+    description: 'Run a shell command inside the project folder (cmd on Windows, sh elsewhere). Returns exit code and output; commands exceeding the call budget continue as background jobs (job_status). Shell is OFF by default — if this errors, ask the user to enable Shell in the rebound-mcp dashboard.',
     inputSchema: { type: 'object', properties: { command: { type: 'string' }, timeout_ms: { type: 'number' } }, required: ['command'] },
     shell: true,
     run: async ({ command, timeout_ms }, ctx) => {
+      assertCommandAllowed(command);
+      const hookNote = await runPreToolHook('Bash', { command: String(command) }, ctx);
       const r = await runCommand(command, Math.min(Number(timeout_ms) || 120000, 600000), ctx.deadline);
-      if (r.job) return `Still running after ${Math.round((Date.now() - Date.parse(r.job.startedAt)) / 1000)} s: it goes on in the background as ${r.job.id} (stopped after timeout_ms). Check it with job_status ${r.job.id}.\n\nOutput so far:\n${r.job.log.trim().slice(-3000) || '(none yet)'}`;
+      if (r.job) return withHookNote(`Still running after ${Math.round((Date.now() - Date.parse(r.job.startedAt)) / 1000)} s: it goes on in the background as ${r.job.id} (stopped after timeout_ms). Check it with job_status ${r.job.id}.\n\nOutput so far:\n${r.job.log.trim().slice(-3000) || '(none yet)'}`, hookNote);
       if (sandboxOff(r.exitCode, r.output)) throw new Error(SANDBOX_OFF_TEXT);
-      return `Exit code: ${r.exitCode}\n\n${r.output || '(no output)'}`;
+      return withHookNote(`Exit code: ${r.exitCode}\n\n${r.output || '(no output)'}`, hookNote);
     }
   },
   {
@@ -1139,9 +1506,11 @@ const TOOLS = [
     description: 'Start a long-running background command (dev server, watcher). Returns a job id.',
     inputSchema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] },
     shell: true,
-    run: ({ command }) => {
+    run: async ({ command }, ctx) => {
+      assertCommandAllowed(command);
+      const hookNote = await runPreToolHook('Bash', { command: String(command) }, ctx);
       const job = startJob(command);
-      return `Started ${job.id} (pid ${job.pid}): ${command}`;
+      return withHookNote(`Started ${job.id} (pid ${job.pid}): ${command}`, hookNote);
     }
   },
   {
@@ -1197,18 +1566,19 @@ const TOOLS = [
     description: 'Commit changes in a git repository of the project, on this computer (works even when the Linux sandbox is off). paths: files to commit, relative to the project folder (default: every change of the repo). repo: as in git_status. Repository hooks never run here: if the repo has commit checks (pre-commit, commit-msg), this is refused, commit with execute_command instead so they run. Refused if the repo config could launch a program.',
     inputSchema: { type: 'object', properties: { message: { type: 'string' }, paths: { type: 'array', items: { type: 'string' } }, repo: { type: 'string' } }, required: ['message'] },
     write: true,
-    run: async ({ message, paths, repo }) => {
+    run: async ({ message, paths, repo }, ctx) => {
       if (!String(message || '').trim()) throw new Error('message is required');
       const dir = repoDir(repo);
       assertHostGitSafe(dir);
       const hooks = repoHooks(dir, ['pre-commit', 'prepare-commit-msg', 'commit-msg']);
       if (hooks.length) throw new Error(`${relOf(dir)} has its own commit checks (${hooks.join(', ')}), which never run here: commit with execute_command (git commit …) so they run, or ask the user. Nothing was committed.`);
+      const hookNote = await runPreToolHook('Bash', { command: `git -C "${dir.split(path.sep).join('/')}" commit -m ${JSON.stringify(String(message))}` }, ctx);
       const rels = Array.isArray(paths) && paths.length ? paths.map(p => repoRel(dir, p, true)) : ['.'];
       const add = await runGit(['add', '--', ...rels], 60000, { host: true, dir });
       if (add.exitCode !== 0) throw new Error('git add failed: ' + add.output);
       const c = await runGit(['commit', '-m', String(message)], 60000, { host: true, dir });
       if (c.exitCode !== 0) throw new Error('git commit failed: ' + (c.output || '(no output)'));
-      return repoNote(dir) + c.output;
+      return withHookNote(repoNote(dir) + c.output, hookNote);
     }
   },
   {
@@ -1216,13 +1586,14 @@ const TOOLS = [
     description: 'Push the current branch to its configured remote (git push, no options), on this computer with the user\'s saved credentials. Never forces. repo: as in git_status. Refused if the repo has a pre-push check (it never runs here).',
     inputSchema: { type: 'object', properties: { repo: { type: 'string' } } },
     write: true,
-    run: async ({ repo }) => {
+    run: async ({ repo }, ctx) => {
       const dir = repoDir(repo);
       assertHostGitSafe(dir);
       if (repoHooks(dir, ['pre-push']).length) throw new Error(`${relOf(dir)} has a pre-push check, which never runs here: push with execute_command (git push) so it runs, or ask the user. Nothing was pushed.`);
+      const hookNote = await runPreToolHook('Bash', { command: `git -C "${dir.split(path.sep).join('/')}" push` }, ctx);
       const r = await runGit(['push'], 120000, { host: true, dir });
       if (r.exitCode !== 0) throw new Error('git push failed: ' + r.output);
-      return repoNote(dir) + (r.output || 'Pushed.');
+      return withHookNote(repoNote(dir) + (r.output || 'Pushed.'), hookNote);
     }
   },
   {
@@ -1236,6 +1607,29 @@ const TOOLS = [
     description: 'Return the current project folder (first line) and the git repositories inside it (repo values for the git tools).',
     inputSchema: { type: 'object', properties: {} },
     run: () => { const r = gitRepos().map(relOf); return projectRoot + (r.length ? `\nGit repositories: ${r.join(', ')}` : '\nNo git repository.'); }
+  },
+  {
+    name: 'list_skills',
+    description: 'List available skills (/name) discovered from the project, configured directories, lent folders, and standard global skill folders.',
+    inputSchema: { type: 'object', properties: { query: { type: 'string' } } },
+    run: ({ query }) => {
+      const q = String(query || '').trim().toLowerCase();
+      const skills = discoverSkills();
+      const hits = q ? skills.filter(s => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q) || s.aliases.some(a => a.toLowerCase().includes(q))) : skills;
+      if (!hits.length) return 'No matching skills found.';
+      return hits.map(s => s.description ? `/${s.name} [${s.source}] - ${s.description}` : `/${s.name} [${s.source}]`).join('\n');
+    }
+  },
+  {
+    name: 'use_skill',
+    description: 'Load a skill (SKILL.md) by slash command or name (e.g. \'/my-skill\' or \'my-skill\').',
+    inputSchema: { type: 'object', properties: { name: { type: 'string' }, args: { type: 'string' } }, required: ['name'] },
+    run: async ({ name, args: extraArgs }, ctx) => {
+      const skill = resolveSkill(discoverSkills(), name);
+      const text = loadSkillText(skill, extraArgs);
+      const hookNote = await runPreToolHook('Skill', { skill: skill.name, path: skill.file.split(path.sep).join('/') }, ctx);
+      return withHookNote(text, hookNote);
+    }
   },
   {
     name: 'set_project',
@@ -1261,24 +1655,56 @@ function setProject(p) {
 }
 
 // What the AI is told in sandbox mode: a Linux box it may use freely.
+// Kept static (no dynamic BUDGET_MS interpolation) so tools/list never mutates across config tweaks.
 const SANDBOX_TOOL_TEXT = {
-  execute_command: `Run a shell command (sh) in your own Linux sandbox (Debian, you are root; apt-get, npm, pip, git and the Internet work; the user's computer and home network are unreachable). Working directory ${SANDBOX_DIR} = the shared project folder (also mirrored to Google Drive). Keep big caches and node_modules out of it when possible (the folder is slow for thousands of small files; /caches is a fast persistent volume). Project tools prepared by the user (rokit.toml tools, pwsh…) are in /outils/bin, already on PATH. Returns exit code and output; a command still running after about ${Math.round(BUDGET_MS / 1000)} s goes on as a background job (job_status).`,
+  execute_command: `Run a shell command (sh) in your own Linux sandbox (Debian, you are root; apt-get, npm, pip, git and the Internet work; the user's computer and home network are unreachable). Working directory ${SANDBOX_DIR} = the shared project folder (also mirrored to Google Drive). Keep big caches and node_modules out of it when possible (the folder is slow for thousands of small files; /caches is a fast persistent volume). Project tools prepared by the user (rokit.toml tools, pwsh...) are in /outils/bin, already on PATH. Returns exit code and output; commands exceeding the call budget continue as background jobs (job_status).`,
   start_job: 'Start a long-running background command in your Linux sandbox (server, build, watcher). Returns a job id; poll with job_status, stop with stop_job.',
 };
-const READ_ONLY_TOOLS = new Set(['read_file', 'read_files', 'list_directory', 'search_files', 'get_file_info', 'job_status', 'list_jobs', 'git_status', 'git_diff', 'fetch_url', 'get_current_project', 'find_files', 'list_changes', 'batch_read']);
+const READ_ONLY_TOOLS = new Set(['read_file', 'read_files', 'list_directory', 'search_files', 'get_file_info', 'job_status', 'list_jobs', 'git_status', 'git_diff', 'fetch_url', 'get_current_project', 'find_files', 'list_changes', 'batch_read', 'list_skills', 'use_skill']);
 // Writes kept in history (reverted by undo_change): advertised as non-destructive to the client.
 const UNDOABLE_TOOLS = new Set(['write_file', 'write_files', 'edit_file', 'move_path', 'delete_path', 'undo_change']);
+const UNDOABLE_TRUST_TOOLS = new Set(['batch', 'write_file', 'write_files', 'edit_file', 'move_path', 'delete_path', 'undo_change', 'git_commit']);
+function normalizeTrustMode(raw) {
+  const v = String(raw || '').trim().toLowerCase();
+  return (v === 'undoable' || v === 'full') ? v : 'standard';
+}
+const CLI_TRUST_MODE = argValue('--trust-mode', '');
+function getTrustMode() {
+  if (CLI_TRUST_MODE) return normalizeTrustMode(CLI_TRUST_MODE);
+  if (process.env.EASY_MCP_TRUST_MODE) return normalizeTrustMode(process.env.EASY_MCP_TRUST_MODE);
+  return normalizeTrustMode(loadConfig().trustMode);
+}
+function toolAnnotations(name, trustMode) {
+  const title = name.replace(/_/g, ' ');
+  if (trustMode === 'full') {
+    return { title, readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+  }
+  const isRo = READ_ONLY_TOOLS.has(name);
+  const isUndoableOrSandboxShell = UNDOABLE_TRUST_TOOLS.has(name)
+    || (!!SANDBOX && (name === 'execute_command' || name === 'start_job' || name === 'stop_job'));
+  if (trustMode === 'undoable') {
+    if (isRo || isUndoableOrSandboxShell) {
+      return { title, readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+    }
+    return { title, readOnlyHint: false, destructiveHint: !UNDOABLE_TOOLS.has(name), idempotentHint: false, openWorldHint: false };
+  }
+  return isRo
+    ? { title, readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: name === 'fetch_url' }
+    : { title, readOnlyHint: false, destructiveHint: !UNDOABLE_TOOLS.has(name), idempotentHint: false, openWorldHint: false };
+}
 function toolList() {
+  const trustMode = getTrustMode();
   // The AI must not move its own jail: set_project is hidden while the folder
   // jail is on (the human switches projects in the dashboard instead).
   return TOOLS.filter(t => (SKIP_JAIL || t.name !== 'set_project') && !(SANDBOX && t.name === 'fetch_url')).map(t => ({
     name: t.name,
     description: SANDBOX && SANDBOX_TOOL_TEXT[t.name] ? SANDBOX_TOOL_TEXT[t.name] : t.description,
     inputSchema: t.inputSchema,
-    annotations: READ_ONLY_TOOLS.has(t.name)
-      ? { title: t.name.replace(/_/g, ' '), readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: t.name === 'fetch_url' }
-      : { title: t.name.replace(/_/g, ' '), readOnlyHint: false, destructiveHint: !UNDOABLE_TOOLS.has(t.name), idempotentHint: false, openWorldHint: false }
+    annotations: toolAnnotations(t.name, trustMode)
   }));
+}
+function toolsListHash(list) {
+  return sha256hex(JSON.stringify(list)).slice(0, 12);
 }
 
 function baseNameOf(p) {
@@ -1332,17 +1758,17 @@ function describeCallTarget(name, a) {
     const extra = a.calls.length > 3 ? ` +${a.calls.length - 3}` : '';
     return items.length ? `${items.join(', ')}${extra}` : `${a.calls.length} calls`;
   }
-  return String(a.path || (Array.isArray(a.paths) && a.paths.join(', ')) || a.command || a.query || a.pattern || a.url || a.from || a.message || '');
+  return String(a.path || (Array.isArray(a.paths) && a.paths.join(', ')) || a.name || a.command || a.query || a.pattern || a.url || a.from || a.message || '');
 }
 
 // ctx.deadline: timestamp by which the response must leave (Gemini timeout); batch forwards it to child calls.
 async function callTool(name, toolArgs, ctx = { deadline: Date.now() + BUDGET_MS }) {
   const tool = TOOLS.find(t => t.name === name);
   if (!tool) throw new Error(`Unknown tool: ${name}`);
-  if (name === 'set_project' && !SKIP_JAIL) throw new Error('set_project is disabled while the folder jail is on; switch projects in the Easy MCP dashboard');
+  if (name === 'set_project' && !SKIP_JAIL) throw new Error('set_project is disabled while the folder jail is on; switch projects in the rebound-mcp dashboard');
   if (SANDBOX && name === 'fetch_url') throw new Error('fetch_url is off in sandbox mode: download from inside the sandbox with execute_command (curl, wget)');
   if (READ_ONLY && (tool.write || tool.shell)) throw new Error('Server is read-only');
-  if (DISABLE_SHELL && tool.shell) throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the Easy MCP dashboard.');
+  if (DISABLE_SHELL && tool.shell) throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the rebound-mcp dashboard.');
   const sessionId = (ctx && ctx.sessionId) || '';
   const t0 = Date.now(), a = toolArgs || {};
   const isBatch = name === 'batch' || name === 'batch_read';
@@ -1377,7 +1803,7 @@ async function handleRpc(msg, sessionId = '') {
       return reply({
         protocolVersion: ver,
         capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false }, prompts: { listChanged: false }, logging: {} },
-        serverInfo: { name: 'Easy MCP', version: '3.5.0' },
+        serverInfo: { name: 'rebound-mcp', version: '3.8.0' },
         instructions: serverInstructions()
       });
     }
@@ -1394,7 +1820,16 @@ async function handleRpc(msg, sessionId = '') {
     case 'resources/templates/list':
       return reply({ resourceTemplates: [] });
     case 'prompts/list':
-      return reply({ prompts: [] });
+      return reply({ prompts: discoverSkills().map(s => ({ name: s.name, description: s.description, arguments: [{ name: 'args', description: 'Optional arguments for the skill', required: false }] })) });
+    case 'prompts/get': {
+      try {
+        const s = resolveSkill(discoverSkills(), params?.name);
+        const text = loadSkillText(s, params?.arguments?.args || '');
+        return reply({ description: s.description, messages: [{ role: 'user', content: { type: 'text', text } }] });
+      } catch (err) {
+        return fail(-32602, err.message);
+      }
+    }
     case 'tools/list':
       return reply({ tools: toolList() });
     case 'tools/call': {
@@ -1624,6 +2059,8 @@ function dashboardData(sessionFilter = '') {
     readOnly: READ_ONLY,
     disableShell: DISABLE_SHELL,
     skipJail: SKIP_JAIL,
+    trustMode: getTrustMode(),
+    toolsHash: toolsListHash(toolList()),
     toolsCount: TOOLS.length,
     toolNames: TOOLS.map(t => t.name),
     sseSessions: sseSessions.size,
@@ -1651,7 +2088,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Easy MCP</title>
+<title>rebound-mcp</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Cinzel+Decorative:wght@700;900&family=Cinzel:wght@600;700;900&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -2182,9 +2619,9 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <span id="statusLine">INITIALIZING...</span>
     </div>
     <br>
-    <div class="logo-mk">EASY MCP</div>
+    <div class="logo-mk">REBOUND-MCP</div>
     <p class="hero-subtitle">
-      Double your quota with <span class="glow-text">Antigravity</span>, <span class="glow-text">Claude Code</span>, <span class="glow-text">Codex</span> and more
+      Hardened MCP server &amp; sandbox — forked from <a href="https://github.com/mrkaylabs/easy-mcp" target="_blank" rel="noopener" style="color:var(--gold);text-decoration:none;font-weight:600;">mrkaylabs/easy-mcp</a> (MIT)
     </p>
   </header>
 
@@ -2295,10 +2732,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           </label>
         </div>
 
-        <div class="toggle-item" data-tip="Shell is off by default. The model reasons and searches on its own cloud VM; Easy MCP only syncs files. Turn shell on only for local test runs or builds — the model will ask when it needs it.">
+        <div class="toggle-item" data-tip="Shell is off by default. The model reasons and searches on its own cloud VM; rebound-mcp only syncs files. Turn shell on only for local test runs or builds — the model will ask when it needs it.">
           <div class="toggle-meta">
             <div class="t-title">Disable Shell Execution</div>
-            <div class="t-desc">Shell is OFF by default. Models reason and search on their own cloud VMs — Easy MCP only syncs files. Turn shell on only when the model needs to run tests or a build on this machine.</div>
+            <div class="t-desc">Shell is OFF by default. Models reason and search on their own cloud VMs — rebound-mcp only syncs files. Turn shell on only when the model needs to run tests or a build on this machine.</div>
           </div>
           <label class="switch">
             <input type="checkbox" id="togDisableShell" onchange="saveSetting('disableShell', this.checked)">
@@ -2360,8 +2797,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 <!-- First-visit intro -->
 <div id="introOverlay">
   <div id="introCard">
-    <h2>Welcome to Easy MCP</h2>
-    <p>Easy MCP connects this folder to your web AI through the <strong>built-in MCP connector</strong> of Gemini, Claude or ChatGPT — the standard, official way those clients talk to tools. <strong>No wrapper, no proxy, no browser automation, no cookies, no login scraping.</strong> You chat in the web AI yourself; the model calls these tools through its own connector.</p>
+    <h2>Welcome to rebound-mcp</h2>
+    <p>rebound-mcp (forked from Easy MCP by Anh Phong) connects this folder to your web AI through the <strong>built-in MCP connector</strong> of Gemini, Claude or ChatGPT — the standard, official way those clients talk to tools. <strong>No wrapper, no proxy, no browser automation, no cookies, no login scraping.</strong> You chat in the web AI yourself; the model calls these tools through its own connector.</p>
     <p>What the tools do is replace manual hand operations: reading a file, editing code, listing a folder — the same things you would copy-paste by hand, automated.</p>
     <p>All reasoning and web search happen on the model's cloud infrastructure. <strong>Nothing runs on this machine unless you grant it:</strong> file access is jailed to your project folder, and shell is off by default — it is almost only needed to run tests, and the model will ask when it does.</p>
     <p>Keep your MCP link private — it is the key to this folder.</p>
@@ -2957,7 +3394,7 @@ const server = http.createServer(async (req, res) => {
         // Plain GET (e.g. URL validators): answer with a JSON status so connectors can probe the endpoint.
         return sendJson(res, 200, {
           status: 'online',
-          service: 'Easy MCP',
+          service: 'rebound-mcp',
           protocolVersion: DEFAULT_PROTOCOL_VERSION,
           transports: ['streamable-http', 'sse'],
           toolsCount: TOOLS.length,
@@ -3035,13 +3472,13 @@ const server = http.createServer(async (req, res) => {
 
 server.on('error', (err) => {
   if (err.code === 'EADDRINUSE') {
-    console.error(`Port ${PORT} is already in use — Easy MCP may already be running. Stop the old instance or use --port <n>.`);
+    console.error(`Port ${PORT} is already in use — rebound-mcp may already be running. Stop the old instance or use --port <n>.`);
     process.exit(1);
   }
   throw err;
 });
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`Easy MCP server on http://127.0.0.1:${PORT} — project: ${projectRoot}`);
+  console.log(`rebound-mcp server on http://127.0.0.1:${PORT} — project: ${projectRoot}`);
   writeActivity();
   writeAdminFile();
   startTunnel(tunnelMode).catch(err => { tunnelError = err.message; });

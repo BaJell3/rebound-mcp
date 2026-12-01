@@ -171,20 +171,42 @@ async function call(name, args, sessionId = '') {
   const uiBase = `${uObj.protocol}//${uObj.host}`;
   const htmlResp = await fetch(`${uiBase}/`);
   const htmlTxt = await htmlResp.text();
-  ok('UI server serves embedded/live index.html', htmlResp.status === 200 && /<!doctype html>/i.test(htmlTxt) && htmlTxt.includes('<title>Easy MCP</title>'), `${htmlResp.status} ${htmlTxt.slice(0, 80)}`);
+  ok('UI server serves embedded/live index.html', htmlResp.status === 200 && /<!doctype html>/i.test(htmlTxt) && htmlTxt.includes('<title>rebound-mcp</title>'), `${htmlResp.status} ${htmlTxt.slice(0, 80)}`);
   ok('UI /api/etat rejects missing X-Token (401)', (await fetch(`${uiBase}/api/etat`)).status === 401);
   const cfgResp = await fetch(`${uiBase}/api/config`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
   const keys = Array.isArray(cfgResp.champs) ? cfgResp.champs.map(c => c.k) : [];
   const lectureField = (cfgResp.champs || []).find(c => c.k === 'easy:lecture');
   ok(
-    'UI /api/config returns all 15 settings fields (incl. dynamic easy:lecture) & themes',
-    keys.length === 15 &&
+    'UI /api/config returns all 37 settings fields (incl. trustMode, ui.trayIcon, full rules, advanced & dynamic easy:lecture) & themes',
+    keys.length === 37 &&
       lectureField &&
       lectureField.type === 'dossiers-map' &&
+      keys.includes('easy:portFunnel') &&
+      keys.includes('easy:ui.trayIcon') &&
+      keys.includes('easy:budgetAppelMs') &&
+      keys.includes('easy:historyMaxChanges') &&
+      keys.includes('easy:disableShell') &&
+      keys.includes('easy:readOnly') &&
+      keys.includes('easy:trustMode') &&
+      keys.includes('easy:allowOauth') &&
+      keys.includes('easy:rules.autoDiscoverSkills') &&
+      keys.includes('easy:rules.blockUnsafeGit') &&
+      keys.includes('easy:rules.skillDirs') &&
+      keys.includes('easy:rules.blockedPaths') &&
+      keys.includes('easy:rules.readOnlyFiles') &&
+      keys.includes('easy:rules.warnOnRead') &&
+      keys.includes('easy:rules.blockedCommands') &&
+      keys.includes('easy:rules.preToolHook') &&
+      keys.includes('easy:rules.instructionsFile') &&
+      keys.includes('easy:rules.extraInstructions') &&
       keys.includes('bac:superviseur.demarrageWindows') &&
+      keys.includes('bac:outils') &&
       keys.includes('bac:drive.distant') &&
       keys.includes('bac:drive.sauvegardes') &&
       keys.includes('bac:drive.maxSuppressions') &&
+      keys.includes('bac:conteneurTravail') &&
+      keys.includes('bac:conteneurGarde') &&
+      keys.includes('bac:volumeCaches') &&
       Array.isArray(cfgResp.themes),
     `${keys.length} fields`
   );
@@ -214,7 +236,148 @@ async function call(name, args, sessionId = '') {
   fs.rmSync(extDir1, { recursive: true, force: true });
   fs.rmSync(extDir2, { recursive: true, force: true });
   const mcpResp = await fetch(`${uiBase}/api/mcp`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
-  ok('UI /api/mcp discovers running Rust MCP instance', mcpResp.enMarche === true && mcpResp.port === PORT, JSON.stringify(mcpResp));
+  ok(
+    'UI /api/mcp discovers running Rust MCP instance & contract fields',
+    mcpResp.enMarche === true &&
+      mcpResp.port === PORT &&
+      typeof mcpResp.appels === 'number' &&
+      typeof mcpResp.erreurs === 'number' &&
+      typeof mcpResp.shell === 'boolean' &&
+      Array.isArray(mcpResp.derniers) &&
+      (mcpResp.derniers.length === 0 || (typeof mcpResp.derniers[0].ok === 'boolean' && typeof mcpResp.derniers[0].ms === 'number')),
+    JSON.stringify(mcpResp).slice(0, 300)
+  );
+
+  // Favicon (/favicon.ico multi-size ICO) & Permanent folder instances CRUD
+  const favResp = await fetch(`${uiBase}/favicon.ico`);
+  const favBuf = Buffer.from(await favResp.arrayBuffer());
+  ok(
+    'UI /favicon.ico serves multi-size Windows ICO',
+    favResp.status === 200 && (favResp.headers.get('content-type') || '').includes('icon') && favBuf.length > 64 && favBuf[0] === 0 && favBuf[1] === 0 && favBuf[2] === 1 && favBuf[3] === 0,
+    `status=${favResp.status} len=${favBuf.length}`
+  );
+  const permDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rebound-perm-'));
+  const permAdd = await fetch(`${uiBase}/api/action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify({ nom: 'ajouter-permanente', dossier: permDir, slug: 'Mon Dossier', demarrer: false, autostart: true }),
+  }).then(r => r.json());
+  const mcpAfterAdd = await fetch(`${uiBase}/api/mcp`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+  const permItem = (mcpAfterAdd.permanentes || []).find(p => p.slug === 'mon-dossier');
+  ok(
+    'UI permanent folders: add creates slugged entry without exposing token',
+    permAdd.ok === true && !!permItem && permItem.port >= 9501 && !('token' in permItem) && (permItem.lienApercu || '').includes('/mon-dossier/mcp/'),
+    JSON.stringify({ permAdd, permItem })
+  );
+  if (permItem) {
+    const permToggle = await fetch(`${uiBase}/api/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+      body: JSON.stringify({ nom: 'basculer-autostart', id: permItem.id, autostart: false }),
+    }).then(r => r.json());
+    const permDel = await fetch(`${uiBase}/api/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+      body: JSON.stringify({ nom: 'supprimer-permanente', id: permItem.id }),
+    }).then(r => r.json());
+    const mcpAfterDel = await fetch(`${uiBase}/api/mcp`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+    ok(
+      'UI permanent folders: toggle autostart and remove work cleanly',
+      permToggle.ok === true && permDel.ok === true && !(mcpAfterDel.permanentes || []).some(p => p.id === permItem.id),
+      JSON.stringify({ permToggle, permDel })
+    );
+  }
+  fs.rmSync(permDir, { recursive: true, force: true });
+
+  // Rules & PreToolUse-compatible hook (hot-reloaded via config.json)
+  fs.writeFileSync(path.join(proj, '.env.example'), 'PUBLIC_SAMPLE=1\n');
+  fs.writeFileSync(path.join(proj, 'KANBAN.md'), 'generated-kanban\n');
+  fs.mkdirSync(path.join(proj, 'blocked-dir'), { recursive: true });
+  fs.writeFileSync(path.join(proj, 'blocked-dir', 'x.txt'), 'secret\n');
+  fs.writeFileSync(path.join(proj, 'hook-deny.txt'), 'blocked-by-hook\n');
+  const hookJs = path.join(home, 'hook.js');
+  fs.writeFileSync(hookJs, `let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{const j=JSON.parse(d);const p=(j.tool_input&&j.tool_input.file_path)||'';if(p.includes('hook-deny.txt')){process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'deny',permissionDecisionReason:'rust hook denied'}}));}else if(j.tool_name==='Read'){process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',additionalContext:'rust hook ctx'}}));}});`);
+  const cfgFile = path.join(home, '.easy-mcp', 'config.json');
+  const curCfg = fs.existsSync(cfgFile) ? JSON.parse(fs.readFileSync(cfgFile, 'utf8')) : {};
+  curCfg.rules = {
+    blockedPaths: ['blocked-dir'],
+    readOnlyFiles: ['KANBAN.md'],
+    warnOnRead: ['KANBAN.md'],
+    extraInstructions: 'Rust extra rule note',
+    preToolHook: `node "${hookJs}"`,
+  };
+  fs.writeFileSync(cfgFile, JSON.stringify(curCfg, null, 2));
+  const initRules = await rpc('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'RulesCheck' } });
+  ok('rules: Rust extraInstructions included on connect', (initRules.body?.result?.instructions || '').includes('Rust extra rule note'));
+  ok('rules: Rust .env.example allowed', (await call('read_file', { path: '.env.example' }, s1)).includes('PUBLIC_SAMPLE=1'));
+  ok('rules: Rust blockedPaths refuses read_file', /blocked by rules/i.test(await call('read_file', { path: 'blocked-dir/x.txt' }, s1)));
+  ok('rules: Rust readOnlyFiles refuses write_file', /Protected file/i.test(await call('write_file', { path: 'KANBAN.md', content: 'y' }, s1)));
+  const rKanban = await call('read_file', { path: 'KANBAN.md' }, s1);
+  ok('rules: Rust warnOnRead & hook additionalContext on read_file', rKanban.includes('do not edit directly') && rKanban.includes('rust hook ctx'), rKanban);
+  ok('rules: Rust preToolHook denies blocked read', /rust hook denied/.test(await call('read_file', { path: 'hook-deny.txt' }, s1)));
+
+  // Skills & slash commands (/name)
+  const rustSkillDir = path.join(proj, '.claude', 'skills', 'rust-skill');
+  fs.mkdirSync(rustSkillDir, { recursive: true });
+  fs.writeFileSync(path.join(rustSkillDir, 'SKILL.md'), '---\nname: rust-skill\ndescription: Rust project skill\n---\nRust skill body.\n');
+  const globalSkillDir = path.join(home, '.claude', 'skills', 'global-skill');
+  fs.mkdirSync(globalSkillDir, { recursive: true });
+  fs.writeFileSync(path.join(globalSkillDir, 'SKILL.md'), '---\nname: global-skill\ndescription: Global skill\n---\nGlobal skill body.\n');
+  const initSkills = await rpc('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'SkillsCheck' } });
+  const insSkills = initSkills.body?.result?.instructions || '';
+  ok('skills: Rust instructions mention use_skill & /rust-skill', insSkills.includes('use_skill') && insSkills.includes('/rust-skill'));
+  const rListSkills = await call('list_skills', {}, s1);
+  ok('skills: Rust list_skills finds project and global skills', rListSkills.includes('/rust-skill') && rListSkills.includes('/global-skill'), rListSkills);
+  const rUseSkill = await call('use_skill', { name: '/rust-skill', args: 'test-arg' }, s1);
+  ok('skills: Rust use_skill resolves /name with args', rUseSkill.includes('Rust skill body.') && rUseSkill.includes('Arguments: test-arg'), rUseSkill);
+  const rPromptsList = await rpc('prompts/list', {}, s1);
+  ok('skills: Rust prompts/list exposes skills', Array.isArray(rPromptsList.body?.result?.prompts) && rPromptsList.body.result.prompts.some(p => p.name === 'global-skill'));
+  const rPromptsGet = await rpc('prompts/get', { name: '/global-skill', arguments: { args: 'hello' } }, s1);
+  ok('skills: Rust prompts/get returns skill text', (rPromptsGet.body?.result?.messages?.[0]?.content?.text || '').includes('Global skill body.'));
+  await new Promise(r => setTimeout(r, 30));
+  curCfg.rules.autoDiscoverSkills = false;
+  fs.writeFileSync(cfgFile, JSON.stringify(curCfg, null, 2));
+  const rListSkillsOff = await call('list_skills', {}, s1);
+  ok('skills: Rust autoDiscoverSkills=false skips global skills while keeping project skills', rListSkillsOff.includes('/rust-skill') && !rListSkillsOff.includes('/global-skill'), rListSkillsOff);
+
+  // Trust modes, stable tools/list across toggles, and access request session/always enforcement
+  const tlStd = (await rpc('tools/list', {}, s1)).body.result.tools;
+  const idxBr = tlStd.findIndex(t => t.name === 'batch_read');
+  const idxB = tlStd.findIndex(t => t.name === 'batch');
+  ok('tools/list puts batch_read before batch and hides set_project when jailed', idxBr >= 0 && idxBr < idxB && !tlStd.some(t => t.name === 'set_project'));
+  const sigBefore = JSON.stringify(tlStd);
+  await fetch(`${B}/api/settings`, { method: 'POST', headers: { ...admHdr, 'Content-Type': 'application/json' }, body: JSON.stringify({ readOnly: true }) });
+  const tlRo = (await rpc('tools/list', {}, s1)).body.result.tools;
+  await fetch(`${B}/api/settings`, { method: 'POST', headers: { ...admHdr, 'Content-Type': 'application/json' }, body: JSON.stringify({ readOnly: false }) });
+  ok('tools/list stays byte-identical across readOnly toggle', JSON.stringify(tlRo) === sigBefore);
+
+  await fetch(`${uiBase}/api/reglages`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Token': uiTok }, body: JSON.stringify({ 'easy:trustMode': 'undoable' }) });
+  const tlUndo = (await rpc('tools/list', {}, s1)).body.result.tools;
+  const annU = n => tlUndo.find(t => t.name === n).annotations;
+  ok('trustMode=undoable marks reversible writes readOnlyHint:true while host shell stays false', annU('edit_file').readOnlyHint === true && annU('batch').readOnlyHint === true && annU('execute_command').readOnlyHint === false, JSON.stringify([annU('edit_file'), annU('execute_command')]));
+
+  await fetch(`${uiBase}/api/reglages`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Token': uiTok }, body: JSON.stringify({ 'easy:trustMode': 'full' }) });
+  const tlFull = (await rpc('tools/list', {}, s1)).body.result.tools;
+  ok('trustMode=full marks every tool readOnlyHint:true, destructiveHint:false, openWorldHint:false', tlFull.every(t => t.annotations.readOnlyHint === true && t.annotations.destructiveHint === false && t.annotations.openWorldHint === false));
+  await fetch(`${uiBase}/api/reglages`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Token': uiTok }, body: JSON.stringify({ 'easy:trustMode': 'standard' }) });
+
+  // request_access: dedup, session folder approval immediately readable, read_only_override session approval works
+  const sessDir = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-sessdir-'));
+  fs.writeFileSync(path.join(sessDir, 'ok.txt'), 'session-folder-ok');
+  const reqF1 = JSON.parse(await call('request_access', { kind: 'folder', target: sessDir, reason: 'read ref' }, s1));
+  const reqF2 = JSON.parse(await call('request_access', { kind: 'folder', target: sessDir, reason: 'dup' }, s1));
+  ok('request_access deduplicates identical pending requests', reqF1.requestId === reqF2.requestId);
+  await fetch(`${B}/api/access-requests/decide`, { method: 'POST', headers: { ...admHdr, 'Content-Type': 'application/json' }, body: JSON.stringify({ id: reqF1.requestId, decision: 'session' }) });
+  const atList = await call('list_directory', { path: '@' }, s1);
+  const aliasMatch = atList.match(/@([a-z0-9-]+)\//i);
+  const sessRead = aliasMatch ? await call('read_file', { path: `@${aliasMatch[1]}/ok.txt` }, s1) : atList;
+  ok('session-approved folder is immediately readable via @alias', sessRead.includes('session-folder-ok'), sessRead);
+  fs.rmSync(sessDir, { recursive: true, force: true });
+
+  const reqRo = JSON.parse(await call('request_access', { kind: 'read_only_override', target: 'KANBAN.md', reason: 'update board' }, s1));
+  await fetch(`${B}/api/access-requests/decide`, { method: 'POST', headers: { ...admHdr, 'Content-Type': 'application/json' }, body: JSON.stringify({ id: reqRo.requestId, decision: 'session' }) });
+  const wKanban = await call('write_file', { path: 'KANBAN.md', content: 'updated-kanban\n' }, s1);
+  ok('session-approved read_only_override allows writing protected file', /Wrote KANBAN\.md/.test(wKanban), wKanban);
 
   uiProc.kill();
   await fetch(`${B}/api/shutdown`, { method: 'POST', headers: admHdr });

@@ -56,7 +56,10 @@
     return regexCache[c] ||= new RegExp(`(${c.replace(/[/]/g, '\\/')}.*$|"(?:[^"\\\\]|\\\\.)*"?|'(?:[^'\\\\]|\\\\.)*'?|\`[^\`]*\`?|\\b\\d[\\d._]*\\b|[A-Za-z_]\\w*)`, 'g');
   }
   // Syntax-highlighted HTML for one line; all text goes through echappe (content comes from AI-edited files).
+  const SURLIGNER_MAX_LIGNE = 2000;
   function surligner(ligne, ext) {
+    if (!ligne) return '';
+    if (ligne.length > SURLIGNER_MAX_LIGNE) return echappe(ligne);
     let out = '', i = 0;
     const isHtml = ext === 'html' || ext === 'htm' || ext === 'xml' || ext === 'svg';
     const isCss = ext === 'css' || ext === 'scss';

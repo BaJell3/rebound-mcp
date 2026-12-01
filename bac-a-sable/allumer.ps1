@@ -25,7 +25,7 @@ try {
   Start-Conteneurs
   Write-Etape '4/5 Isolation proof'
   Test-Isolement
-  Write-Etape '5/5 Easy MCP + Funnel'
+  Write-Etape '5/5 rebound-mcp + Funnel'
   if (-not (Test-Path $Tailscale)) { Stop-AvecErreur 'Tailscale not found.' }
   $env:Path = "$(Split-Path $Tailscale);$env:Path"
   $env:EASY_MCP_SANDBOX = $Cfg.conteneurTravail
@@ -38,11 +38,11 @@ try {
     $st = & $Tailscale funnel status 2>$null | Out-String
     if ($st -match '(https://\S+\.ts\.net)' -and (Get-NetTCPConnection -LocalPort $Cfg.port -State Listen -ErrorAction SilentlyContinue)) { $lien = $Matches[1] }
   }
-  if (-not $lien) { Stop-AvecErreur 'Funnel or Easy MCP did not start (run "tailscale funnel status" to inspect).' }
+  if (-not $lien) { Stop-AvecErreur 'Funnel or rebound-mcp did not start (run "tailscale funnel status" to inspect).' }
   $jeton = (Get-Content (Join-Path $HOME '.easy-mcp\token') -Raw).Trim()
   Set-Clipboard "$lien/mcp/$jeton"
   Write-Host "`nSandbox running. MCP link copied to clipboard (already active in Gemini if the key has not changed)." -ForegroundColor Green
-  Write-Host 'To stop everything: click "Stop" in the "Easy MCP" window.'
+  Write-Host 'To stop everything: click "Stop" in the "rebound-mcp" window.'
 } catch {
   $echec = $true
   Write-Host "`n$($_.Exception.Message)" -ForegroundColor Red

@@ -1,10 +1,11 @@
-BAC À SABLE GEMINI
-==================
+BAC À SABLE GEMINI — rebound-mcp
+=================================
 
 Ce que c'est
 ------------
-Gemini (gemini.google.com) reçoit une « boîte » Linux sur ton PC où il travaille seul :
-il lance des commandes, installe des outils, écrit et teste du code, pendant que tu lui parles.
+rebound-mcp (fork durci d'Easy MCP par Anh Phong, licence MIT) donne à Gemini (gemini.google.com)
+une « boîte » Linux sur ton PC où il travaille seul : il lance des commandes, installe des outils,
+écrit et teste du code, pendant que tu lui parles.
 La boîte joint Internet, mais PAS ton PC, ni ton réseau local, ni tes autres appareils
 (c'est vérifié à chaque allumage ; sinon elle refuse de démarrer).
 
@@ -65,7 +66,7 @@ C. Gemini (étape 10) — brancher le connecteur
    1. La page des connecteurs s'ouvre (vérifie en haut à droite que c'est le bon compte Google).
       Sinon : gemini.google.com → « Settings » → « Connected apps ».
    2. « Add custom app » (ou « Add connector ») :
-      - Name : Easy MCP
+      - Name : rebound-mcp
       - URL (ou « Server URL ») : Ctrl+V (le lien est déjà copié ; il finit par /mcp/ suivi d'une longue clé)
       - Authentification / OAuth : laisse vide (« None ») ; la clé est déjà dans le lien.
       Puis « Save » / « Add ».
@@ -102,19 +103,19 @@ S'en servir
   rouge = problème) : clic droit → « Allumer sur… » et choisis le dossier à partager avec Gemini.
   Elle se lance avec Windows. Si tu ne la vois pas, clique la petite flèche ^ près de l'horloge et
   fais-la glisser sur la barre.
-- Dans Gemini : « @Easy MCP » puis ta demande.
+- Dans Gemini : « @rebound-mcp » puis ta demande.
 - Tu n'as pas besoin d'éteindre : après 15 minutes sans demande de Gemini, l'icône prévient puis
   éteint tout (la mémoire revient à tes jeux). « Garder allumé 1 h » dans le menu pour l'empêcher.
-- Le raccourci « Easy MCP » du bureau ouvre une page web locale (thème au choix en haut) : état, Allumer / Éteindre, copier le lien,
+- Le raccourci « rebound-mcp » du bureau ouvre une page web locale (thème au choix en haut) : état, Allumer / Éteindre, copier le lien,
   changer la clé, journal, et les réglages pour changer les emplacements (dossier partagé, copie Drive, sauvegardes),
   la mémoire ou les processeurs prêtés à la boîte. Pris en compte au prochain allumage.
   Chaque réglage s'enregistre dès qu'on le change (saisie refusée = message rouge sous le champ) ;
   « Revenir aux réglages de l'ouverture » annule la séance. La page retient aussi le dernier dossier choisi,
   le thème, la taille et la place de la fenêtre.
-- Le tableau de bord d'Easy MCP (page qui s'ouvre quand Easy MCP tourne) retient « lecture seule » et « shell »
+- L'onglet « Séance » de rebound-mcp (quand le serveur tourne) retient « lecture seule » et « shell »
   d'un lancement à l'autre ; « sortir du dossier » reste valable pour la séance seulement.
 - Filet de sécurité : chaque fichier écrit, modifié, déplacé ou supprimé par Gemini est gardé tel qu'il était.
-  La page « Easy MCP » liste les derniers changements avec un bouton « Annuler » ; Gemini peut aussi annuler
+  La fenêtre « rebound-mcp » liste les derniers changements avec un bouton « Annuler » ; Gemini peut aussi annuler
   lui-même (« annule ta dernière modification »).
 - Dossiers prêtés en lecture : dans les réglages, « Dossier prêté en lecture » (@competences, @partage, @autre)
   laisse Gemini lire un dossier de plus sans jamais y écrire (ex. tes notes ou tes compétences d'IA).
@@ -137,11 +138,16 @@ Si ça coince
   nécessaires ; autorise les domaines indiqués.
 - « La virtualisation est désactivée » : active SVM (AMD) ou VT-x (Intel) dans le BIOS.
 - Docker ne démarre pas : ouvre Docker Desktop et lis son message (souvent : redémarrer le PC).
-- Gemini ne trouve pas Easy MCP : rallume la boîte, puis recolle le lien (Ctrl+V) dans
+- Gemini ne trouve pas rebound-mcp : rallume la boîte, puis recolle le lien (Ctrl+V) dans
   gemini.google.com/customize/connectors.
 - Journal détaillé : %LOCALAPPDATA%\BacASable\installation.log
 
 Pour un agent IA (Claude Code, Codex…) : GUIDE-AGENT-bac-a-sable.md décrit tout le montage étape par étape.
+
+Crédits & Origine
+-----------------
+- rebound-mcp est un fork durci d'Easy MCP (https://github.com/mrkaylabs/easy-mcp), créé par Anh Phong (licence MIT).
+- Merci à Anh Phong (mrkaylabs) ainsi qu'aux projets open source Rust, Node.js, Docker, Tailscale, Cloudflare et rclone.
 
 Limites
 -------

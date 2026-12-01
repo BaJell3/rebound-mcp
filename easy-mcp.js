@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /*
- * Easy MCP — launcher
+ * rebound-mcp — launcher (hardened fork of mrkaylabs/easy-mcp)
  *
  * Starts the MCP server, opens a Cloudflare quick tunnel, and opens the
  * web dashboard in your browser. No terminal UI — everything happens on
@@ -30,7 +30,7 @@ function checkForUpdate() {
   const configFile = path.join(os.homedir(), '.easy-mcp', 'config.json');
   let cfg = {};
   try { cfg = JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch {}
-  const req = https.get('https://api.github.com/repos/mrkaylabs/easy-mcp/releases/latest', { headers: { 'User-Agent': 'easy-mcp' }, timeout: 4000 }, (res) => {
+  const req = https.get('https://api.github.com/repos/aznan-triks/rebound-mcp/releases/latest', { headers: { 'User-Agent': 'rebound-mcp' }, timeout: 4000 }, (res) => {
     let body = '';
     res.on('data', d => { body += d; });
     res.on('end', () => {
@@ -85,7 +85,7 @@ const NO_OPEN = args.includes('--no-open');
 const projectArg = args.find(a => !a.startsWith('--') && a !== argValue('--port', '') && a !== argValue('--token', ''));
 const SKIP_JAIL = args.includes('--dangerously-skip-jail');
 // Refuse empty or missing folder: defaulting to cwd previously exposed an entire vault (2026-11-27).
-if (!SKIP_JAIL && !(projectArg && projectArg.trim())) { console.error('Easy MCP: specify the folder to share (drop it onto the shortcut or choose it in the window).'); process.exit(2); }
+if (!SKIP_JAIL && !(projectArg && projectArg.trim())) { console.error('rebound-mcp: specify the folder to share (drop it onto the shortcut or choose it in the window).'); process.exit(2); }
 const projectDir = path.resolve(projectArg || path.parse(process.cwd()).root);
 
 function openBrowser(url) {
@@ -175,7 +175,7 @@ async function main() {
   server.stderr.on('data', d => process.stderr.write(d));
 
   const localDashboard = `http://127.0.0.1:${PORT}/?token=${TOKEN}`;
-  console.log(`Easy MCP v${VERSION}`);
+  console.log(`rebound-mcp v${VERSION}`);
   console.log(`Project:   ${projectDir}`);
   checkForUpdate();
   if (SKIP_JAIL) console.log('WARNING: --dangerously-skip-jail is ON. The AI can read, write and run commands anywhere on this machine.');

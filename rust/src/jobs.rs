@@ -102,9 +102,11 @@ pub fn build_shell_command(
 
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", command]);
-        c
+        use std::os::windows::process::CommandExt;
+        let mut sc = std::process::Command::new("cmd");
+        sc.creation_flags(0x08000000);
+        sc.raw_arg(format!("/d /s /c \"{command}\""));
+        Command::from(sc)
     };
 
     #[cfg(not(target_os = "windows"))]

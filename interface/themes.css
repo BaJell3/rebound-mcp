@@ -32,16 +32,35 @@
 
 /* 3. Unity Editor */
 [data-theme="unity-editor"] {
-  --fond: #282828; --texte: #d2d2d2; --doux: #9a9a9a; --police: Inter, 'Segoe UI', system-ui, sans-serif; --taille: 13px;
+  --fond: #282828; --texte: #e0e0e0; --doux: #b0b0b0; --police: Inter, 'Segoe UI', system-ui, sans-serif; --taille: 13px;
   --carte-fond: #383838; --carte-bord: #222; --carte-rayon: 3px; --carte-marge: 0 14px 14px;
-  --h2-marge: 0 -14px 12px; --h2-pad: 6px 12px; --h2-fond: linear-gradient(180deg, #424242, #3a3a3a); --h2-bord: 1px solid #262626; --titre-couleur: #e4e4e4;
-  --champ-fond: #2a2a2a; --champ-bord: #1e1e1e; --champ-rayon: 3px; --champ-focus: #3a72b0;
-  --btn-fond: linear-gradient(180deg, #5c5c5c, #4e4e4e); --btn-bord: #242424; --btn-rayon: 3px; --btn-survol-bord: #6c6c6c;
-  --pri-fond: linear-gradient(180deg, #4380c4, #3568a3); --pri-bord: #1e3b5c; --pri-texte: #fff;
-  --off: #8e8e8e; --ok: #48b865; --attente: #e09a2b; --erreur: #d94a4a;
+  --h2-marge: 0 -14px 12px; --h2-pad: 6px 12px; --h2-fond: linear-gradient(180deg, #444, #3a3a3a); --h2-bord: 1px solid #262626; --titre-couleur: #ededed;
+  --champ-fond: #2a2a2a; --champ-bord: #1b1b1b; --champ-rayon: 3px; --champ-focus: #4f92d9;
+  --btn-fond: linear-gradient(180deg, #5e5e5e, #4e4e4e); --btn-bord: #202020; --btn-rayon: 3px; --btn-survol-bord: #7c7c7c;
+  --pri-fond: linear-gradient(180deg, #4a89cf, #3568a3); --pri-bord: #1e3b5c; --pri-texte: #fff;
+  --off: #9c9c9c; --ok: #4ec970; --attente: #eaa432; --erreur: #eb5b5b;
   --pastille-taille: 11px;
 }
 [data-theme="unity-editor"] h1 { font-size: 20px; }
+[data-theme="unity-editor"] .carte, [data-theme="unity-editor"] .instance-card, [data-theme="unity-editor"] .perm-card {
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.05), 0 1px 4px rgba(0,0,0,.35);
+}
+[data-theme="unity-editor"] details.groupe-reglages > summary {
+  margin: 0 -14px 10px;
+  padding: 6px 12px;
+  background: var(--h2-fond);
+  border-bottom: var(--h2-bord);
+}
+[data-theme="unity-editor"] details.groupe-reglages > summary h2 {
+  margin: 0;
+  padding: 0;
+  background: none;
+  border: 0;
+}
+[data-theme="unity-editor"] details.groupe-reglages:not([open]) > summary {
+  margin-bottom: -14px;
+  border-bottom: 0;
+}
 
 /* 4. Serendale Dark Gradient */
 [data-theme="serendale"] {
@@ -54,6 +73,7 @@
   --off: #6b7280; --ok: #34d399; --attente: #fbbf24; --erreur: #f87171; --pastille-ombre: 0 0 12px currentColor;
 }
 [data-theme="serendale"] button.principal { border: 1.5px solid transparent; }
+[data-theme="serendale"] .seg-group button { border-radius: 0; }
 [data-theme="serendale"] .deco i:nth-child(1) { display: block; bottom: 6%; left: 4%; width: 34px; height: 34px; border-radius: 50%; background: radial-gradient(circle at 30% 30%, #c084fc, #581c87); box-shadow: 0 0 28px rgba(168,85,247,.5); }
 [data-theme="serendale"] .deco i:nth-child(2) { display: block; bottom: 14%; right: 6%; width: 20px; height: 20px; border-radius: 50%; background: radial-gradient(circle at 30% 30%, #e879f9, #6b21a8); box-shadow: 0 0 22px rgba(217,70,239,.45); }
 [data-theme="serendale"] .deco i:nth-child(3) { display: block; bottom: -140px; left: 50%; transform: translateX(-50%); width: 780px; height: 260px; border-radius: 50%; background: radial-gradient(circle, rgba(91,75,255,.25), transparent 70%); }
@@ -71,12 +91,28 @@
 /* 6. BankDash (light) */
 [data-theme="bankdash"] {
   color-scheme: light;
-  --fond: #f5f7fa; --texte: #343c6a; --doux: #718ebf; --police: Inter, 'Segoe UI', system-ui, sans-serif;
-  --carte-fond: #fff; --carte-bord: #e6eff5; --carte-rayon: 20px; --carte-ombre: 0 4px 18px rgba(52,60,106,.05); --titre-couleur: #343c6a;
-  --champ-fond: #fff; --champ-bord: #dfeaf2; --champ-rayon: 12px; --champ-focus: #2d60ff;
-  --btn-fond: #fff; --btn-bord: #dfeaf2; --btn-rayon: 12px; --btn-survol-bord: #2d60ff;
+  --fond: #f5f7fa; --texte: #232b52; --doux: #556e9c; --police: Inter, 'Segoe UI', system-ui, sans-serif;
+  --carte-fond: #fff; --carte-bord: #dce7f0; --carte-rayon: 20px; --carte-ombre: 0 4px 18px rgba(52,60,106,.06); --titre-couleur: #232b52;
+  --champ-fond: #f8fafd; --champ-bord: #cbdbe8; --champ-rayon: 12px; --champ-focus: #2d60ff;
+  --btn-fond: #fff; --btn-bord: #cbdbe8; --btn-rayon: 12px; --btn-survol-bord: #2d60ff;
   --pri-fond: #1814f3; --pri-bord: #1814f3; --pri-texte: #fff; --pri-ombre: 0 4px 14px rgba(24,20,243,.22);
-  --off: #718ebf; --ok: #0fa89c; --attente: #e0a020; --erreur: #fe5c73; --pastille-taille: 11px;
+  --off: #64748b; --ok: #0d9488; --attente: #d97706; --erreur: #e11d48; --pastille-taille: 11px;
+  --code-mot: #7c3aed; --code-texte: #047857; --code-nombre: #b45309; --code-commentaire: #64748b;
+  --modal-fond: rgba(30, 41, 59, .45); --apercu-fond: #e9eff7;
+  --rate-ms-fg: #9f1239; --rate-ms-bg: rgba(225, 29, 72, .14);
 }
 [data-theme="bankdash"] .interrupteur:checked { background: #16dbcc; border-color: #16dbcc; }
 [data-theme="bankdash"] #toast { box-shadow: 0 8px 28px rgba(52,60,106,.2); }
+[data-theme="bankdash"] .editeur,
+[data-theme="bankdash"] .terminal,
+[data-theme="bankdash"] .integrer-pre,
+[data-theme="bankdash"] .upd-notes-pre { background: #f8fafc; color: #1e293b; border-color: #dbe6f0; }
+[data-theme="bankdash"] .ed-vide { background: #f8fafc; }
+[data-theme="bankdash"] .l.plus { background: rgba(16, 185, 129, .14); }
+[data-theme="bankdash"] .l.moins { background: rgba(244, 63, 94, .12); }
+[data-theme="bankdash"] kbd { background: #edf2f7; color: #1e293b; border-color: #cbd5e1; }
+[data-theme="bankdash"] .fil-tour { background: #f1f5f9; color: #334155; }
+[data-theme="bankdash"] .agent-bulle,
+[data-theme="bankdash"] .studio-popover { background: #ffffff; color: #232b52; box-shadow: 0 8px 24px rgba(52, 60, 106, .16); }
+[data-theme="bankdash"] .ed-recherche { background: #f1f5f9; }
+[data-theme="bankdash"] .direct { background: linear-gradient(120deg, rgba(45, 96, 255, .10), rgba(22, 219, 204, .10), rgba(124, 58, 237, .08)); }

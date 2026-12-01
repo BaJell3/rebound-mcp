@@ -1,4 +1,4 @@
-# Easy MCP web UI: small local server (127.0.0.1, ephemeral port, mandatory token) + app-mode browser window.
+# rebound-mcp web UI: small local server (127.0.0.1, ephemeral port, mandatory token) + app-mode browser window.
 # Data: reglages\donnees.ps1; decisions: superviseur\logique.ps1; assets: index.html, app.js, app.css, themes.css, textes.json.
 # Exits automatically after the window closes (stops polling). Single instance: relaunching reopens the window.
 param([switch]$SansNavigateur)   # -SansNavigateur: do not open browser (tests); prints URL
@@ -10,9 +10,9 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $Pwsh = (Get-Command pwsh -ErrorAction Stop).Source
 $Bac = Join-Path $Racine 'bac-a-sable'
 $FichierServeur = Join-Path $env:LOCALAPPDATA 'easy-mcp-interface.json'
-$Delais = @{ sansFenetreSecondes = 45 }   # exit if no "Easy MCP" window exists for this long (after startup)
-$Pages = @{ '/' = 'index.html'; '/app.js' = 'app.js'; '/scene-logique.js' = 'scene-logique.js'; '/app.css' = 'app.css'; '/themes.css' = 'themes.css'; '/textes.json' = 'textes.json' }
-$Mimes = @{ '.html' = 'text/html; charset=utf-8'; '.js' = 'text/javascript; charset=utf-8'; '.css' = 'text/css; charset=utf-8'; '.json' = 'application/json; charset=utf-8' }
+$Delais = @{ sansFenetreSecondes = 45 }   # exit if no "rebound-mcp" window exists for this long (after startup)
+$Pages = @{ '/' = 'index.html'; '/app.js' = 'app.js'; '/scene-logique.js' = 'scene-logique.js'; '/app.css' = 'app.css'; '/themes.css' = 'themes.css'; '/textes.json' = 'textes.json'; '/icone.png' = 'icone.png'; '/icone.svg' = 'icone.svg' }
+$Mimes = @{ '.html' = 'text/html; charset=utf-8'; '.js' = 'text/javascript; charset=utf-8'; '.css' = 'text/css; charset=utf-8'; '.json' = 'application/json; charset=utf-8'; '.png' = 'image/png'; '.svg' = 'image/svg+xml; charset=utf-8'; '.ico' = 'image/x-icon' }
 
 function Open-Fenetre([string]$Url) {
   $edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
@@ -97,18 +97,66 @@ function Start-Parcourir([string]$Type, [string]$Depart) {
   $script = @'
 param($Dir, $Type)
 Add-Type -AssemblyName System.Windows.Forms
+[Windows.Forms.Application]::EnableVisualStyles()
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class FgHelper {
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+    [DllImport("user32.dll")] static extern IntPtr GetActiveWindow();
+    [DllImport("user32.dll")] static extern bool EnumThreadWindows(uint dwThreadId, EnumProc lpfn, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+    delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+    static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+    const uint SWP_NOMOVE = 0x0002;
+    const uint SWP_NOSIZE = 0x0001;
+    const uint SWP_SHOWWINDOW = 0x0040;
+    public static void ForceForeground(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero) return;
+        IntPtr fg = GetForegroundWindow();
+        uint curTid = GetCurrentThreadId();
+        uint dummy;
+        uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out dummy) : 0;
+        bool attached = (fgTid != 0 && fgTid != curTid) && AttachThreadInput(curTid, fgTid, true);
+        try {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            BringWindowToTop(hwnd);
+            if (!SetForegroundWindow(hwnd)) { SwitchToThisWindow(hwnd, true); SetForegroundWindow(hwnd); }
+        } finally { if (attached) AttachThreadInput(curTid, fgTid, false); }
+    }
+    public static void ForceThreadDialogsForeground(IntPtr ownerHwnd) {
+        IntPtr active = GetActiveWindow();
+        if (active != IntPtr.Zero && active != ownerHwnd) { ForceForeground(active); return; }
+        EnumThreadWindows(GetCurrentThreadId(), (h, l) => { if (h != ownerHwnd && IsWindowVisible(h)) { ForceForeground(h); return false; } return true; }, IntPtr.Zero);
+    }
+}
+"@
 $depart = [IO.File]::ReadAllText((Join-Path $Dir 'depart.txt'), [Text.UTF8Encoding]::new($false)).Trim()
 $labels = [IO.File]::ReadAllText((Join-Path $Dir 'labels.json'), [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
-$h = [Windows.Forms.Form]@{ TopMost = $true; ShowInTaskbar = $false; Opacity = 0; Width = 1; Height = 1; StartPosition = 'CenterScreen' }; $h.Show(); $h.Activate()
-if ($Type -eq 'dossier') {
-  $d = [Windows.Forms.FolderBrowserDialog]@{ Description = $labels.folderTitle; UseDescriptionForTitle = $true }
-  if ($depart -and (Test-Path -LiteralPath $depart)) { $d.SelectedPath = $depart }
-  $ok = $d.ShowDialog($h) -eq 'OK'; $r = if ($ok) { $d.SelectedPath }
-} else {
-  $d = [Windows.Forms.OpenFileDialog]@{ Filter = $labels.jsonFilter }
-  if ($depart -and (Test-Path -LiteralPath $depart)) { $d.InitialDirectory = Split-Path $depart }
-  $ok = $d.ShowDialog($h) -eq 'OK'; $r = if ($ok) { $d.FileName }
-}
+$h = [Windows.Forms.Form]@{ TopMost = $true; ShowInTaskbar = $false; FormBorderStyle = 'None'; Opacity = 0.01; Width = 1; Height = 1; StartPosition = 'CenterScreen' }
+$h.Show(); [FgHelper]::ForceForeground($h.Handle)
+$t = [Windows.Forms.Timer]@{ Interval = 120 }; $script:ticks = 0
+$t.Add_Tick({ $script:ticks++; [FgHelper]::ForceThreadDialogsForeground($h.Handle); if ($script:ticks -ge 4) { $t.Stop() } })
+$t.Start()
+try {
+  if ($Type -eq 'dossier') {
+    $d = [Windows.Forms.FolderBrowserDialog]@{ Description = $labels.folderTitle }
+    if ($d.PSObject.Properties['UseDescriptionForTitle']) { $d.UseDescriptionForTitle = $true }
+    if ($depart -and (Test-Path -LiteralPath $depart)) { $d.SelectedPath = $depart }
+    $ok = $d.ShowDialog($h) -eq 'OK'; $r = if ($ok) { $d.SelectedPath }
+  } else {
+    $d = [Windows.Forms.OpenFileDialog]@{ Filter = $labels.jsonFilter }
+    if ($depart -and (Test-Path -LiteralPath $depart)) { $d.InitialDirectory = Split-Path $depart }
+    $ok = $d.ShowDialog($h) -eq 'OK'; $r = if ($ok) { $d.FileName }
+  }
+} finally { $t.Stop(); $t.Dispose(); $h.Dispose() }
 [IO.File]::WriteAllText((Join-Path $Dir 'resultat.txt'), [string]$r, [Text.UTF8Encoding]::new($false))
 '@
   Set-Content (Join-Path $dir 'boite.ps1') $script -Encoding utf8
@@ -312,6 +360,10 @@ function Send-Json($Ctx, [int]$Code, $Objet) { Send-Octets $Ctx $Code ([Text.Enc
 function Invoke-Requete($Ctx) {
   $req = $Ctx.Request; $chemin = $req.Url.AbsolutePath
   if ($req.Headers['Host'] -ne "127.0.0.1:$Port") { return Send-Json $Ctx 403 @{ erreur = 'host denied' } }   # block DNS rebinding / external pages targeting local port
+  if ($chemin -eq '/favicon.ico' -and $req.HttpMethod -eq 'GET') {
+    $ico = Join-Path $Racine 'rust\icone.ico'
+    if (Test-Path -LiteralPath $ico) { return Send-Octets $Ctx 200 ([IO.File]::ReadAllBytes($ico)) 'image/x-icon' }
+  }
   if ($Pages.ContainsKey($chemin) -and $req.HttpMethod -eq 'GET') {
     $f = Join-Path $PSScriptRoot $Pages[$chemin]
     return Send-Octets $Ctx 200 ([IO.File]::ReadAllBytes($f)) $Mimes[[IO.Path]::GetExtension($f)]
@@ -395,7 +447,7 @@ public static class FenetresEasyMcp {
   }
 }
 "@
-function Test-FenetreOuverte { [FenetresEasyMcp]::Existe('Easy MCP') }
+function Test-FenetreOuverte { ([FenetresEasyMcp]::Existe('rebound-mcp') -or [FenetresEasyMcp]::Existe('Easy MCP')) }
 try {
   :boucle while ($true) {
     $tache = $http.GetContextAsync()

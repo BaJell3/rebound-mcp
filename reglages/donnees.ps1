@@ -44,14 +44,54 @@ $Champs = @(
   @{ Fichier = 'easy'; Cle = 'tunnel'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.tunnel.label'; Type = 'choix'; Requis = $true
      Choix = [ordered]@{ funnel = 'cfg.tunnel.funnel'; cloudflare = 'cfg.tunnel.cloudflare'; none = 'cfg.tunnel.none' }
      Aide = 'cfg.tunnel.help' }
+  @{ Fichier = 'easy'; Cle = 'portFunnel'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.funnel_port.label'; Type = 'choix'; Requis = $true; Defaut = 'auto'
+     Choix = [ordered]@{ auto = 'cfg.funnel_port.auto'; '443' = 'cfg.funnel_port.443'; '8443' = 'cfg.funnel_port.8443'; '10000' = 'cfg.funnel_port.10000' }
+     Aide = 'cfg.funnel_port.help' }
+  @{ Fichier = 'easy'; Cle = 'budgetAppelMs'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.budget_ms.label'; Type = 'nombre'; Requis = $true; Min = 3000; Max = 60000; Defaut = 15000
+     Aide = 'cfg.budget_ms.help' }
+  @{ Fichier = 'easy'; Cle = 'historyMaxChanges'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.history_max.label'; Type = 'nombre'; Requis = $true; Min = 10; Max = 10000; Defaut = 1000
+     Aide = 'cfg.history_max.help' }
+  @{ Fichier = 'easy'; Cle = 'disableShell'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.disable_shell.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
+     Aide = 'cfg.disable_shell.help' }
+  @{ Fichier = 'easy'; Cle = 'readOnly'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.read_only.label'; Type = 'oui-non'; Requis = $true; Defaut = $false
+     Aide = 'cfg.read_only.help' }
+  @{ Fichier = 'easy'; Cle = 'trustMode'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.trust_mode.label'; Type = 'choix'; Requis = $true; Defaut = 'standard'
+     Choix = [ordered]@{ standard = 'cfg.trust_mode.standard'; undoable = 'cfg.trust_mode.undoable'; full = 'cfg.trust_mode.full' }
+     Aide = 'cfg.trust_mode.help' }
+  @{ Fichier = 'easy'; Cle = 'allowOauth'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.allow_oauth.label'; Type = 'oui-non'; Requis = $true; Defaut = $false
+     Aide = 'cfg.allow_oauth.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.autoDiscoverSkills'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.auto_skills.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
+     Aide = 'cfg.auto_skills.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.blockUnsafeGit'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.unsafe_git.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
+     Aide = 'cfg.unsafe_git.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.skillDirs'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.skill_dirs.label'; Type = 'liste'; Requis = $false
+     Aide = 'cfg.skill_dirs.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.blockedPaths'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.blocked_paths.label'; Type = 'liste'; Requis = $false
+     Aide = 'cfg.blocked_paths.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.readOnlyFiles'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.readonly_files.label'; Type = 'liste'; Requis = $false
+     Aide = 'cfg.readonly_files.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.warnOnRead'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.warn_on_read.label'; Type = 'liste'; Requis = $false
+     Aide = 'cfg.warn_on_read.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.blockedCommands'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.blocked_commands.label'; Type = 'liste'; Requis = $false
+     Aide = 'cfg.blocked_commands.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.preToolHook'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.pre_hook.label'; Type = 'texte'; Requis = $false
+     Aide = 'cfg.pre_hook.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.instructionsFile'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.instructions_file.label'; Type = 'fichier'; Requis = $false
+     Aide = 'cfg.instructions_file.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.extraInstructions'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.extra_instructions.label'; Type = 'texte-long'; Requis = $false
+     Aide = 'cfg.extra_instructions.help' }
   @{ Fichier = 'bac'; Cle = 'superviseur.extinctionAuto'; Groupe = 'cfg.group.auto'; Libelle = 'cfg.auto_off.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
      Aide = 'cfg.auto_off.help' }
   @{ Fichier = 'bac'; Cle = 'superviseur.delaiMinutes'; Groupe = 'cfg.group.auto'; Libelle = 'cfg.idle_min.label'; Type = 'nombre'; Requis = $true; Min = 2; Max = 240; Defaut = 15
      Aide = 'cfg.idle_min.help' }
   @{ Fichier = 'bac'; Cle = 'superviseur.demarrageWindows'; Groupe = 'cfg.group.auto'; Libelle = 'cfg.win_startup.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
      Aide = 'cfg.win_startup.help' }
+  @{ Fichier = 'easy'; Cle = 'ui.trayIcon'; Groupe = 'cfg.group.auto'; Libelle = 'cfg.tray_icon.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
+     Aide = 'cfg.tray_icon.help' }
   @{ Fichier = 'bac'; Cle = 'dossierTravail'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.work_dir.label'; Type = 'dossier'; Requis = $true
      Aide = 'cfg.work_dir.help' }
+  @{ Fichier = 'bac'; Cle = 'outils'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.tools_dir.label'; Type = 'dossier'; Requis = $false
+     Aide = 'cfg.tools_dir.help' }
   @{ Fichier = 'bac'; Cle = 'drive.distant'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.rclone_remote.label'; Type = 'texte'; Requis = $false
      Motif = '^[\w.-]+:[^\s]*$'; Aide = 'cfg.rclone_remote.help' }
   @{ Fichier = 'bac'; Cle = 'drive.sauvegardes'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.backups_dir.label'; Type = 'dossier'; Requis = $true
@@ -66,6 +106,12 @@ $Champs = @(
      Aide = 'cfg.port.help' }
   @{ Fichier = 'bac'; Cle = 'image'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.image.label'; Type = 'texte'; Requis = $true; Motif = '^[\w./:-]+$'
      Aide = 'cfg.image.help' }
+  @{ Fichier = 'bac'; Cle = 'conteneurTravail'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.work_container.label'; Type = 'texte'; Requis = $true; Defaut = 'bas-travail'; Motif = '^[a-zA-Z0-9][a-zA-Z0-9_.-]*$'
+     Aide = 'cfg.work_container.help' }
+  @{ Fichier = 'bac'; Cle = 'conteneurGarde'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.guard_container.label'; Type = 'texte'; Requis = $true; Defaut = 'bas-garde'; Motif = '^[a-zA-Z0-9][a-zA-Z0-9_.-]*$'
+     Aide = 'cfg.guard_container.help' }
+  @{ Fichier = 'bac'; Cle = 'volumeCaches'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.caches_volume.label'; Type = 'texte'; Requis = $true; Defaut = 'bas-caches'; Motif = '^[a-zA-Z0-9][a-zA-Z0-9_.-]*$'
+     Aide = 'cfg.caches_volume.help' }
 )
 
 function Read-ReglagesFichier([string]$Cle) {
@@ -104,6 +150,9 @@ function Get-Reglages {
         }
       }
       $r["$($c.Fichier):$($c.Cle)"] = if ($map.Count) { ($map | ConvertTo-Json -Compress) } else { '{}' }
+    } elseif ($c.Type -eq 'liste') {
+      $items = @($v | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+      $r["$($c.Fichier):$($c.Cle)"] = $items -join ', '
     } else {
       $r["$($c.Fichier):$($c.Cle)"] = if ($null -eq $v) { '' } else { [string]$v }
     }
@@ -117,8 +166,9 @@ function Test-Champ($Champ, [string]$Texte) {
   $lib = Get-Texte $Champ.Libelle
   $aideVars = if ($Champ.AideVars) { $Champ.AideVars } else { @{} }
   $aide = Get-Texte $Champ.Aide $aideVars
-  if (-not $t) { if ($Champ.Requis) { return @{ Erreur = (Get-Texte 'err.field_required' @{ label = $lib }) } }; return @{ Valeur = '' } }
+  if (-not $t) { if ($Champ.Requis) { return @{ Erreur = (Get-Texte 'err.field_required' @{ label = $lib }) } }; if ($Champ.Type -eq 'liste') { return @{ Valeur = @() } }; return @{ Valeur = '' } }
   switch ($Champ.Type) {
+    'liste'   { $v = @($t -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
     'dossier' { $p = [Environment]::ExpandEnvironmentVariables($t); if (-not (Test-Path -LiteralPath $p -PathType Container)) { return @{ Erreur = (Get-Texte 'err.field_dir_not_found' @{ label = $lib; path = $p }) } }; $v = (Resolve-Path -LiteralPath $p).Path }
     'fichier' { $p = [Environment]::ExpandEnvironmentVariables($t); if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return @{ Erreur = (Get-Texte 'err.field_file_not_found' @{ label = $lib; path = $p }) } }; $v = (Resolve-Path -LiteralPath $p).Path.Replace('\', '/') }
     'nombre'  { $n = 0; if (-not [int]::TryParse($t, [ref]$n) -or $n -lt $Champ.Min -or $n -gt $Champ.Max) { return @{ Erreur = (Get-Texte 'err.field_int_range' @{ label = $lib; min = $Champ.Min; max = $Champ.Max }) } }; $v = $n }

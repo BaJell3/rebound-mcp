@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -13,7 +14,7 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Returns `~/.easy-mcp` on all platforms. Windows: USERPROFILE first, like Node's os.homedir()
 /// (dirs::home_dir ignores it, which made isolated test homes write into the real profile).
-pub fn easy_mcp_home() -> PathBuf {
+pub fn user_home() -> PathBuf {
     #[cfg(target_os = "windows")]
     let home = std::env::var_os("USERPROFILE")
         .filter(|v| !v.is_empty())
@@ -21,7 +22,11 @@ pub fn easy_mcp_home() -> PathBuf {
         .or_else(dirs::home_dir);
     #[cfg(not(target_os = "windows"))]
     let home = dirs::home_dir();
-    home.unwrap_or_else(|| PathBuf::from(".")).join(".easy-mcp")
+    home.unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn easy_mcp_home() -> PathBuf {
+    user_home().join(".easy-mcp")
 }
 
 /// Returns the platform-appropriate local state directory:
@@ -50,6 +55,10 @@ pub fn token_file() -> PathBuf {
 
 pub fn recent_projects_file() -> PathBuf {
     easy_mcp_home().join("recent-projects.json")
+}
+
+pub fn permanent_instances_file() -> PathBuf {
+    easy_mcp_home().join("permanent-instances.json")
 }
 
 pub fn activity_file(port: u16) -> PathBuf {
@@ -94,6 +103,55 @@ pub fn load_config() -> Map<String, Value> {
     load_json_object(&config_file())
 }
 
+static CONFIG_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub fn invalidate_config_caches() {
+    CONFIG_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+pub fn normalize_trust_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "undoable" => "undoable".to_string(),
+        "full" => "full".to_string(),
+        _ => "standard".to_string(),
+    }
+}
+
+pub fn load_trust_mode() -> String {
+    if let Ok(env_v) = std::env::var("EASY_MCP_TRUST_MODE") {
+        if !env_v.trim().is_empty() {
+            return normalize_trust_mode(&env_v);
+        }
+    }
+    load_config()
+        .get("trustMode")
+        .and_then(|v| v.as_str())
+        .map(normalize_trust_mode)
+        .unwrap_or_else(|| "standard".to_string())
+}
+
+pub fn current_trust_mode() -> String {
+    if let Ok(env_v) = std::env::var("EASY_MCP_TRUST_MODE") {
+        if !env_v.trim().is_empty() {
+            return normalize_trust_mode(&env_v);
+        }
+    }
+    type CacheEntry = (PathBuf, Option<SystemTime>, u64, String);
+    static CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
+    let cfg_path = config_file();
+    let mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+    let epoch = CONFIG_GEN.load(Ordering::SeqCst);
+    let mut guard = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+    if let Some((ref p, cached_m, cached_g, ref mode)) = *guard {
+        if *p == cfg_path && cached_m == mtime && cached_g == epoch {
+            return mode.clone();
+        }
+    }
+    let fresh = load_trust_mode();
+    *guard = Some((cfg_path, mtime, epoch, fresh.clone()));
+    fresh
+}
+
 pub fn save_config_patch(patch: Map<String, Value>) -> Result<()> {
     let path = config_file();
     if let Some(parent) = path.parent() {
@@ -105,6 +163,7 @@ pub fn save_config_patch(patch: Map<String, Value>) -> Result<()> {
     }
     let json = serde_json::to_string_pretty(&Value::Object(current))? + "\n";
     write_atomic(&path, json.as_bytes(), false)?;
+    invalidate_config_caches();
     Ok(())
 }
 
@@ -231,18 +290,137 @@ pub fn current_read_only_folders() -> Arc<HashMap<String, PathBuf>> {
     if std::env::var("EASY_MCP_LECTURE").is_ok() {
         return Arc::new(load_read_only_folders());
     }
-    type CacheEntry = (PathBuf, Option<SystemTime>, Arc<HashMap<String, PathBuf>>);
+    type CacheEntry = (PathBuf, Option<SystemTime>, u64, Arc<HashMap<String, PathBuf>>);
     static CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
     let cfg_path = config_file();
     let mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+    let epoch = CONFIG_GEN.load(Ordering::SeqCst);
     let mut guard = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
-    if let Some((ref p, cached_m, ref map)) = *guard {
-        if *p == cfg_path && cached_m == mtime {
+    if let Some((ref p, cached_m, cached_g, ref map)) = *guard {
+        if *p == cfg_path && cached_m == mtime && cached_g == epoch {
             return Arc::clone(map);
         }
     }
     let fresh = Arc::new(load_read_only_folders());
-    *guard = Some((cfg_path, mtime, Arc::clone(&fresh)));
+    *guard = Some((cfg_path, mtime, epoch, Arc::clone(&fresh)));
+    fresh
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_task_policy() -> String {
+    "ask".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectTask {
+    pub name: String,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default = "default_task_policy")]
+    pub policy: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulesConfig {
+    #[serde(default)]
+    pub blocked_paths: Vec<String>,
+    #[serde(default)]
+    pub read_only_files: Vec<String>,
+    #[serde(default)]
+    pub warn_on_read: Vec<String>,
+    #[serde(default)]
+    pub blocked_commands: Vec<String>,
+    #[serde(default = "default_true")]
+    pub block_unsafe_git: bool,
+    #[serde(default = "default_true")]
+    pub auto_discover_skills: bool,
+    #[serde(default)]
+    pub skill_dirs: Vec<String>,
+    #[serde(default)]
+    pub extra_instructions: String,
+    #[serde(default)]
+    pub instructions_file: String,
+    #[serde(default)]
+    pub pre_tool_hook: String,
+    #[serde(default)]
+    pub tasks: Vec<ProjectTask>,
+}
+
+impl Default for RulesConfig {
+    fn default() -> Self {
+        Self {
+            blocked_paths: Vec::new(),
+            read_only_files: Vec::new(),
+            warn_on_read: Vec::new(),
+            blocked_commands: Vec::new(),
+            block_unsafe_git: true,
+            auto_discover_skills: true,
+            skill_dirs: Vec::new(),
+            extra_instructions: String::new(),
+            instructions_file: String::new(),
+            pre_tool_hook: String::new(),
+            tasks: Vec::new(),
+        }
+    }
+}
+
+fn clean_rule_list(items: Vec<String>) -> Vec<String> {
+    items
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub fn load_rules() -> RulesConfig {
+    let raw_val: Option<Value> = std::env::var("EASY_MCP_RULES")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .or_else(|| load_config().get("rules").cloned());
+    let Some(val) = raw_val else {
+        return RulesConfig::default();
+    };
+    let mut cfg: RulesConfig = serde_json::from_value(val).unwrap_or_default();
+    cfg.blocked_paths = clean_rule_list(cfg.blocked_paths);
+    cfg.read_only_files = clean_rule_list(cfg.read_only_files);
+    cfg.warn_on_read = clean_rule_list(cfg.warn_on_read);
+    cfg.blocked_commands = clean_rule_list(cfg.blocked_commands);
+    cfg.skill_dirs = clean_rule_list(cfg.skill_dirs);
+    cfg.extra_instructions = cfg.extra_instructions.trim().to_string();
+    cfg.instructions_file = cfg.instructions_file.trim().to_string();
+    cfg.pre_tool_hook = cfg.pre_tool_hook.trim().to_string();
+    cfg
+}
+
+pub fn current_rules() -> Arc<RulesConfig> {
+    if std::env::var("EASY_MCP_RULES")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Arc::new(load_rules());
+    }
+    type CacheEntry = (PathBuf, Option<SystemTime>, u64, Arc<RulesConfig>);
+    static CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
+    let cfg_path = config_file();
+    let mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+    let epoch = CONFIG_GEN.load(Ordering::SeqCst);
+    let mut guard = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+    if let Some((ref p, cached_m, cached_g, ref rules)) = *guard {
+        if *p == cfg_path && cached_m == mtime && cached_g == epoch {
+            return Arc::clone(rules);
+        }
+    }
+    let fresh = Arc::new(load_rules());
+    *guard = Some((cfg_path, mtime, epoch, Arc::clone(&fresh)));
     fresh
 }
 
@@ -258,6 +436,104 @@ pub struct AdminRecord {
     pub sandbox: bool,
     #[serde(rename = "startedAt", default)]
     pub started_at: String,
+}
+
+fn default_autostart_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PermanentInstance {
+    pub id: String,
+    pub slug: String,
+    pub folder: String,
+    pub port: u16,
+    pub token: String,
+    #[serde(default = "default_autostart_true")]
+    pub autostart: bool,
+}
+
+pub fn slugify_folder(input: &str) -> String {
+    let trimmed = input.trim().trim_end_matches(['/', '\\']);
+    let leaf = trimmed
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in leaf.chars() {
+        let mapped = match ch.to_lowercase().next().unwrap_or(ch) {
+            'a'..='z' | '0'..='9' => Some(ch.to_ascii_lowercase()),
+            '\u{00e0}'..='\u{00e5}' => Some('a'),
+            '\u{00e7}' => Some('c'),
+            '\u{00e8}'..='\u{00eb}' => Some('e'),
+            '\u{00ec}'..='\u{00ef}' => Some('i'),
+            '\u{00f1}' => Some('n'),
+            '\u{00f2}'..='\u{00f6}' => Some('o'),
+            '\u{00f9}'..='\u{00fc}' => Some('u'),
+            '\u{00fd}' | '\u{00ff}' => Some('y'),
+            _ => None,
+        };
+        if let Some(c) = mapped {
+            out.push(c);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    let clean = out.trim_matches('-').to_string();
+    if clean.is_empty() || matches!(clean.as_str(), "mcp" | "sse" | "messages" | "api" | "dashboard") {
+        "project".to_string()
+    } else {
+        clean
+    }
+}
+
+pub fn unique_slug(desired: &str, existing: &[PermanentInstance]) -> String {
+    let base = slugify_folder(desired);
+    if !existing.iter().any(|i| i.slug.eq_ignore_ascii_case(&base)) {
+        return base;
+    }
+    for n in 2..=9999 {
+        let cand = format!("{base}-{n}");
+        if !existing.iter().any(|i| i.slug.eq_ignore_ascii_case(&cand)) {
+            return cand;
+        }
+    }
+    format!("{base}-{}", random_hex(3))
+}
+
+pub fn next_permanent_port(existing: &[PermanentInstance]) -> u16 {
+    for p in 9501..=10500 {
+        if p == 9511 {
+            continue;
+        }
+        if existing.iter().any(|i| i.port == p) {
+            continue;
+        }
+        if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return p;
+        }
+    }
+    9501
+}
+
+pub fn load_permanent_instances() -> Vec<PermanentInstance> {
+    let path = permanent_instances_file();
+    let Ok(txt) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<PermanentInstance>>(&txt).unwrap_or_default()
+}
+
+pub fn save_permanent_instances(list: &[PermanentInstance]) -> Result<()> {
+    let path = permanent_instances_file();
+    let bytes = serde_json::to_vec_pretty(list)?;
+    write_atomic(&path, &bytes, true)
 }
 
 /// Path for display: drops the Windows verbatim prefix (`\\?\`) that `fs::canonicalize` adds.
@@ -294,4 +570,50 @@ pub fn expand_env_vars(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugify_folder_normalizes_and_avoids_reserved() {
+        assert_eq!(slugify_folder(r"C:\projects\My Project 2026\"), "my-project-2026");
+        assert_eq!(slugify_folder("/srv/projects/Cafe\u{00e9}"), "cafee");
+        assert_eq!(slugify_folder("mcp"), "project");
+        assert_eq!(slugify_folder("///"), "project");
+    }
+
+    #[test]
+    fn unique_slug_appends_numeric_suffix_on_collision() {
+        let existing = vec![
+            PermanentInstance {
+                id: "1".into(),
+                slug: "app".into(),
+                folder: "/a/app".into(),
+                port: 9501,
+                token: "t1".into(),
+                autostart: true,
+            },
+            PermanentInstance {
+                id: "2".into(),
+                slug: "app-2".into(),
+                folder: "/b/app".into(),
+                port: 9502,
+                token: "t2".into(),
+                autostart: true,
+            },
+        ];
+        assert_eq!(unique_slug("/c/app", &existing), "app-3");
+        assert_eq!(unique_slug("/c/other", &existing), "other");
+    }
+
+    #[test]
+    fn trust_mode_normalizes_known_and_defaults_to_standard() {
+        assert_eq!(normalize_trust_mode("undoable"), "undoable");
+        assert_eq!(normalize_trust_mode("FULL"), "full");
+        assert_eq!(normalize_trust_mode("standard"), "standard");
+        assert_eq!(normalize_trust_mode("invalid"), "standard");
+        assert_eq!(normalize_trust_mode(""), "standard");
+    }
 }
