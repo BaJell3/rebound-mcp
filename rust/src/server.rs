@@ -28,8 +28,8 @@ use crate::jobs::JobManager;
 use crate::mcp::{handle_rpc, SessionHub, DEFAULT_PROTOCOL_VERSION};
 use crate::preview::start_preview_server;
 use crate::scene::{
-    choose_preview_entry, highlight_line, list_project_files, pre_render_event, read_scene_text,
-    SceneLog, TREE_MAX,
+    choose_preview_entry, list_project_files, pre_render_event, read_scene_file_window,
+    SceneLog, SCENE_FILE_DEFAULT_LIMIT, TREE_MAX,
 };
 use crate::security::{
     host_allowed, is_loopback_host, is_secret_rel_path, rel_of, resolve_read, safe_equal,
@@ -696,37 +696,30 @@ async fn handle_admin(
         }
         (Method::GET, "/api/scene-file") => {
             let rel = query.get("path").map(|s| s.as_str()).unwrap_or("").trim().to_string();
-            if rel.is_empty() || is_secret_rel_path(&rel) {
-                return Json(json!({ "ok": false, "texte": null })).into_response();
+            if rel.is_empty() {
+                return Json(json!({ "ok": false, "texte": null, "raison": "missing" })).into_response();
             }
+            if is_secret_rel_path(&rel) {
+                return Json(json!({ "ok": false, "texte": null, "raison": "secret" })).into_response();
+            }
+            let offset = query
+                .get("offset")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1)
+                .max(1);
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(SCENE_FILE_DEFAULT_LIMIT);
+            let include_raw = query.get("raw").map(|s| s == "1" || s == "true").unwrap_or(false);
             let root = state.tool_ctx.project_root.read().unwrap().clone();
             let ro_folders = state.tool_ctx.current_read_only_folders();
             let skip_jail = *state.tool_ctx.skip_jail.read().unwrap();
             let res = tokio::task::spawn_blocking(move || {
                 let Ok(abs) = resolve_read(&root, &ro_folders, &rel, skip_jail) else {
-                    return json!({ "ok": false, "texte": null });
+                    return json!({ "ok": false, "texte": null, "raison": "missing" });
                 };
-                let (txt, err) = read_scene_text(&root, &ro_folders, &abs);
-                match txt {
-                    Some(t) => {
-                        let ext = rel.rsplit('.').next().unwrap_or("");
-                        let lines: Vec<&str> = if t.is_empty() { Vec::new() } else { t.split('\n').collect() };
-                        let total = lines.len();
-                        let rendered: Vec<String> = lines
-                            .iter()
-                            .take(2500)
-                            .map(|l| highlight_line(l, ext))
-                            .collect();
-                        json!({
-                            "ok": true,
-                            "texte": t,
-                            "lignesHtml": rendered,
-                            "totalLignes": total,
-                            "existe": abs.exists(),
-                        })
-                    }
-                    None => json!({ "ok": false, "texte": null, "erreur": err }),
-                }
+                read_scene_file_window(&root, &ro_folders, &abs, offset, limit, include_raw)
             })
             .await
             .unwrap_or_else(|_| json!({ "ok": false, "texte": null }));

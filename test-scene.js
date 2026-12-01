@@ -89,6 +89,16 @@ async function call(name, args) {
   }
   const refus = await fetch(`http://127.0.0.1:${PORT}/api/scene?depuis=0`);
   ok(`api/scene refused without secret (HTTP ${refus.status})`, refus.status === 401 || refus.status === 403);
+  { // frontend syntax & multi-project Studio / status UI hooks
+    const { spawnSync } = require('child_process');
+    const chk = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'app.js')], { encoding: 'utf8' });
+    ok('interface/app.js valid JS syntax', chk.status === 0, chk.stderr);
+    const html = fs.readFileSync(path.join(__dirname, 'interface', 'index.html'), 'utf8');
+    const js = fs.readFileSync(path.join(__dirname, 'interface', 'app.js'), 'utf8');
+    ok('multi-project Studio markup present in index.html', ['studio-vue-switch', 'studio-vue-solo', 'studio-vue-multi', 'studio-multi-grid', 'studio-multi-controls'].every(id => html.includes(`id="${id}"`)));
+    ok('global/sandbox/session/update progress markup present', ['global-progress', 'sandbox-stepper', 'seance-health-pill', 'upd-progress'].every(id => html.includes(`id="${id}"`)));
+    ok('multi-project Studio & contextual cursor helpers present in app.js', ['basculerVueMulti', 'appliquerGeometrieMulti', 'sonderMultiMaintenant', 'modeCurseurPourOutil', 'majSandboxStepper'].every(fn => js.includes(`function ${fn}`)));
+  }
   srv.kill();
   console.log(res.join('\n'));
   fs.rmSync(proj, { recursive: true, force: true }); fs.rmSync(home, { recursive: true, force: true });

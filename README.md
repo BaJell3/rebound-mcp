@@ -37,7 +37,7 @@ Hardened fork of [mrkaylabs/easy-mcp](https://github.com/mrkaylabs/easy-mcp) (MI
 
 **rebound-mcp Studio & Dashboard** (`rust/src/ui.rs` / `interface/serveur.ps1`)
 - Top bar (sandbox state, active folder instances, copy MCP link, stop, theme & language selectors) and tabs: **Launch**, **Studio**, **Session**, **Settings**, and **Credits**.
-- **Studio**: live file tree (read in blue, written in green, created files slide in, deleted ones are struck out), multi-file editor with diff/code views, change markers in the scrollbar, a live terminal for commands, multi-agent cursor presence, timeline replay, and a gradient halo while agents work.
+- **Studio**: live file tree (read in blue, written in green, created files slide in, deleted ones are struck out), multi-file editor with diff/code views, change markers in the scrollbar, a live terminal for commands, contextual multi-agent cursor presence, timeline replay, and a **Multi-Project Studio** (`Solo` / `Multi`, `Ctrl+M`) with adaptive grid layouts (`Auto`, `Columns`, `Rows`) to monitor multiple active folders simultaneously.
 - **Site preview**: the project's HTML page in an isolated frame, reloaded on every write. Served by a separate local-only server (secret URL, never behind the tunnel, jailed to the folder, no `.git`, no secret files, Host header checked).
 - **In-window fullscreen** (`Esc` to leave) and a **Record** button that captures and compresses a video of the Studio.
 - Multiple project folders and multiple concurrent AI sessions (`S1`, `S2`, ...) isolated in parallel.

@@ -15,6 +15,7 @@
 <main>
   <!-- Unified single-row top bar: brand, 4 primary tabs, active project selector & link actions -->
   <header class="barre">
+    <div class="global-progress" id="global-progress" hidden aria-hidden="true"><span></span></div>
     <div class="barre-identite">
       <img class="brand-logo" src="./icone.svg" alt="" width="22" height="22">
       <h1>rebound-mcp</h1>
@@ -44,6 +45,12 @@
 
     <div class="barre-droite">
       <span class="sr-only" id="mcp-resume" data-t="ui.bar.mcp_stopped">rebound-mcp is not running.</span>
+
+      <span class="barre-statut-pill si-mcp" id="barre-tunnel-pill" hidden>
+        <span class="pill-dot" aria-hidden="true"></span>
+        <span id="barre-tunnel-txt"></span>
+      </span>
+      <span class="barre-agents-pill si-mcp" id="barre-agents-pill" hidden></span>
 
       <div class="inst-select-wrap si-mcp" id="instances-barre" hidden>
         <span class="inst-dot" id="inst-active-dot" aria-hidden="true"></span>
@@ -129,6 +136,12 @@
           <strong id="libelle" data-t="ui.state.eteint">Off</strong>
         </span>
       </summary>
+      <div class="sandbox-stepper" id="sandbox-stepper" hidden>
+        <div class="sb-step" data-sb-step="0"><span class="sb-dot"></span><span data-t="ui.sandbox.step_drive">Drive sync</span></div>
+        <div class="sb-step" data-sb-step="1"><span class="sb-dot"></span><span data-t="ui.sandbox.step_docker">Docker</span></div>
+        <div class="sb-step" data-sb-step="2"><span class="sb-dot"></span><span data-t="ui.sandbox.step_guard">Network guard</span></div>
+        <div class="sb-step" data-sb-step="3"><span class="sb-dot"></span><span data-t="ui.sandbox.step_ready">Ready</span></div>
+      </div>
       <ul class="details liste-details" id="details"></ul>
       <div class="boutons">
         <button type="button" class="danger" data-action="eteindre" data-t="ui.proj.stop_sandbox">Stop sandbox</button>
@@ -163,10 +176,31 @@
             <span class="live-texte" id="live-texte" data-t="ui.studio.status_idle">Idle</span>
             <span class="live-dots" aria-hidden="true"><i></i><i></i><i></i></span>
           </div>
+          <div class="live-queue-pill" id="live-queue-pill" hidden>
+            <span id="live-queue-txt"></span>
+            <span class="mini-progress-track"><span class="mini-progress-fill" id="live-queue-fill"></span></span>
+          </div>
+          <div class="seg-group studio-vue-switch" id="studio-vue-switch" hidden role="group" data-t-aria-label="ui.studio.multi_switch_label" aria-label="Studio view mode">
+            <button type="button" class="mini-btn seg-btn" id="studio-vue-solo" aria-pressed="true" data-t="ui.studio.view_solo">Solo</button>
+            <button type="button" class="mini-btn seg-btn" id="studio-vue-multi" aria-pressed="false">
+              <span data-t="ui.studio.view_multi">Multi</span>
+              <span class="multi-count" id="studio-multi-count">0</span>
+              <span class="multi-alert-dot" id="studio-multi-dot" hidden aria-hidden="true"></span>
+            </button>
+          </div>
           <div class="sessions-pilules" id="sessions-pilules" hidden role="group" data-t-aria-label="ui.studio.session_title" aria-label="Filter by AI session"></div>
         </div>
 
         <div class="studio-controles">
+          <div class="studio-multi-controls" id="studio-multi-controls" hidden>
+            <div class="seg-group" role="group" data-t-aria-label="ui.studio.multi_layout_label" aria-label="Grid layout">
+              <button type="button" class="mini-btn seg-btn" data-multi-layout="grid" aria-pressed="true" data-t="ui.studio.multi_layout_grid" data-t-title="ui.studio.multi_layout_grid_title" title="Smart adaptive grid">Auto</button>
+              <button type="button" class="mini-btn seg-btn" data-multi-layout="cols" aria-pressed="false" data-t="ui.studio.multi_layout_cols" data-t-title="ui.studio.multi_layout_cols_title" title="Side-by-side columns">Columns</button>
+              <button type="button" class="mini-btn seg-btn" data-multi-layout="rows" aria-pressed="false" data-t="ui.studio.multi_layout_rows" data-t-title="ui.studio.multi_layout_rows_title" title="Stacked rows">Rows</button>
+            </div>
+            <button type="button" class="btn-toggle" id="studio-multi-actifs" aria-pressed="false" data-t="ui.studio.multi_only_active" data-t-title="ui.studio.multi_only_active_title" title="Show only projects with live activity">Active</button>
+          </div>
+
           <div class="pane-toggles" role="group">
             <button type="button" class="btn-toggle" id="toggle-arbre" aria-pressed="true" data-t="ui.studio.toggle_tree" title="Ctrl+B">Files</button>
             <button type="button" class="btn-toggle" id="toggle-terminal" aria-pressed="true" data-t="ui.studio.toggle_terminal" title="Ctrl+J">Terminal</button>
@@ -233,7 +267,6 @@
       <div class="direct direct-studio si-mcp" id="mcp-direct"></div>
 
       <div class="studio-shell" id="studio-shell">
-        <div class="studio-halo" aria-hidden="true"></div>
         <div class="studio-haut" id="studio">
           <aside class="pane-arbre" id="pane-arbre">
             <div class="onglet onglet-arbre">
@@ -258,6 +291,7 @@
           <div class="cadre-editeur" id="cadre-editeur">
             <div class="ed-onglets" id="ed-onglets" role="tablist"></div>
             <div class="onglet onglet-editeur">
+              <div class="ed-progress" id="ed-progress" hidden aria-hidden="true"><span id="ed-progress-fill"></span></div>
               <div class="ed-titre-wrap">
                 <span id="ed-sess-badge" hidden></span>
                 <span class="ed-mode-badge" id="ed-badge" hidden></span>
@@ -324,6 +358,7 @@
             <div class="insp-panneau" data-insp-panneau="apercu" hidden>
               <div class="apercu-barre">
                 <span class="apercu-nom doux" id="apercu-nom" data-t="ui.studio.preview">Preview</span>
+                <span class="apercu-statut" id="apercu-statut" hidden></span>
                 <div class="mini-actions">
                   <div class="seg-group" role="group">
                     <button type="button" class="mini-btn seg-btn mini-ico" data-vp="desktop" aria-pressed="true" data-t-title="ui.studio.viewport_desktop" title="Desktop">🖥</button>
@@ -358,6 +393,7 @@
               <span class="term-dot" id="term-dot"></span>
               <span data-t="ui.studio.terminal_title">Terminal</span>
               <span class="compte-pill" id="term-compte"></span>
+              <span class="term-running-pill" id="term-running-pill" hidden></span>
             </div>
             <div class="mini-actions">
               <button type="button" class="mini-btn" id="copier-terminal" data-t="ui.studio.copy_terminal">Copy</button>
@@ -376,6 +412,9 @@
         </div>
       </div>
 
+      <!-- Multi-project live Studio grid -->
+      <div class="studio-multi-grid" id="studio-multi-grid" hidden aria-live="polite"></div>
+
       <!-- Autonomous multi-agent cursors & click ripples (living Studio) -->
       <div class="agent-curseurs" id="agent-curseurs" aria-hidden="true"></div>
       <div class="agent-ondes" id="agent-ondes" aria-hidden="true"></div>
@@ -389,6 +428,12 @@
             <button type="button" class="mini-btn" id="film-modal-fermer" aria-label="Close">✕</button>
           </div>
           <video id="film-video" controls autoplay loop playsinline></video>
+          <div class="film-progress" id="film-progress" hidden>
+            <div class="film-progress-row">
+              <span id="film-progress-txt"></span>
+            </div>
+            <div class="progress-indet"><span></span></div>
+          </div>
           <div class="film-modal-pied">
             <button type="button" class="danger" id="film-supprimer" data-t="ui.studio.modal_discard">Discard</button>
             <div class="film-modal-actions">
@@ -415,6 +460,12 @@
     </div>
 
     <div class="si-mcp seance-wrap">
+      <div class="seance-health-bar">
+        <span class="health-pill ok" id="seance-health-pill">
+          <span class="pill-dot" aria-hidden="true"></span>
+          <span id="seance-health-txt">-</span>
+        </span>
+      </div>
       <div class="kpi-grille" id="mcp-kpis">
         <div class="kpi-carte">
           <div class="kpi-top-row">
@@ -440,6 +491,10 @@
           <span class="kpi-label doux" data-t="ui.session.kpi_calls">Calls</span>
           <strong class="kpi-val" id="kpi-appels">0</strong>
           <small class="kpi-sub doux" id="kpi-erreurs"></small>
+          <div class="kpi-ratio-track" id="kpi-ratio-track" hidden>
+            <span class="kpi-ratio-ok" id="kpi-ratio-ok"></span>
+            <span class="kpi-ratio-err" id="kpi-ratio-err"></span>
+          </div>
         </div>
       </div>
 
@@ -587,6 +642,11 @@
           <button type="button" class="mini-btn" id="btn-upd-check" data-t="ui.upd.check">Check</button>
           <button type="button" class="mini-btn principal" id="btn-upd-install" hidden data-t="ui.upd.install">Install now</button>
         </div>
+      </div>
+      <div class="upd-stepper" id="upd-progress" hidden>
+        <div class="sb-step" data-upd-step="0"><span class="sb-dot"></span><span data-t="ui.upd.step_download">Download</span></div>
+        <div class="sb-step" data-upd-step="1"><span class="sb-dot"></span><span data-t="ui.upd.step_verify">SHA-256</span></div>
+        <div class="sb-step" data-upd-step="2"><span class="sb-dot"></span><span data-t="ui.upd.step_install">Install</span></div>
       </div>
       <pre class="upd-notes-pre" id="upd-notes-pre" hidden></pre>
     </details>

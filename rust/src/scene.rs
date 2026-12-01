@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -22,6 +23,10 @@ const LCS_MAX: usize = 250_000;
 const HIGHLIGHT_MAX_LINE: usize = 2_000;
 const PRE_RAW_KEEP_MAX: usize = 48 * 1024;
 const PRE_READ_MAX_LINES: usize = 1_200;
+pub const SCENE_FILE_DEFAULT_LIMIT: usize = 300;
+pub const SCENE_FILE_MAX_LIMIT: usize = 1_000;
+const SCENE_FILE_COUNT_MAX_BYTES: u64 = 25 * 1024 * 1024;
+const SCENE_FILE_RAW_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct SceneLog {
@@ -719,6 +724,136 @@ pub fn read_scene_text(
     }
 }
 
+pub fn read_scene_file_window(
+    project_root: &Path,
+    read_only_folders: &HashMap<String, PathBuf>,
+    abs: &Path,
+    offset: usize,
+    limit: usize,
+    include_raw: bool,
+) -> Value {
+    let rel = rel_of(project_root, read_only_folders, abs);
+    if is_secret_rel_path(&rel) {
+        return json!({ "ok": false, "texte": null, "raison": "secret", "existe": abs.exists() });
+    }
+    let meta = match fs::metadata(abs) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return json!({ "ok": false, "texte": null, "raison": "missing", "existe": false });
+        }
+        Err(e) => {
+            return json!({ "ok": false, "texte": null, "raison": "error", "erreur": e.to_string(), "existe": false });
+        }
+    };
+    if meta.is_dir() {
+        return json!({ "ok": false, "texte": null, "raison": "dir", "existe": true });
+    }
+    if !meta.is_file() {
+        return json!({ "ok": false, "texte": null, "raison": "binary", "taille": meta.len(), "existe": true });
+    }
+    let size = meta.len();
+    let mut file = match fs::File::open(abs) {
+        Ok(f) => f,
+        Err(e) => {
+            return json!({ "ok": false, "texte": null, "raison": "error", "erreur": e.to_string(), "existe": true });
+        }
+    };
+    let mut probe = [0u8; 8192];
+    let probe_n = match file.read(&mut probe) {
+        Ok(n) => n,
+        Err(e) => {
+            return json!({ "ok": false, "texte": null, "raison": "error", "erreur": e.to_string(), "existe": true });
+        }
+    };
+    if probe[..probe_n].contains(&0) {
+        return json!({ "ok": false, "texte": null, "raison": "binary", "taille": size, "existe": true });
+    }
+    if let Err(e) = file.seek(SeekFrom::Start(0)) {
+        return json!({ "ok": false, "texte": null, "raison": "error", "erreur": e.to_string(), "existe": true });
+    }
+
+    let start_line = offset.max(1);
+    let capped_limit = limit.clamp(1, SCENE_FILE_MAX_LIMIT);
+    let end_line = start_line.saturating_add(capped_limit).saturating_sub(1);
+    let count_all = size <= SCENE_FILE_COUNT_MAX_BYTES;
+    let ext = rel.rsplit('.').next().unwrap_or("");
+
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::with_capacity(256);
+    let mut rendered: Vec<String> = Vec::with_capacity(capped_limit.min(512));
+    let mut line_no: usize = 0;
+    let mut has_more = false;
+
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                line_no += 1;
+                if line_no >= start_line && line_no <= end_line {
+                    if buf.ends_with(b"\n") {
+                        buf.pop();
+                    }
+                    if buf.ends_with(b"\r") {
+                        buf.pop();
+                    }
+                    let line_str = String::from_utf8_lossy(&buf);
+                    rendered.push(highlight_line(&line_str, ext));
+                } else if line_no > end_line {
+                    has_more = true;
+                    if !count_all {
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                return json!({ "ok": false, "texte": null, "raison": "error", "erreur": e.to_string(), "existe": true });
+            }
+        }
+    }
+
+    let total_lines: Option<usize> = if count_all {
+        has_more = end_line < line_no;
+        Some(line_no)
+    } else if has_more {
+        None
+    } else {
+        Some(line_no)
+    };
+    let actual_fin = if rendered.is_empty() {
+        start_line.saturating_sub(1)
+    } else {
+        start_line + rendered.len() - 1
+    };
+    let has_prev = start_line > 1;
+
+    let texte: Option<String> = if (include_raw && size <= SCENE_FILE_RAW_MAX_BYTES)
+        || (!include_raw && start_line == 1 && !has_more && size <= PRE_RAW_KEEP_MAX as u64)
+    {
+        fs::read(abs)
+            .ok()
+            .filter(|b| !b.contains(&0))
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    } else {
+        None
+    };
+
+    let mut out = Map::new();
+    out.insert("ok".into(), json!(true));
+    out.insert("lignesHtml".into(), json!(rendered));
+    out.insert("debut".into(), json!(start_line));
+    out.insert("fin".into(), json!(actual_fin));
+    out.insert("totalLignes".into(), json!(total_lines));
+    out.insert("hasPrev".into(), json!(has_prev));
+    out.insert("hasMore".into(), json!(has_more));
+    out.insert("taille".into(), json!(size));
+    out.insert("existe".into(), json!(true));
+    if let Some(t) = texte {
+        out.insert("texte".into(), json!(t));
+    }
+    Value::Object(out)
+}
+
 /// Lists project files honoring `.gitignore`, skipping `.git` and `node_modules`, with a time budget.
 pub fn list_project_files(root: &Path, budget: Duration) -> (Vec<PathBuf>, bool) {
     let deadline = Instant::now() + budget;
@@ -793,5 +928,60 @@ mod tests {
         assert_eq!(choose_preview_entry(&list), "b.html");
         let list2: Vec<String> = vec!["a/z.html".into(), "a/index.html".into()];
         assert_eq!(choose_preview_entry(&list2), "a/index.html");
+    }
+
+    #[test]
+    fn read_scene_file_window_chunks_large_and_classifies_reasons() {
+        let dir = std::env::temp_dir().join(format!("rebound-scene-win-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let ro = HashMap::new();
+
+        // Large text file (> SCENE_TEXT_MAX = 200 KiB)
+        let big = dir.join("big.js");
+        let content: String = (1..=3500)
+            .map(|i| format!("const line_{i} = \"{}\";", "x".repeat(70)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(content.len() as u64 > SCENE_TEXT_MAX);
+        fs::write(&big, &content).unwrap();
+
+        let w1 = read_scene_file_window(&dir, &ro, &big, 1, 200, false);
+        assert_eq!(w1["ok"], true);
+        assert_eq!(w1["debut"], 1);
+        assert_eq!(w1["fin"], 200);
+        assert_eq!(w1["totalLignes"], 3500);
+        assert_eq!(w1["hasPrev"], false);
+        assert_eq!(w1["hasMore"], true);
+        assert_eq!(w1["lignesHtml"].as_array().unwrap().len(), 200);
+        assert!(w1.get("texte").is_none());
+
+        let w2 = read_scene_file_window(&dir, &ro, &big, 3401, 200, false);
+        assert_eq!(w2["ok"], true);
+        assert_eq!(w2["debut"], 3401);
+        assert_eq!(w2["fin"], 3500);
+        assert_eq!(w2["hasPrev"], true);
+        assert_eq!(w2["hasMore"], false);
+        assert_eq!(w2["lignesHtml"].as_array().unwrap().len(), 100);
+
+        // Binary file
+        let bin = dir.join("img.bin");
+        fs::write(&bin, [0x89u8, 0x50, 0x4e, 0x47, 0x00, 0x01]).unwrap();
+        let wb = read_scene_file_window(&dir, &ro, &bin, 1, 100, false);
+        assert_eq!(wb["ok"], false);
+        assert_eq!(wb["raison"], "binary");
+
+        // Secret file
+        let sec = dir.join(".env");
+        fs::write(&sec, "SECRET=123\n").unwrap();
+        let ws = read_scene_file_window(&dir, &ro, &sec, 1, 100, false);
+        assert_eq!(ws["ok"], false);
+        assert_eq!(ws["raison"], "secret");
+
+        // Directory
+        let wd = read_scene_file_window(&dir, &ro, &dir, 1, 100, false);
+        assert_eq!(wd["ok"], false);
+        assert_eq!(wd["raison"], "dir");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

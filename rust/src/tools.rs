@@ -511,6 +511,14 @@ fn record_scene_call(
         ev.insert("outil".into(), json!(name));
         ev.insert("chemin".into(), json!(shown));
         ev.insert("ok".into(), json!(ok));
+        if name == "read_file" {
+            if let Some(off) = args.get("offset").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+                ev.insert("debut".into(), json!(off));
+                if let Some(lim) = args.get("limit").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+                    ev.insert("fin".into(), json!(off.saturating_add(lim).saturating_sub(1)));
+                }
+            }
+        }
         if include_content {
             if let Some(abs) = &resolved {
                 let (txt, _) = read_scene_text(&root, &ctx.current_read_only_folders(), abs);

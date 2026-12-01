@@ -74,7 +74,7 @@ enum Commands {
         /// Do not open any window; print the local API URL instead
         #[arg(long)]
         no_browser: bool,
-        /// Use legacy browser web UI instead of native Slint window
+        /// Use legacy browser web UI instead of native WebView2 window
         #[arg(long)]
         web: bool,
     },
@@ -117,7 +117,7 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
-    // Native Slint window runs on the main OS thread (winit requirement), backed by Tokio in background.
+    // Native WebView2 window runs on the main OS thread (tao requirement), backed by Tokio in background.
     let run_native = match &cli.command {
         None => true,
         Some(Commands::Ui { no_browser, web }) => !*no_browser && !*web,

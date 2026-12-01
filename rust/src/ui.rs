@@ -1386,7 +1386,16 @@ async fn handle_ui_scene_file(state: &UiState, query: &HashMap<String, String>) 
     }
     let encoded = percent_encoding::utf8_percent_encode(path_q, percent_encoding::NON_ALPHANUMERIC)
         .to_string();
-    let url = format!("http://127.0.0.1:{}/api/scene-file?path={encoded}", inst.port);
+    let mut url = format!("http://127.0.0.1:{}/api/scene-file?path={encoded}", inst.port);
+    if let Some(off) = query.get("offset").and_then(|s| s.parse::<usize>().ok()) {
+        url.push_str(&format!("&offset={off}"));
+    }
+    if let Some(lim) = query.get("limit").and_then(|s| s.parse::<usize>().ok()) {
+        url.push_str(&format!("&limit={lim}"));
+    }
+    if query.get("raw").map(|s| s == "1" || s == "true").unwrap_or(false) {
+        url.push_str("&raw=1");
+    }
     match state
         .http_client
         .get(&url)

@@ -11,11 +11,11 @@ All notable changes to this project are documented in this file.
 - Rules & Skills engine (`blockedPaths`, `readOnlyFiles`, `warnOnRead`, `blockedCommands`, `blockUnsafeGit`, `preToolHook`, and auto-discovered `/skill` commands) configurable directly in Settings.
 - Host project tasks (`list_tasks`, `run_task`) and interactive access requests (`request_access`, `check_access_request`) with an inline Approve/Deny banner in the window.
 - Unlimited permanent project folders with automatic path-based Tailscale Funnel routing and background route repair.
-- Overhauled live Studio animations: color-coded multi-agent cursors with kinetic tilt, comet trails, Bezier jump arcs, double click ripples, active typing spotlight, and GPU-composited halo.
+- Overhauled live Studio animations: color-coded multi-agent cursors with contextual tool shapes, active typing spotlight, and clean pane focus, plus a Multi-Project Studio grid (`Solo` / `Multi`, `Ctrl+M`) with adaptive layouts (`Auto`, `Columns`, `Rows`), live per-project tiles, inline access approvals, and global/zone progress indicators.
 
 **Technical**:
 - Added `rust/src/native_ui.rs` (`tao` + `wry` WebView2 with persistent geometry and tray unload), `rust/src/updater.rs` (SHA-256 verified release self-updater), `rust/src/skills.rs` (skill discovery and MCP prompts), and `AccessStore` / host tasks in `rust/src/tools.rs`, `rust/src/server.rs`, and `server.js`.
-- Ported Studio line diffing, windowing, syntax highlighting (with a 2000-char guard for minified lines), and preview entry detection to Rust (`rust/src/scene.rs`, `/api/scene?pre=1`, `/api/scene-file`) with bounded text memory budgets and debounced async `scene.json` saves.
+- Ported Studio line diffing, windowing, syntax highlighting (with a 2000-char guard for minified lines), and preview entry detection to Rust (`rust/src/scene.rs`, `/api/scene?pre=1`, `/api/scene-file`) with bounded text memory budgets and debounced async `scene.json` saves; added multi-project Studio grid (`basculerVueMulti`, `appliquerGeometrieMulti`, `sonderMultiMaintenant`), contextual cursor shapes (`modeCurseurPourOutil`), frame-rate independent typing speed, and global/sandbox/session/update progress indicators in `interface/`.
 - Replaced Windows PowerShell/CLI subprocesses in `rust/src/platform.rs` with native Win32/COM APIs (`IFileOpenDialog`, Unicode `SetClipboardData`, `GetExtendedTcpTable`, and pure-Rust `PATH` lookup).
 - Added 900 ms instance caching in `rust/src/ui.rs`, `trustMode` tool annotation support, and `batch_read` priority to eliminate repeated client confirmation prompts.
 
