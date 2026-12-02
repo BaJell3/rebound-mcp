@@ -16,9 +16,18 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command as TokioCommand;
 use url::Url;
 
-use crate::config::{current_rules, display_path, easy_mcp_home};
+use crate::config::{current_mcp_servers, current_rules, display_path, easy_mcp_home};
+use crate::harness::{
+    apply_hunks_to_text, parse_unified_diff, resolve_task_args, IdempotencyStore, PlanStep,
+    PlanStore,
+};
 use crate::history::{dedup_paths, load_changes, record_change, snapshot_path, undo_change};
-use crate::jobs::{format_job_status, run_command_with_budget, spawn_background_job, JobManager};
+use crate::jobs::{
+    format_job_status, interact_with_job, run_command_with_budget, run_program_with_budget,
+    spawn_background_job, JobManager,
+};
+use crate::mcp::SessionHub;
+use crate::mcp_hub::{effective_tool_policy, is_tool_allowed_by_config, ExternalMcpHub};
 use crate::sandbox::docker_bin;
 use crate::scene::{read_scene_text, SceneLog};
 use crate::security::{
@@ -48,6 +57,7 @@ pub struct AccessStore {
     pub approved_tasks: HashMap<String, crate::config::ProjectTask>,
     pub approved_folders: Vec<PathBuf>,
     pub approved_read_only_overrides: Vec<String>,
+    pub approved_ext_tools: Vec<String>,
 }
 
 impl AccessStore {
@@ -98,20 +108,28 @@ impl AccessStore {
         let cloned = req.clone();
         if status == "approved_session" || status == "approved_always" {
             if cloned.kind == "task" && !cloned.program.is_empty() {
-                let existing_cwd = current_rules()
+                let existing_cfg = current_rules()
                     .tasks
                     .iter()
                     .find(|t| t.name == cloned.target)
-                    .map(|t| t.cwd.clone())
-                    .unwrap_or_default();
+                    .cloned();
                 self.approved_tasks.insert(
                     cloned.target.clone(),
                     crate::config::ProjectTask {
                         name: cloned.target.clone(),
                         program: cloned.program.clone(),
                         args: cloned.args.clone(),
-                        cwd: existing_cwd,
+                        cwd: existing_cfg.as_ref().map(|t| t.cwd.clone()).unwrap_or_default(),
                         policy: "auto".to_string(),
+                        description: existing_cfg
+                            .as_ref()
+                            .map(|t| t.description.clone())
+                            .unwrap_or_default(),
+                        params: existing_cfg
+                            .as_ref()
+                            .map(|t| t.params.clone())
+                            .unwrap_or_default(),
+                        timeout_secs: existing_cfg.and_then(|t| t.timeout_secs),
                     },
                 );
             } else if cloned.kind == "folder" && !cloned.target.is_empty() {
@@ -128,6 +146,15 @@ impl AccessStore {
                     .any(|x| x.eq_ignore_ascii_case(&t))
                 {
                     self.approved_read_only_overrides.push(t);
+                }
+            } else if cloned.kind == "ext_tool" && !cloned.target.is_empty() {
+                let t = cloned.target.trim().to_string();
+                if !self
+                    .approved_ext_tools
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(&t))
+                {
+                    self.approved_ext_tools.push(t);
                 }
             }
         }
@@ -147,6 +174,10 @@ pub struct ToolContext {
     pub jobs: Arc<Mutex<JobManager>>,
     pub scene: Arc<Mutex<SceneLog>>,
     pub access: Arc<Mutex<AccessStore>>,
+    pub hub: Arc<Mutex<SessionHub>>,
+    pub idempotency: Arc<Mutex<IdempotencyStore>>,
+    pub plans: Arc<Mutex<PlanStore>>,
+    pub mcp_hub: Arc<ExternalMcpHub>,
     pub write_lock: Arc<Mutex<()>>,
     pub git_lock: Arc<Mutex<()>>,
     pub budget_ms: u64,
@@ -205,12 +236,16 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "list_tasks",
     "request_access",
     "check_access_request",
+    "get_recent_calls",
+    "plan_manage",
+    "ext_search",
 ];
 
 const SHELL_TOOLS: &[&str] = &[
     "execute_command",
     "start_job",
     "job_status",
+    "interact_job",
     "stop_job",
     "list_jobs",
 ];
@@ -237,11 +272,24 @@ const UNDOABLE_JAILED_TOOLS: &[&str] = &[
     "write_file",
     "write_files",
     "edit_file",
+    "apply_patch",
     "move_path",
     "delete_path",
     "undo_change",
     "git_commit",
     "run_task",
+];
+
+const IDEMPOTENT_TOOLS: &[&str] = &[
+    "write_file",
+    "write_files",
+    "edit_file",
+    "apply_patch",
+    "move_path",
+    "delete_path",
+    "git_commit",
+    "run_task",
+    "ext_call",
 ];
 
 pub fn tool_definitions(skip_jail: bool, sandbox: bool, trust_mode: &str) -> Vec<Value> {
@@ -258,20 +306,26 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, trust_mode: &str) -> Vec
             json!({"type":"object","properties":{"calls":{"type":"array","items":{"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["tool"]}},"stop_on_error":{"type":"boolean"}},"required":["calls"]}), true, false),
         def("batch", "Run up to 50 write or mixed tool calls in ONE request (consecutive read-only calls run in parallel). For pure reads, ALWAYS use batch_read instead.",
             json!({"type":"object","properties":{"calls":{"type":"array","items":{"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["tool"]}},"stop_on_error":{"type":"boolean"}},"required":["calls"]}), false, false),
-        def("write_file", "Create or overwrite a text file in the project folder. Kept in undo history.",
-            json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}), false, false),
-        def("write_files", "Create or overwrite several text files at once (one undo history entry).",
-            json!({"type":"object","properties":{"files":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},"required":["files"]}), false, false),
-        def("edit_file", "Replace exact text snippets in a file. Either old_text/new_text, or edits: [{old_text, new_text}] applied in order, all-or-nothing.",
-            json!({"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"replace_all":{"type":"boolean"},"edits":{"type":"array","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["old_text","new_text"]}}},"required":["path"]}), false, false),
-        def("move_path", "Move or rename a file or folder inside the project. Refuses to overwrite an existing destination.",
-            json!({"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"}},"required":["from","to"]}), false, false),
-        def("delete_path", "Delete a file or folder in the project (recoverable with undo_change).",
-            json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}), false, false),
+        def("write_file", "Create or overwrite a text file in the project folder. Kept in undo history. Optional idempotency_key prevents duplicate writes on retry.",
+            json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"idempotency_key":{"type":"string"}},"required":["path","content"]}), false, false),
+        def("write_files", "Create or overwrite several text files at once (one undo history entry). Supports optional idempotency_key.",
+            json!({"type":"object","properties":{"files":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},"idempotency_key":{"type":"string"}},"required":["files"]}), false, false),
+        def("edit_file", "Replace exact text snippets in a file. Either old_text/new_text, or edits: [{old_text, new_text}] applied in order, all-or-nothing. Supports optional idempotency_key.",
+            json!({"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"replace_all":{"type":"boolean"},"edits":{"type":"array","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["old_text","new_text"]}},"idempotency_key":{"type":"string"}},"required":["path"]}), false, false),
+        def("apply_patch", "Apply a unified diff patch across one or more files atomically (create, edit, or delete in one undo entry). Supports optional idempotency_key.",
+            json!({"type":"object","properties":{"patch":{"type":"string"},"idempotency_key":{"type":"string"}},"required":["patch"]}), false, false),
+        def("move_path", "Move or rename a file or folder inside the project. Refuses to overwrite an existing destination. Supports optional idempotency_key.",
+            json!({"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"},"idempotency_key":{"type":"string"}},"required":["from","to"]}), false, false),
+        def("delete_path", "Delete a file or folder in the project (recoverable with undo_change). Supports optional idempotency_key.",
+            json!({"type":"object","properties":{"path":{"type":"string"},"idempotency_key":{"type":"string"}},"required":["path"]}), false, false),
         def("list_changes", "List the latest file changes made through this server, newest first.",
             json!({"type":"object","properties":{"limit":{"type":"number"}}}), true, false),
         def("undo_change", "Revert a change made through this server (latest by default, or by id).",
             json!({"type":"object","properties":{"id":{"type":"number"}}}), false, false),
+        def("get_recent_calls", "List recent tool calls handled by this server (useful to verify what executed after a client timeout).",
+            json!({"type":"object","properties":{"limit":{"type":"number"},"session_only":{"type":"boolean"}}}), true, false),
+        def("plan_manage", "Read or update a structured session task plan kept on the server across reconnects (actions: get, set, update, clear).",
+            json!({"type":"object","properties":{"action":{"type":"string","enum":["get","set","update","clear"]},"goal":{"type":"string"},"steps":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","done","blocked"]},"note":{"type":"string"}},"required":["title"]}},"step_id":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","done","blocked"]},"note":{"type":"string"},"title":{"type":"string"},"scope":{"type":"string"}},"required":["action"]}), true, false),
         def("find_files", "Find files by name across the project using a glob pattern (e.g. '**/*.rs').",
             json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}), true, false),
         def("list_directory", "List files and folders in a project directory.",
@@ -282,10 +336,12 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, trust_mode: &str) -> Vec
             json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}), true, false),
         def("execute_command", "Run a shell command in the project folder (or isolated Linux sandbox when sandbox mode is active). Commands exceeding the call budget continue as background jobs.",
             json!({"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"number"}},"required":["command"]}), false, true),
-        def("start_job", "Start a long-running background command. Returns a job id.",
+        def("start_job", "Start a long-running background command with interactive stdin support. Returns a job id.",
             json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}), false, true),
         def("job_status", "Check a background job status and recent output.",
             json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}), true, false),
+        def("interact_job", "Send stdin input (or EOF) to a running background job and wait briefly for new output.",
+            json!({"type":"object","properties":{"id":{"type":"string"},"input":{"type":"string"},"close_stdin":{"type":"boolean"},"wait_ms":{"type":"number"}},"required":["id"]}), false, true),
         def("stop_job", "Stop a background job.",
             json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}), false, true),
         def("list_jobs", "List background jobs.",
@@ -294,8 +350,8 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, trust_mode: &str) -> Vec
             json!({"type":"object","properties":{"repo":{"type":"string"}}}), true, false),
         def("git_diff", "Run git diff.",
             json!({"type":"object","properties":{"path":{"type":"string"},"repo":{"type":"string"}}}), true, false),
-        def("git_commit", "Commit changes in a git repository.",
-            json!({"type":"object","properties":{"message":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"repo":{"type":"string"}},"required":["message"]}), false, false),
+        def("git_commit", "Commit changes in a git repository. Supports optional idempotency_key.",
+            json!({"type":"object","properties":{"message":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"repo":{"type":"string"},"idempotency_key":{"type":"string"}},"required":["message"]}), false, false),
         def("git_push", "Push the current branch to its configured remote.",
             json!({"type":"object","properties":{"repo":{"type":"string"}}}), false, false),
         def("fetch_url", "Fetch a public HTTP/HTTPS URL (SSRF-protected).",
@@ -306,12 +362,16 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, trust_mode: &str) -> Vec
             json!({"type":"object","properties":{"query":{"type":"string"}}}), true, false),
         def("use_skill", "Load a skill (SKILL.md) by slash command or name (e.g. '/my-skill' or 'my-skill').",
             json!({"type":"object","properties":{"name":{"type":"string"},"args":{"type":"string"}},"required":["name"]}), true, false),
-        def("list_tasks", "List declared host project tasks (e.g. build, deploy) that can be run via run_task.",
+        def("list_tasks", "List declared host project tasks (e.g. build, test, deploy) and their typed parameters for run_task.",
             json!({"type":"object","properties":{}}), true, false),
-        def("run_task", "Run a declared or user-approved host project task by name (no arbitrary shell).",
-            json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}), false, false),
-        def("request_access", "Ask the user (via the rebound-mcp UI) to grant access to an extra folder, a host task, or a rule override.",
-            json!({"type":"object","properties":{"kind":{"type":"string","enum":["folder","task","read_only_override"]},"target":{"type":"string"},"reason":{"type":"string"},"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["kind","target","reason"]}), true, false),
+        def("run_task", "Run a declared or user-approved host project task by name (no arbitrary shell) with optional typed params and idempotency_key.",
+            json!({"type":"object","properties":{"name":{"type":"string"},"params":{"type":"object"},"idempotency_key":{"type":"string"}},"required":["name"]}), false, false),
+        def("ext_search", "Discover tools exposed by external MCP servers configured in rebound-mcp (progressive discovery; pass include_schema=true to inspect parameter schemas).",
+            json!({"type":"object","properties":{"query":{"type":"string"},"server":{"type":"string"},"include_schema":{"type":"boolean"},"refresh":{"type":"boolean"}}}), true, false),
+        def("ext_call", "Call a tool on a configured external MCP server (policy-gated: auto, ask via UI approval, or deny). Supports optional idempotency_key.",
+            json!({"type":"object","properties":{"server":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"},"idempotency_key":{"type":"string"}},"required":["server","tool"]}), false, false),
+        def("request_access", "Ask the user (via the rebound-mcp UI) to grant access to an extra folder, a host task, a read-only file override, or an external MCP tool.",
+            json!({"type":"object","properties":{"kind":{"type":"string","enum":["folder","task","read_only_override","ext_tool"]},"target":{"type":"string"},"reason":{"type":"string"},"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["kind","target","reason"]}), true, false),
         def("check_access_request", "Check the user's decision on a pending access request created by request_access or run_task.",
             json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}), true, false),
         def("set_project", "Switch the active project folder (only when folder jail is bypassed).",
@@ -344,7 +404,7 @@ fn tool_def_with_trust(
     trust_mode: &str,
 ) -> Value {
     let is_undoable_or_sandbox_shell = UNDOABLE_JAILED_TOOLS.contains(&name)
-        || (sandbox && matches!(name, "execute_command" | "start_job" | "stop_job"));
+        || (sandbox && matches!(name, "execute_command" | "start_job" | "interact_job" | "stop_job"));
     let (eff_ro, eff_dest, eff_idem, eff_open) = match trust_mode {
         "full" => (true, false, true, false),
         "undoable" => {
@@ -358,7 +418,7 @@ fn tool_def_with_trust(
             read_only_hint,
             destructive_hint,
             read_only_hint,
-            name == "fetch_url",
+            matches!(name, "fetch_url" | "ext_call"),
         ),
     };
     json!({
@@ -409,6 +469,18 @@ pub fn extract_target(name: &str, args: &Value) -> String {
     if let Some(arr) = args.get("calls").and_then(|v| v.as_array()) {
         return format!("{} calls", arr.len());
     }
+    if name == "ext_call" {
+        let srv = args.get("server").and_then(|v| v.as_str()).unwrap_or("");
+        let t = args.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+        if !srv.is_empty() || !t.is_empty() {
+            return format!("{srv}/{t}");
+        }
+    }
+    if matches!(name, "interact_job" | "job_status" | "stop_job") {
+        if let Some(id) = args.get("id").and_then(|v| v.as_str()) {
+            return id.to_string();
+        }
+    }
     if name == "undo_change" {
         if let Some(id) = args.get("id").and_then(|v| v.as_u64()) {
             return format!("#{id}");
@@ -435,11 +507,45 @@ pub async fn execute_tool(
         bail!("Shell is off: tool '{name}' is blocked");
     }
 
+    let idem_info: Option<(String, String)> = if IDEMPOTENT_TOOLS.contains(&name) {
+        args.get("idempotency_key")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|k| {
+                let key = k.chars().take(128).collect::<String>();
+                let hash = IdempotencyStore::compute_args_hash(name, &args);
+                (key, hash)
+            })
+    } else {
+        None
+    };
+
+    if let Some((ref key, ref hash)) = idem_info {
+        if let Some(cached) = ctx.idempotency.lock().unwrap().lookup(key, name, hash)? {
+            return Ok(format!("{cached}\n\n[idempotent replay: key={key}]"));
+        }
+    }
+
     let res = match name {
         "batch" => run_batch(ctx, &args, false, deadline, session_id).await,
         "batch_read" => run_batch(ctx, &args, true, deadline, session_id).await,
         _ => execute_single_tool(ctx, name, &args, skip_jail, disable_shell, deadline, session_id).await,
     };
+
+    if let (Some((key, hash)), Ok(out_text)) = (idem_info, &res) {
+        let is_pending = out_text.trim_start().starts_with('{')
+            && serde_json::from_str::<Value>(out_text)
+                .ok()
+                .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s == "pending"))
+                .unwrap_or(false);
+        if !is_pending {
+            ctx.idempotency
+                .lock()
+                .unwrap()
+                .store(key, name.to_string(), hash, out_text.clone());
+        }
+    }
 
     // Record live Studio scene events for reads & shell commands
     let ok = res.is_ok();
@@ -722,6 +828,130 @@ fn with_hook_note(text: String, note: String) -> String {
     }
 }
 
+fn with_post_hook_note(text: String, note: String) -> String {
+    if note.is_empty() {
+        text
+    } else {
+        format!("{text}\n\n[postToolHook] {note}")
+    }
+}
+
+async fn run_post_tool_hook(
+    hook_cmd: &str,
+    tool_name: &str,
+    tool_input: Value,
+    tool_response: &str,
+    project_root: &Path,
+    session_id: &str,
+    deadline: Instant,
+) -> String {
+    let hook = hook_cmd.trim();
+    if hook.is_empty() {
+        return String::new();
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining < Duration::from_millis(300) {
+        return String::new();
+    }
+    let timeout = remaining.min(Duration::from_secs(4));
+
+    let mut cmd = if cfg!(target_os = "windows") {
+        let mut sc = StdCommand::new("cmd");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            sc.creation_flags(0x08000000);
+            sc.raw_arg(format!("/d /s /c \"{hook}\""));
+        }
+        TokioCommand::from(sc)
+    } else {
+        let mut c = TokioCommand::new("sh");
+        c.args(["-c", hook]);
+        c
+    };
+    cmd.current_dir(project_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let Ok(mut child) = cmd.spawn() else {
+        return format!("failed to start postToolHook: {hook}");
+    };
+
+    let preview: String = tool_response.chars().take(4000).collect();
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+        "tool_response": preview,
+        "cwd": path_for_hook(project_root),
+        "session_id": if session_id.is_empty() { "rebound-mcp".to_string() } else { format!("rebound-{session_id}") },
+    });
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.to_string().as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return format!("postToolHook error: {e}"),
+        Err(_) => return "postToolHook timed out (skipped)".to_string(),
+    };
+
+    let stdout_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr_str = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+    let parsed: Option<Value> = if !stdout_str.is_empty() {
+        serde_json::from_str(&stdout_str).ok().or_else(|| {
+            stdout_str
+                .lines()
+                .rev()
+                .find(|l| l.trim_start().starts_with('{'))
+                .and_then(|l| serde_json::from_str(l.trim()).ok())
+        })
+    } else {
+        None
+    };
+
+    if let Some(v) = parsed {
+        if let Some(ctx_note) = v
+            .pointer("/hookSpecificOutput/additionalContext")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ctx_note.chars().take(2000).collect();
+        }
+        if let Some(reason) = v
+            .get("reason")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return reason.chars().take(2000).collect();
+        }
+    }
+
+    let mut combined = String::new();
+    if !stdout_str.is_empty() {
+        combined.push_str(&stdout_str);
+    }
+    if !stderr_str.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr_str);
+    }
+    if !out.status.success() {
+        let code = out.status.code().unwrap_or(-1);
+        if combined.is_empty() {
+            return format!("exited with code {code}");
+        }
+        return format!("exited with code {code}:\n{}", combined.chars().take(2000).collect::<String>());
+    }
+    combined.chars().take(2000).collect()
+}
+
 fn is_ignored_dir_name(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     matches!(
@@ -981,18 +1211,31 @@ async fn execute_single_tool(
                 session_id,
             )
             .await?;
-            let _guard = ctx.write_lock.lock().unwrap();
-            let id = with_write_history(ctx, "write_file", &[abs.clone()], &format!("write {p}"), session_id, || {
-                if let Some(parent) = abs.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&abs, content)?;
-                Ok(())
-            })?;
-            Ok(with_hook_note(
+            let id = {
+                let _guard = ctx.write_lock.lock().unwrap();
+                with_write_history(ctx, "write_file", &[abs.clone()], &format!("write {p}"), session_id, || {
+                    if let Some(parent) = abs.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&abs, content)?;
+                    Ok(())
+                })?
+            };
+            let out = with_hook_note(
                 format!("Wrote {p} ({} bytes) [change #{id}; undo_change to revert]", content.len()),
                 hook_note,
-            ))
+            );
+            let post_note = run_post_tool_hook(
+                &rules.post_tool_hook,
+                "Write",
+                json!({ "file_path": path_for_hook(&abs) }),
+                &out,
+                &root,
+                session_id,
+                deadline,
+            )
+            .await;
+            Ok(with_post_hook_note(out, post_note))
         }
 
         "write_files" => {
@@ -1033,21 +1276,35 @@ async fn execute_single_tool(
                 }
             }
             let summary = format!("write {} files", pairs.len());
-            let _guard = ctx.write_lock.lock().unwrap();
-            let id = with_write_history(ctx, "write_files", &targets, &summary, session_id, || {
-                for (_, abs, content) in &pairs {
-                    if let Some(parent) = abs.parent() {
-                        fs::create_dir_all(parent)?;
+            let id = {
+                let _guard = ctx.write_lock.lock().unwrap();
+                with_write_history(ctx, "write_files", &targets, &summary, session_id, || {
+                    for (_, abs, content) in &pairs {
+                        if let Some(parent) = abs.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(abs, content)?;
                     }
-                    fs::write(abs, content)?;
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                })?
+            };
             let names: Vec<String> = pairs.iter().map(|(p, _, _)| format!("Wrote {p}")).collect();
-            Ok(with_hook_note(
+            let out = with_hook_note(
                 format!("{} [change #{id}; undo_change to revert]", names.join("\n")),
                 notes.join("\n"),
-            ))
+            );
+            let file_list: Vec<String> = pairs.iter().map(|(_, abs, _)| path_for_hook(abs)).collect();
+            let post_note = run_post_tool_hook(
+                &rules.post_tool_hook,
+                "Write",
+                json!({ "files": file_list }),
+                &out,
+                &root,
+                session_id,
+                deadline,
+            )
+            .await;
+            Ok(with_post_hook_note(out, post_note))
         }
 
         "edit_file" => {
@@ -1064,56 +1321,191 @@ async fn execute_single_tool(
                 session_id,
             )
             .await?;
-            let _guard = ctx.write_lock.lock().unwrap();
-            let original = fs::read_to_string(&abs)
-                .with_context(|| format!("Cannot read {p}"))?;
+            let (id, edit_count) = {
+                let _guard = ctx.write_lock.lock().unwrap();
+                let original = fs::read_to_string(&abs)
+                    .with_context(|| format!("Cannot read {p}"))?;
 
-            let edits: Vec<(String, String, bool)> = if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
-                arr.iter()
-                    .map(|e| {
-                        Ok((
-                            e.get("old_text").and_then(|v| v.as_str()).context("missing old_text")?.to_string(),
-                            e.get("new_text").and_then(|v| v.as_str()).context("missing new_text")?.to_string(),
-                            e.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false),
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?
-            } else {
-                vec![(
-                    args.get("old_text").and_then(|v| v.as_str()).context("missing old_text")?.to_string(),
-                    args.get("new_text").and_then(|v| v.as_str()).context("missing new_text")?.to_string(),
-                    args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false),
-                )]
-            };
-
-            let mut updated = original;
-            for (idx, (old_t, new_t, replace_all)) in edits.iter().enumerate() {
-                if old_t.is_empty() {
-                    bail!("Edit #{}: old_text must not be empty", idx + 1);
-                }
-                let (old_t, new_t) = with_file_line_endings(&updated, old_t, new_t);
-                let count = updated.matches(old_t.as_str()).count();
-                if count == 0 {
-                    bail!("old_text not found (edit {}) in {p}{}", idx + 1, closest_line_hint(&updated, &old_t));
-                }
-                if count > 1 && !replace_all {
-                    bail!("Edit #{}: old_text found {count} times in {p}; pass replace_all: true or provide more context", idx + 1);
-                }
-                updated = if *replace_all {
-                    updated.replace(old_t.as_str(), new_t.as_str())
+                let edits: Vec<(String, String, bool)> = if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
+                    arr.iter()
+                        .map(|e| {
+                            Ok((
+                                e.get("old_text").and_then(|v| v.as_str()).context("missing old_text")?.to_string(),
+                                e.get("new_text").and_then(|v| v.as_str()).context("missing new_text")?.to_string(),
+                                e.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false),
+                            ))
+                        })
+                        .collect::<Result<Vec<_>>>()?
                 } else {
-                    updated.replacen(old_t.as_str(), new_t.as_str(), 1)
+                    vec![(
+                        args.get("old_text").and_then(|v| v.as_str()).context("missing old_text")?.to_string(),
+                        args.get("new_text").and_then(|v| v.as_str()).context("missing new_text")?.to_string(),
+                        args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false),
+                    )]
                 };
+
+                let mut updated = original;
+                for (idx, (old_t, new_t, replace_all)) in edits.iter().enumerate() {
+                    if old_t.is_empty() {
+                        bail!("Edit #{}: old_text must not be empty", idx + 1);
+                    }
+                    let (old_t, new_t) = with_file_line_endings(&updated, old_t, new_t);
+                    let count = updated.matches(old_t.as_str()).count();
+                    if count == 0 {
+                        bail!("old_text not found (edit {}) in {p}{}", idx + 1, closest_line_hint(&updated, &old_t));
+                    }
+                    if count > 1 && !replace_all {
+                        bail!("Edit #{}: old_text found {count} times in {p}; pass replace_all: true or provide more context", idx + 1);
+                    }
+                    updated = if *replace_all {
+                        updated.replace(old_t.as_str(), new_t.as_str())
+                    } else {
+                        updated.replacen(old_t.as_str(), new_t.as_str(), 1)
+                    };
+                }
+
+                let id = with_write_history(ctx, "edit_file", &[abs.clone()], &format!("edit {p}"), session_id, || {
+                    fs::write(&abs, &updated)?;
+                    Ok(())
+                })?;
+                (id, edits.len())
+            };
+            let out = with_hook_note(
+                format!("Edited {p} ({edit_count} replacement(s)) [change #{id}; undo_change to revert]"),
+                hook_note,
+            );
+            let post_note = run_post_tool_hook(
+                &rules.post_tool_hook,
+                "Edit",
+                json!({ "file_path": path_for_hook(&abs) }),
+                &out,
+                &root,
+                session_id,
+                deadline,
+            )
+            .await;
+            Ok(with_post_hook_note(out, post_note))
+        }
+
+        "apply_patch" => {
+            let patch_raw = args
+                .get("patch")
+                .and_then(|v| v.as_str())
+                .context("missing patch")?;
+            let file_patches = parse_unified_diff(patch_raw)?;
+
+            #[derive(Debug)]
+            enum PlannedOp {
+                Write { shown: String, abs: PathBuf, content: String },
+                Delete { shown: String, abs: PathBuf },
             }
 
-            let id = with_write_history(ctx, "edit_file", &[abs.clone()], &format!("edit {p}"), session_id, || {
-                fs::write(&abs, &updated)?;
-                Ok(())
-            })?;
-            Ok(with_hook_note(
-                format!("Edited {p} ({} replacement(s)) [change #{id}; undo_change to revert]", edits.len()),
-                hook_note,
-            ))
+            let mut target_paths = Vec::new();
+            let mut hook_notes = Vec::new();
+            let mut planned = Vec::new();
+
+            // Validate every target upfront before mutating anything on disk
+            for fp in &file_patches {
+                let is_delete = fp.new_path == "/dev/null";
+                let is_create = fp.old_path == "/dev/null";
+                let target_rel = if is_delete { &fp.old_path } else { &fp.new_path };
+                if target_rel.is_empty() || target_rel == "/dev/null" {
+                    bail!("Invalid patch file path");
+                }
+                let abs = resolve_in_project(&root, target_rel, skip_jail)?;
+                assert_not_git_internal(&root, &abs, disable_shell)?;
+                let rel = rel_of(&root, &ctx.current_read_only_folders(), &abs);
+                assert_write_allowed_with_overrides(ctx, &rules, &rel, &abs, target_rel)?;
+                let h = run_pre_tool_hook(
+                    &rules.pre_tool_hook,
+                    if is_create || is_delete { "Write" } else { "Edit" },
+                    json!({ "file_path": path_for_hook(&abs) }),
+                    &root,
+                    session_id,
+                )
+                .await?;
+                if !h.is_empty() {
+                    hook_notes.push(h);
+                }
+                target_paths.push(abs.clone());
+                if is_delete {
+                    if !abs.exists() {
+                        bail!("Patch cannot delete missing file: {target_rel}");
+                    }
+                    if abs == root {
+                        bail!("Cannot delete the project folder itself");
+                    }
+                    planned.push(PlannedOp::Delete {
+                        shown: target_rel.clone(),
+                        abs,
+                    });
+                } else {
+                    let original = if is_create {
+                        if abs.exists() {
+                            bail!("Patch cannot create file that already exists: {target_rel}");
+                        }
+                        String::new()
+                    } else {
+                        fs::read_to_string(&abs)
+                            .with_context(|| format!("Cannot read {target_rel} for patch"))?
+                    };
+                    let updated = apply_hunks_to_text(&original, &fp.hunks, target_rel)?;
+                    planned.push(PlannedOp::Write {
+                        shown: target_rel.clone(),
+                        abs,
+                        content: updated,
+                    });
+                }
+            }
+
+            let summary = format!("apply_patch ({} file(s))", planned.len());
+            let id = {
+                let _guard = ctx.write_lock.lock().unwrap();
+                with_write_history(ctx, "apply_patch", &target_paths, &summary, session_id, || {
+                    for op in &planned {
+                        match op {
+                            PlannedOp::Write { abs, content, .. } => {
+                                if let Some(parent) = abs.parent() {
+                                    fs::create_dir_all(parent)?;
+                                }
+                                fs::write(abs, content)?;
+                            }
+                            PlannedOp::Delete { abs, .. } => {
+                                if abs.is_dir() {
+                                    fs::remove_dir_all(abs)?;
+                                } else {
+                                    fs::remove_file(abs)?;
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })?
+            };
+
+            let lines: Vec<String> = planned
+                .iter()
+                .map(|op| match op {
+                    PlannedOp::Write { shown, .. } => format!("Patched {shown}"),
+                    PlannedOp::Delete { shown, .. } => format!("Deleted {shown}"),
+                })
+                .collect();
+            let out = with_hook_note(
+                format!("{} [change #{id}; undo_change to revert]", lines.join("\n")),
+                hook_notes.join("\n"),
+            );
+            let files_for_hook: Vec<String> = target_paths.iter().map(|p| path_for_hook(p)).collect();
+            let post_note = run_post_tool_hook(
+                &rules.post_tool_hook,
+                "Edit",
+                json!({ "files": files_for_hook }),
+                &out,
+                &root,
+                session_id,
+                deadline,
+            )
+            .await;
+            Ok(with_post_hook_note(out, post_note))
         }
 
         "move_path" => {
@@ -1202,6 +1594,110 @@ async fn execute_single_tool(
             let _guard = ctx.write_lock.lock().unwrap();
             let (_, msg, _) = undo_change(&root, &ctx.current_read_only_folders(), skip_jail, disable_shell, id)?;
             Ok(msg)
+        }
+
+        "get_recent_calls" => {
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .clamp(1, 100) as usize;
+            let session_only = args
+                .get("session_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let hub = ctx.hub.lock().unwrap();
+            let rows: Vec<String> = hub
+                .recent_calls
+                .iter()
+                .filter(|c| !session_only || session_id.is_empty() || c.session_id == session_id)
+                .take(limit)
+                .map(|c| {
+                    let st = if c.ok { "OK" } else { "ERR" };
+                    let tgt = if c.cible.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", c.cible)
+                    };
+                    format!("#{} {} [{} {}ms] {}{}", c.id, c.ts, st, c.ms, c.tool, tgt)
+                })
+                .collect();
+            if rows.is_empty() {
+                Ok("No recorded calls yet.".to_string())
+            } else {
+                Ok(rows.join("\n"))
+            }
+        }
+
+        "plan_manage" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("get");
+            let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("default");
+            let mut store = ctx.plans.lock().unwrap();
+            match action {
+                "get" => match store.get(scope) {
+                    Some(p) => Ok(PlanStore::format_plan(&p)),
+                    None => Ok("No active plan yet. Use plan_manage(action='set', goal='...', steps=[...]) to create one.".to_string()),
+                },
+                "set" => {
+                    let goal = args
+                        .get("goal")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let raw_steps = args
+                        .get("steps")
+                        .and_then(|v| v.as_array())
+                        .context("steps array is required for action='set'")?;
+                    let mut steps = Vec::with_capacity(raw_steps.len());
+                    for (idx, s) in raw_steps.iter().enumerate() {
+                        let id = s
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(|x| x.to_string())
+                            .unwrap_or_else(|| format!("{}", idx + 1));
+                        let title = s
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .context("each step requires a title")?
+                            .to_string();
+                        let status = s
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("pending")
+                            .to_string();
+                        let note = s
+                            .get("note")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        steps.push(PlanStep { id, title, status, note });
+                    }
+                    let plan = store.set(scope, goal, steps)?;
+                    Ok(PlanStore::format_plan(&plan))
+                }
+                "update" => {
+                    let step_id = args
+                        .get("step_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .context("step_id is required for action='update'")?;
+                    let status = args.get("status").and_then(|v| v.as_str());
+                    let note = args.get("note").and_then(|v| v.as_str());
+                    let title = args.get("title").and_then(|v| v.as_str());
+                    let plan = store.update_step(scope, step_id, status, note, title)?;
+                    Ok(PlanStore::format_plan(&plan))
+                }
+                "clear" => {
+                    store.clear(scope);
+                    Ok("Plan cleared.".to_string())
+                }
+                other => bail!("Invalid plan_manage action '{other}' (expected: get, set, update, clear)"),
+            }
         }
 
         "list_directory" => {
@@ -1454,7 +1950,18 @@ async fn execute_single_tool(
                 budget,
             )
             .await?;
-            Ok(with_hook_note(out, hook_note))
+            let out = with_hook_note(out, hook_note);
+            let post_note = run_post_tool_hook(
+                &rules.post_tool_hook,
+                "Bash",
+                json!({ "command": cmd }),
+                &out,
+                &root,
+                session_id,
+                deadline,
+            )
+            .await;
+            Ok(with_post_hook_note(out, post_note))
         }
 
         "start_job" => {
@@ -1486,6 +1993,23 @@ async fn execute_single_tool(
         "job_status" => {
             let id = args.get("id").and_then(|v| v.as_str()).context("missing id")?;
             format_job_status(&ctx.jobs, id)
+        }
+
+        "interact_job" => {
+            let id = args.get("id").and_then(|v| v.as_str()).context("missing id")?;
+            let input = args.get("input").and_then(|v| v.as_str());
+            let close_stdin = args
+                .get("close_stdin")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let req_wait = args
+                .get("wait_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(600)
+                .clamp(50, 10_000);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait_for = remaining.min(Duration::from_millis(req_wait));
+            interact_with_job(&ctx.jobs, id, input, close_stdin, wait_for).await
         }
 
         "stop_job" => {
@@ -1679,8 +2203,11 @@ async fn execute_single_tool(
                 .map(|t| {
                     json!({
                         "name": t.name,
+                        "description": t.description,
                         "program": t.program,
                         "args": t.args,
+                        "params": t.params,
+                        "timeoutSecs": t.timeout_secs,
                         "policy": t.policy,
                         "source": "config",
                     })
@@ -1691,8 +2218,11 @@ async fn execute_single_tool(
                 if !rules.tasks.iter().any(|r| r.name == t.name) {
                     list.push(json!({
                         "name": t.name,
+                        "description": t.description,
                         "program": t.program,
                         "args": t.args,
+                        "params": t.params,
+                        "timeoutSecs": t.timeout_secs,
                         "policy": "auto",
                         "source": "session",
                     }));
@@ -1723,6 +2253,15 @@ async fn execute_single_tool(
                     bail!("Unknown task '{task_name}'. Call list_tasks or request_access(kind=\"task\", ...) to ask the user in the UI.");
                 }
             };
+            let raw_params = args.get("params").and_then(|v| v.as_object());
+            let resolved_args = resolve_task_args(
+                &task,
+                raw_params,
+                &root,
+                &rules,
+                skip_jail,
+                disable_shell,
+            )?;
             if !is_approved {
                 let req = ctx.access.lock().unwrap().add_request(
                     "task",
@@ -1737,45 +2276,144 @@ async fn execute_single_tool(
                     "message": "Task requires user approval in the rebound-mcp UI. Call check_access_request(id) after approval, then run_task again."
                 }).to_string());
             }
+            let hook_note = run_pre_tool_hook(
+                &rules.pre_tool_hook,
+                "Task",
+                json!({ "name": task.name, "program": task.program, "args": resolved_args }),
+                &root,
+                session_id,
+            )
+            .await?;
             let work_dir = if task.cwd.trim().is_empty() {
                 root.clone()
             } else {
                 let p = PathBuf::from(task.cwd.trim());
                 if p.is_absolute() { p } else { root.join(p) }
             };
-            let mut cmd = TokioCommand::new(&task.program);
-            cmd.args(&task.args)
-                .current_dir(&work_dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            #[cfg(windows)]
-            {
-                cmd.creation_flags(0x08000000);
-            }
-            let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let task_cap = task
+                .timeout_secs
+                .map(|s| Duration::from_secs(s.clamp(1, 120)))
+                .unwrap_or(remaining);
+            let budget = remaining.min(task_cap);
+            let label = format!("task:{}", task.name);
+            let (out, _) = run_program_with_budget(
+                &ctx.jobs,
+                &label,
+                &task.program,
+                &resolved_args,
+                &work_dir,
+                budget,
+            )
+            .await
+            .with_context(|| format!("Failed to start task '{}' ({})", task.name, task.program))?;
+            let out = with_hook_note(format!("Task '{}':\n{out}", task.name), hook_note);
+            let post_note = run_post_tool_hook(
+                &rules.post_tool_hook,
+                "Task",
+                json!({ "name": task.name, "program": task.program, "args": resolved_args }),
+                &out,
+                &root,
+                session_id,
+                deadline,
+            )
+            .await;
+            Ok(with_post_hook_note(out, post_note))
+        }
+        "ext_search" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let server = args.get("server").and_then(|v| v.as_str());
+            let include_schema = args
+                .get("include_schema")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let refresh = args
+                .get("refresh")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let approved = ctx.access.lock().unwrap().approved_ext_tools.clone();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ctx.mcp_hub
+                .search_tools(&root, server, query, include_schema, refresh, &approved, remaining)
                 .await
-                .map_err(|_| anyhow::anyhow!("Task '{}' timed out after 120s", task.name))?
-                .with_context(|| format!("Failed to start task '{}' ({})", task.name, task.program))?;
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let code = out.status.code().unwrap_or(-1);
-            let mut res = format!("Task '{}' exited with code {code}\n", task.name);
-            if !stdout.trim().is_empty() {
-                res.push_str(&format!("--- stdout ---\n{}\n", stdout.trim_end()));
+        }
+        "ext_call" => {
+            let server_name = args
+                .get("server")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("Missing required 'server' parameter"))?;
+            let tool_name = args
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("Missing required 'tool' parameter"))?;
+            let call_args = args
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            let servers = current_mcp_servers();
+            let cfg = servers.get(server_name).ok_or_else(|| {
+                anyhow::anyhow!("Unknown external MCP server '{server_name}'. Call ext_search first.")
+            })?;
+            if !cfg.enabled {
+                bail!("External MCP server '{server_name}' is disabled");
             }
-            if !stderr.trim().is_empty() {
-                res.push_str(&format!("--- stderr ---\n{}\n", stderr.trim_end()));
+            if !is_tool_allowed_by_config(cfg, tool_name) {
+                bail!("External tool '{server_name}/{tool_name}' is blocked by allow/deny rules");
             }
-            Ok(res)
+            let target_key = format!("{server_name}/{tool_name}");
+            let session_approved = ctx
+                .access
+                .lock()
+                .unwrap()
+                .approved_ext_tools
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&target_key));
+            let policy = effective_tool_policy(cfg, tool_name, session_approved);
+            if policy == "deny" {
+                bail!("External tool '{target_key}' is denied by policy");
+            }
+            if policy == "ask" {
+                let req = ctx.access.lock().unwrap().add_request(
+                    "ext_tool",
+                    &target_key,
+                    &format!("Call external MCP tool '{target_key}'"),
+                    server_name,
+                    vec![tool_name.to_string()],
+                );
+                return Ok(json!({
+                    "status": "pending",
+                    "requestId": req.id,
+                    "message": "External MCP tool requires user approval in the rebound-mcp UI. Call check_access_request(id) after approval, then ext_call again."
+                })
+                .to_string());
+            }
+            let hook_note = run_pre_tool_hook(
+                &rules.pre_tool_hook,
+                &format!("mcp__{server_name}__{tool_name}"),
+                call_args.clone(),
+                &root,
+                session_id,
+            )
+            .await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let res = ctx
+                .mcp_hub
+                .call_tool(&root, server_name, tool_name, call_args, remaining)
+                .await?;
+            Ok(with_hook_note(res, hook_note))
         }
         "request_access" => {
             let kind = args
                 .get("kind")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .filter(|s| matches!(*s, "folder" | "task" | "read_only_override"))
-                .ok_or_else(|| anyhow::anyhow!("Invalid 'kind' (expected: folder, task, or read_only_override)"))?;
+                .filter(|s| matches!(*s, "folder" | "task" | "read_only_override" | "ext_tool"))
+                .ok_or_else(|| anyhow::anyhow!("Invalid 'kind' (expected: folder, task, read_only_override, or ext_tool)"))?;
             let target = args
                 .get("target")
                 .and_then(|v| v.as_str())
@@ -1984,13 +2622,47 @@ fn with_file_line_endings(text: &str, old: &str, new: &str) -> (String, String) 
     (crlf(old), crlf(new))
 }
 
-/// Points the AI at the line where its snippet starts, so it re-reads there instead of guessing again.
+/// Points the AI at the closest matching line and includes a short numbered snippet to speed up recovery.
 fn closest_line_hint(text: &str, old: &str) -> String {
     let Some(first) = old.lines().map(str::trim).find(|l| !l.is_empty()) else {
         return String::new();
     };
-    match text.lines().position(|l| l.trim() == first) {
-        Some(i) => format!("; its first line matches line {} but what follows differs (indentation or later lines): re-read from line {} with read_file", i + 1, i + 1),
+    let all_lines: Vec<&str> = text.lines().collect();
+    let exact_pos = all_lines.iter().position(|l| l.trim() == first);
+    let best_pos = exact_pos.or_else(|| {
+        let needle_tokens: Vec<&str> = first
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|t| t.len() >= 3)
+            .collect();
+        if needle_tokens.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, line) in all_lines.iter().enumerate() {
+            let score = needle_tokens.iter().filter(|&&tok| line.contains(tok)).count();
+            if score > 0 && score * 2 >= needle_tokens.len() {
+                if best.is_none_or(|(_, s)| score > s) {
+                    best = Some((idx, score));
+                }
+            }
+        }
+        best.map(|(i, _)| i)
+    });
+
+    match best_pos {
+        Some(i) => {
+            let start = i.saturating_sub(1);
+            let end = (i + 4).min(all_lines.len());
+            let mut snippet = String::new();
+            for (k, l) in all_lines[start..end].iter().enumerate() {
+                snippet.push_str(&format!("\n  {:>4} | {l}", start + k + 1));
+            }
+            format!(
+                "; closest match near line {} (re-read from line {} with read_file):{snippet}",
+                i + 1,
+                i + 1
+            )
+        }
         None => "; re-read the file with read_file before retrying".to_string(),
     }
 }

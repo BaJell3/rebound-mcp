@@ -305,7 +305,8 @@ pub fn server_instructions(
         "Your tool calls per response are limited: ALWAYS use batch_read for multiple read-only calls (up to 50 in parallel, zero confirmation prompts), read_files for multiple files, and search_files / find_files instead of opening files one by one.".to_string(),
         "NEVER use batch for pure reads (use batch_read instead). For writes, ALWAYS group multiple file creations with write_files, multiple edits in one file with edit_file edits[], or mixed write sequences into a single batch so the user gets at most ONE confirmation prompt per turn.".to_string(),
         format!("Every reply returns in under {budget_sec} s: an oversized batch stops and lists the calls NOT run (resend them); a longer command continues as a background job (job_status)."),
-        "If a call timed out on your side, it may still have executed: check with list_changes (files), git_status, or list_jobs before retrying it.".to_string(),
+        "If a call timed out on your side, it may still have executed: check with get_recent_calls, list_changes (files), git_status, or list_jobs before retrying, and pass idempotency_key on writes/patches/tasks/ext_call for safe retries.".to_string(),
+        "For multi-file edits use apply_patch (atomic unified diff, one undo entry); for long tasks track steps with plan_manage.".to_string(),
         "Git repository in a subfolder: use the repo parameter on git tools (get_current_project lists repositories in the folder).".to_string(),
         "Every write, move, or deletion is recorded: list_changes lists them, undo_change reverts them (tell the user after an error).".to_string(),
         "Paths outside this folder are inaccessible, except read-only lent folders read via @name/path (list_directory on \"@\" lists them).".to_string(),
@@ -386,6 +387,21 @@ pub fn server_instructions(
         }
     }
 
+    let ext_servers = crate::config::current_mcp_servers();
+    let enabled_ext: Vec<String> = ext_servers
+        .iter()
+        .filter(|(_, c)| c.enabled)
+        .map(|(k, _)| k.clone())
+        .collect();
+    if !enabled_ext.is_empty() {
+        let mut sorted = enabled_ext;
+        sorted.sort();
+        lines.push(format!(
+            "External MCP servers available via ext_search / ext_call: {}.",
+            sorted.join(", ")
+        ));
+    }
+
     let rules = crate::config::current_rules();
     if !rules.instructions_file.is_empty() {
         let expanded = crate::config::expand_env_vars(&rules.instructions_file);
@@ -453,7 +469,96 @@ pub async fn handle_rpc(
         | "notifications/cancelled"
         | "notifications/roots/list_changed" => None,
         "ping" | "logging/setLevel" => reply(json!({})),
-        "resources/list" => reply(json!({ "resources": [] })),
+        "resources/list" => reply(json!({
+            "resources": [
+                {
+                    "uri": "rebound://project/overview",
+                    "name": "Project Overview",
+                    "description": "Active project path, git repositories, declared tasks, and external MCP servers.",
+                    "mimeType": "text/plain"
+                },
+                {
+                    "uri": "rebound://session/plan",
+                    "name": "Session Plan",
+                    "description": "Current structured task plan managed via plan_manage.",
+                    "mimeType": "text/markdown"
+                },
+                {
+                    "uri": "rebound://session/recent-calls",
+                    "name": "Recent Tool Calls",
+                    "description": "Latest tool calls handled by this server.",
+                    "mimeType": "application/json"
+                },
+                {
+                    "uri": "rebound://session/changes",
+                    "name": "Recent File Changes",
+                    "description": "Latest undoable file changes recorded for this project.",
+                    "mimeType": "text/plain"
+                },
+                {
+                    "uri": "rebound://jobs/list",
+                    "name": "Background Jobs",
+                    "description": "Running and completed background shell/task jobs.",
+                    "mimeType": "application/json"
+                }
+            ]
+        })),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let root = tool_ctx.project_root.read().unwrap().clone();
+            match uri {
+                "rebound://project/overview" => {
+                    let rules = crate::config::current_rules();
+                    let ext = crate::config::current_mcp_servers();
+                    let tasks: Vec<&str> = rules.tasks.iter().map(|t| t.name.as_str()).collect();
+                    let mut srvs: Vec<&str> = ext
+                        .iter()
+                        .filter(|(_, c)| c.enabled)
+                        .map(|(k, _)| k.as_str())
+                        .collect();
+                    srvs.sort();
+                    let text = format!(
+                        "Project: {}\nSandbox: {}\nDeclared tasks: {}\nExternal MCP servers: {}",
+                        crate::config::display_path(&root),
+                        tool_ctx.sandbox.as_deref().unwrap_or("none"),
+                        if tasks.is_empty() { "none".to_string() } else { tasks.join(", ") },
+                        if srvs.is_empty() { "none".to_string() } else { srvs.join(", ") },
+                    );
+                    reply(json!({ "contents": [{ "uri": uri, "mimeType": "text/plain", "text": text }] }))
+                }
+                "rebound://session/plan" => {
+                    let text = match tool_ctx.plans.lock().unwrap().get("default") {
+                        Some(p) => crate::harness::PlanStore::format_plan(&p),
+                        None => "No active plan.".to_string(),
+                    };
+                    reply(json!({ "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": text }] }))
+                }
+                "rebound://session/recent-calls" => {
+                    let calls: Vec<_> = hub.lock().unwrap().recent_calls.iter().take(30).cloned().collect();
+                    let text = serde_json::to_string_pretty(&calls).unwrap_or_else(|_| "[]".to_string());
+                    reply(json!({ "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }] }))
+                }
+                "rebound://session/changes" => {
+                    let text = match crate::history::load_changes(&root) {
+                        Ok(list) if !list.is_empty() => list
+                            .iter()
+                            .rev()
+                            .take(30)
+                            .map(|c| format!("#{} {} - {} ({})", c.id, c.ts, c.summary, c.tool))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        _ => "No recorded changes yet.".to_string(),
+                    };
+                    reply(json!({ "contents": [{ "uri": uri, "mimeType": "text/plain", "text": text }] }))
+                }
+                "rebound://jobs/list" => {
+                    let snaps = tool_ctx.jobs.lock().unwrap().list_snapshots();
+                    let text = serde_json::to_string_pretty(&snaps).unwrap_or_else(|_| "[]".to_string());
+                    reply(json!({ "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }] }))
+                }
+                _ => fail(-32602, format!("Unknown resource URI: {uri}")),
+            }
+        }
         "resources/templates/list" => reply(json!({ "resourceTemplates": [] })),
         "prompts/list" => {
             let root = tool_ctx.project_root.read().unwrap().clone();

@@ -284,6 +284,7 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
         .map(|s| s.trim().trim_matches('/').to_string())
         .filter(|s| !s.is_empty());
 
+    let hub = Arc::new(Mutex::new(SessionHub::default()));
     let state = AppState {
         port: opts.port,
         token: token.clone(),
@@ -302,11 +303,15 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
             jobs: Arc::new(Mutex::new(JobManager::default())),
             scene: Arc::new(Mutex::new(SceneLog::load_for_project(&project_canon))),
             access: Arc::new(Mutex::new(crate::tools::AccessStore::default())),
+            hub: Arc::clone(&hub),
+            idempotency: Arc::new(Mutex::new(crate::harness::IdempotencyStore::default())),
+            plans: Arc::new(Mutex::new(crate::harness::PlanStore::default())),
+            mcp_hub: Arc::new(crate::mcp_hub::ExternalMcpHub::default()),
             write_lock: Arc::new(Mutex::new(())),
             git_lock: Arc::new(Mutex::new(())),
             budget_ms,
         },
-        hub: Arc::new(Mutex::new(SessionHub::default())),
+        hub,
         tunnel: Arc::new(Mutex::new(TunnelState {
             mode: tunnel_mode.clone(),
             public_url: std::env::var("EASY_MCP_PUBLIC_URL")
@@ -818,6 +823,32 @@ async fn handle_admin(
                                 patch.insert("lecture".into(), l.clone());
                             }
                             let _ = save_config_patch(patch);
+                        } else if req.kind == "ext_tool" && !req.target.is_empty() {
+                            if let Some((srv_name, tool_name)) = req.target.split_once('/') {
+                                let mut cfg = crate::config::load_config();
+                                if let Some(srv_obj) = cfg
+                                    .get_mut("mcpServers")
+                                    .and_then(|m| m.get_mut(srv_name))
+                                    .and_then(|v| v.as_object_mut())
+                                {
+                                    let arr = srv_obj
+                                        .entry("autoTools")
+                                        .or_insert_with(|| json!([]))
+                                        .as_array_mut();
+                                    if let Some(list) = arr {
+                                        if !list.iter().any(|x| {
+                                            x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(tool_name))
+                                        }) {
+                                            list.push(json!(tool_name));
+                                        }
+                                    }
+                                    let mut patch = Map::new();
+                                    if let Some(m) = cfg.get("mcpServers") {
+                                        patch.insert("mcpServers".into(), m.clone());
+                                    }
+                                    let _ = save_config_patch(patch);
+                                }
+                            }
                         }
                     }
                     Json(json!({ "success": true, "request": req })).into_response()

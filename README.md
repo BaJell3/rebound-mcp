@@ -92,7 +92,15 @@ Add a `"rules"` object to `~/.easy-mcp/config.json` (hot-reloaded without restar
 - `blockedCommands` & `blockUnsafeGit`: block matching shell commands; `blockUnsafeGit` (on by default) blocks `git push -f/--force`, `--no-verify`, and `git add -A/--all`.
 - `extraInstructions` / `instructionsFile`: appended to MCP `instructions` on every connection (`instructionsFile` is also configurable in **Settings -> Rules & Skills**).
 - `autoDiscoverSkills` / `skillDirs`: `autoDiscoverSkills` (`true` by default, toggleable in **Settings -> Rules & Skills**) discovers user global skills on demand without preloading them into context; `skillDirs` adds extra directories (`<dir>/<name>/SKILL.md`).
-- `preToolHook`: runs an external `PreToolUse` script before every tool call (also configurable in **Settings -> Rules & Skills**), receiving JSON on stdin (`{"tool_name","tool_input","cwd","session_id"}`) and reading `hookSpecificOutput.permissionDecision` (`"deny"` + `permissionDecisionReason`) or `additionalContext` on stdout (5 s timeout).
+- `preToolHook` / `postToolHook`: runs external `PreToolUse` / `PostToolUse` scripts (both configurable in **Settings -> Rules & Skills**), receiving JSON on stdin and returning `permissionDecision` / `additionalContext` on stdout (`postToolHook` appends lint/typecheck feedback directly to write/patch/command outputs within the call budget).
+- `tasks`: declared host project tasks (`run_task` / `list_tasks`, zero arbitrary shell) with typed parameter validation (`string`, `enum`, `path`, `bool`, `number`) and automatic background detachment if longer than the call budget.
+
+## Agent Harness & External MCP Gateway
+
+- **Idempotent retries & crash recovery**: pass optional `idempotency_key` on `write_file`, `write_files`, `edit_file`, `apply_patch`, `move_path`, `delete_path`, `git_commit`, `run_task`, and `ext_call`; inspect server-side history with `get_recent_calls`.
+- **Atomic multi-file patching & session planning**: `apply_patch` applies unified diffs across multiple files in a single undoable entry; `plan_manage` keeps a structured plan across reconnects; `interact_job` sends stdin/EOF to running background jobs.
+- **MCP Resources**: `resources/list` and `resources/read` expose `rebound://project/overview`, `rebound://session/plan`, `rebound://session/recent-calls`, `rebound://session/changes`, and `rebound://jobs/list`.
+- **External MCP servers (`mcpServers`)**: add an `"mcpServers"` map in `~/.easy-mcp/config.json` (stdio or Streamable HTTP, with `policy: "auto" | "ask" | "deny"`, `allowTools`, `denyTools`, `autoTools`, `timeoutMs`). Agents discover and call them progressively through just two tools — `ext_search` and `ext_call` — without bloating `tools/list`.
 
 ## Skills & Slash Commands (`/name`)
 

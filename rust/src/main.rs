@@ -1,7 +1,9 @@
 mod config;
+mod harness;
 mod history;
 mod jobs;
 mod mcp;
+mod mcp_hub;
 mod native_ui;
 mod platform;
 mod preview;

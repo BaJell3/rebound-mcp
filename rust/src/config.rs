@@ -314,6 +314,35 @@ fn default_task_policy() -> String {
     "ask".to_string()
 }
 
+fn default_param_type() -> String {
+    "string".to_string()
+}
+
+fn default_ext_policy() -> String {
+    "ask".to_string()
+}
+
+fn default_ext_timeout_ms() -> u64 {
+    10_000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskParamSpec {
+    #[serde(rename = "type", default = "default_param_type")]
+    pub param_type: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub default: Option<Value>,
+    #[serde(default)]
+    pub values: Vec<String>,
+    #[serde(default)]
+    pub pattern: String,
+    #[serde(default)]
+    pub description: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectTask {
@@ -325,6 +354,41 @@ pub struct ProjectTask {
     pub cwd: String,
     #[serde(default = "default_task_policy")]
     pub policy: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub params: HashMap<String, TaskParamSpec>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalMcpServerConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default = "default_ext_policy")]
+    pub policy: String,
+    #[serde(default)]
+    pub allow_tools: Vec<String>,
+    #[serde(default)]
+    pub deny_tools: Vec<String>,
+    #[serde(default)]
+    pub auto_tools: Vec<String>,
+    #[serde(default = "default_ext_timeout_ms")]
+    pub timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -351,6 +415,8 @@ pub struct RulesConfig {
     #[serde(default)]
     pub pre_tool_hook: String,
     #[serde(default)]
+    pub post_tool_hook: String,
+    #[serde(default)]
     pub tasks: Vec<ProjectTask>,
 }
 
@@ -367,6 +433,7 @@ impl Default for RulesConfig {
             extra_instructions: String::new(),
             instructions_file: String::new(),
             pre_tool_hook: String::new(),
+            post_tool_hook: String::new(),
             tasks: Vec::new(),
         }
     }
@@ -398,7 +465,69 @@ pub fn load_rules() -> RulesConfig {
     cfg.extra_instructions = cfg.extra_instructions.trim().to_string();
     cfg.instructions_file = cfg.instructions_file.trim().to_string();
     cfg.pre_tool_hook = cfg.pre_tool_hook.trim().to_string();
+    cfg.post_tool_hook = cfg.post_tool_hook.trim().to_string();
     cfg
+}
+
+pub fn load_mcp_servers() -> HashMap<String, ExternalMcpServerConfig> {
+    let raw_val: Option<Value> = std::env::var("EASY_MCP_SERVERS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .or_else(|| load_config().get("mcpServers").cloned());
+    let Some(Value::Object(obj)) = raw_val else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for (name, val) in obj {
+        let valid = !name.trim().is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        if !valid {
+            continue;
+        }
+        if let Ok(mut cfg) = serde_json::from_value::<ExternalMcpServerConfig>(val) {
+            cfg.allow_tools = clean_rule_list(cfg.allow_tools);
+            cfg.deny_tools = clean_rule_list(cfg.deny_tools);
+            cfg.auto_tools = clean_rule_list(cfg.auto_tools);
+            cfg.policy = match cfg.policy.trim().to_ascii_lowercase().as_str() {
+                "auto" => "auto".to_string(),
+                "deny" => "deny".to_string(),
+                _ => "ask".to_string(),
+            };
+            out.insert(name, cfg);
+        }
+    }
+    out
+}
+
+pub fn current_mcp_servers() -> Arc<HashMap<String, ExternalMcpServerConfig>> {
+    if std::env::var("EASY_MCP_SERVERS")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Arc::new(load_mcp_servers());
+    }
+    type CacheEntry = (
+        PathBuf,
+        Option<SystemTime>,
+        u64,
+        Arc<HashMap<String, ExternalMcpServerConfig>>,
+    );
+    static CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
+    let cfg_path = config_file();
+    let mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+    let epoch = CONFIG_GEN.load(Ordering::SeqCst);
+    let mut guard = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+    if let Some((ref p, cached_m, cached_g, ref map)) = *guard {
+        if *p == cfg_path && cached_m == mtime && cached_g == epoch {
+            return Arc::clone(map);
+        }
+    }
+    let fresh = Arc::new(load_mcp_servers());
+    *guard = Some((cfg_path, mtime, epoch, Arc::clone(&fresh)));
+    fresh
 }
 
 pub fn current_rules() -> Arc<RulesConfig> {

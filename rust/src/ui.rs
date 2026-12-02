@@ -122,9 +122,24 @@ impl UiState {
     }
 
     fn set_ui_pref(&self, key: &str, val: Value) {
+        let mut patch = Map::new();
+        patch.insert(key.to_string(), val);
+        self.set_ui_prefs_batch(patch);
+    }
+
+    fn set_ui_prefs_batch(&self, patch: Map<String, Value>) {
+        if patch.is_empty() {
+            return;
+        }
         let obj = {
             let mut w = self.prefs.write().unwrap();
-            w.insert(key.to_string(), val);
+            for (k, v) in patch {
+                if v.is_null() {
+                    w.remove(&k);
+                } else {
+                    w.insert(k, v);
+                }
+            }
             w.clone()
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(obj)) {
@@ -847,6 +862,7 @@ fn handle_ui_config(state: &UiState) -> Response {
         field("easy:rules.warnOnRead", "cfg.group.rules", "cfg.warn_on_read.label", &state.t("cfg.warn_on_read.help", &[]), "liste", get_val(&easy, "rules.warnOnRead"), json!({})),
         field("easy:rules.blockedCommands", "cfg.group.rules", "cfg.blocked_commands.label", &state.t("cfg.blocked_commands.help", &[]), "liste", get_val(&easy, "rules.blockedCommands"), json!({})),
         field("easy:rules.preToolHook", "cfg.group.rules", "cfg.pre_hook.label", &state.t("cfg.pre_hook.help", &[]), "texte", get_val(&easy, "rules.preToolHook"), json!({})),
+        field("easy:rules.postToolHook", "cfg.group.rules", "cfg.post_hook.label", &state.t("cfg.post_hook.help", &[]), "texte", get_val(&easy, "rules.postToolHook"), json!({})),
         field("easy:rules.instructionsFile", "cfg.group.rules", "cfg.instructions_file.label", &state.t("cfg.instructions_file.help", &[]), "fichier", get_val(&easy, "rules.instructionsFile"), json!({})),
         field("easy:rules.extraInstructions", "cfg.group.rules", "cfg.extra_instructions.label", &state.t("cfg.extra_instructions.help", &[]), "texte-long", get_val(&easy, "rules.extraInstructions"), json!({})),
         field("bac:superviseur.extinctionAuto", "cfg.group.auto", "cfg.auto_off.label", &state.t("cfg.auto_off.help", &[]), "oui-non", { let v = get_val(&bac, "superviseur.extinctionAuto"); if v.is_empty() { "True".into() } else { v } }, json!({})),
@@ -2084,25 +2100,47 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
     }
 }
 
+const ALLOWED_UI_PREFS: &[&str] = &[
+    "activeTab",
+    "selectedPort",
+    "studioMulti",
+    "studioMultiLayout",
+    "studioMultiActiveOnly",
+    "showTree",
+    "showTerminal",
+    "showInspector",
+    "showCursor",
+    "studioSpeed",
+    "editorMode",
+    "editorWrap",
+    "editorFontSize",
+    "cameraRatio",
+    "inspectorTab",
+    "previewViewport",
+    "treeWidth",
+    "inspectorWidth",
+    "terminalHeight",
+    "treeModifiedOnly",
+    "callsFilter",
+    "density",
+    "reducedMotion",
+    "collapsedSections",
+    "dismissedUpdate",
+];
+
+fn filter_ui_prefs(raw: Map<String, Value>) -> Map<String, Value> {
+    raw.into_iter()
+        .filter(|(k, _)| ALLOWED_UI_PREFS.contains(&k.as_str()))
+        .collect()
+}
+
 fn handle_ui_prefs(state: &UiState, method: &Method, body: &Bytes) -> Response {
     if *method == Method::GET {
         return Json(Value::Object(state.get_ui_prefs())).into_response();
     }
     let b: Map<String, Value> = serde_json::from_slice(body).unwrap_or_default();
-    let allowed = [
-        "density",
-        "reducedMotion",
-        "showCursor",
-        "treeWidth",
-        "inspectorWidth",
-        "terminalHeight",
-        "collapsedSections",
-    ];
-    for (k, v) in b {
-        if allowed.contains(&k.as_str()) {
-            state.set_ui_pref(&k, v);
-        }
-    }
+    let filtered = filter_ui_prefs(b);
+    state.set_ui_prefs_batch(filtered);
     Json(json!({ "ok": true, "prefs": state.get_ui_prefs() })).into_response()
 }
 
@@ -2371,4 +2409,34 @@ fn handle_ui_lang(state: &UiState, body: &Bytes) -> Response {
     }
     state.set_ui_pref("langue", json!(lang));
     Json(json!({ "ok": true, "langue": lang })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_ui_prefs_keeps_allowed_and_drops_unknown() {
+        let mut raw = Map::new();
+        raw.insert("studioMulti".into(), json!(true));
+        raw.insert("studioMultiLayout".into(), json!("cols"));
+        raw.insert("studioMultiActiveOnly".into(), json!(true));
+        raw.insert("activeTab".into(), json!("studio"));
+        raw.insert("selectedPort".into(), json!(9494));
+        raw.insert("treeWidth".into(), Value::Null);
+        raw.insert("callsFilter".into(), json!("errors"));
+        raw.insert("unknownKey".into(), json!("nope"));
+        raw.insert("theme".into(), json!("injected"));
+
+        let out = filter_ui_prefs(raw);
+        assert_eq!(out.get("studioMulti"), Some(&json!(true)));
+        assert_eq!(out.get("studioMultiLayout"), Some(&json!("cols")));
+        assert_eq!(out.get("studioMultiActiveOnly"), Some(&json!(true)));
+        assert_eq!(out.get("activeTab"), Some(&json!("studio")));
+        assert_eq!(out.get("selectedPort"), Some(&json!(9494)));
+        assert_eq!(out.get("treeWidth"), Some(&Value::Null));
+        assert_eq!(out.get("callsFilter"), Some(&json!("errors")));
+        assert!(!out.contains_key("unknownKey"));
+        assert!(!out.contains_key("theme"));
+    }
 }

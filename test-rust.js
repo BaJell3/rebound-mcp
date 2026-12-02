@@ -177,8 +177,8 @@ async function call(name, args, sessionId = '') {
   const keys = Array.isArray(cfgResp.champs) ? cfgResp.champs.map(c => c.k) : [];
   const lectureField = (cfgResp.champs || []).find(c => c.k === 'easy:lecture');
   ok(
-    'UI /api/config returns all 37 settings fields (incl. trustMode, ui.trayIcon, full rules, advanced & dynamic easy:lecture) & themes',
-    keys.length === 37 &&
+    'UI /api/config returns all 38 settings fields (incl. trustMode, ui.trayIcon, full rules + postToolHook, advanced & dynamic easy:lecture) & themes',
+    keys.length === 38 &&
       lectureField &&
       lectureField.type === 'dossiers-map' &&
       keys.includes('easy:portFunnel') &&
@@ -197,6 +197,7 @@ async function call(name, args, sessionId = '') {
       keys.includes('easy:rules.warnOnRead') &&
       keys.includes('easy:rules.blockedCommands') &&
       keys.includes('easy:rules.preToolHook') &&
+      keys.includes('easy:rules.postToolHook') &&
       keys.includes('easy:rules.instructionsFile') &&
       keys.includes('easy:rules.extraInstructions') &&
       keys.includes('bac:superviseur.demarrageWindows') &&
@@ -378,6 +379,132 @@ async function call(name, args, sessionId = '') {
   await fetch(`${B}/api/access-requests/decide`, { method: 'POST', headers: { ...admHdr, 'Content-Type': 'application/json' }, body: JSON.stringify({ id: reqRo.requestId, decision: 'session' }) });
   const wKanban = await call('write_file', { path: 'KANBAN.md', content: 'updated-kanban\n' }, s1);
   ok('session-approved read_only_override allows writing protected file', /Wrote KANBAN\.md/.test(wKanban), wKanban);
+
+  // Harness features: idempotency_key, get_recent_calls, postToolHook, apply_patch, plan_manage, resources/read, parameterized run_task, external MCP hub (ext_search / ext_call)
+  const wIdem1 = await call('write_file', { path: 'idem.txt', content: 'v1\n', idempotency_key: 'k-idem-1' }, s1);
+  const wIdem2 = await call('write_file', { path: 'idem.txt', content: 'v1\n', idempotency_key: 'k-idem-1' }, s1);
+  const wIdemConflict = await call('write_file', { path: 'idem.txt', content: 'v2\n', idempotency_key: 'k-idem-1' }, s1);
+  ok(
+    'harness: idempotency_key replays safely and rejects mismatched arguments',
+    /Wrote idem\.txt/.test(wIdem1) && wIdem2.includes('[idempotent replay: key=k-idem-1]') && /already used/i.test(wIdemConflict) && fs.readFileSync(path.join(proj, 'idem.txt'), 'utf8') === 'v1\n',
+    JSON.stringify({ wIdem1, wIdem2, wIdemConflict })
+  );
+
+  const recentCalls = await call('get_recent_calls', { limit: 10 }, s1);
+  ok('harness: get_recent_calls returns recent server calls', recentCalls.includes('write_file') && recentCalls.includes('#'), recentCalls);
+
+  // apply_patch: atomic edit + create, reverted in one undo_change
+  const patchText = [
+    '--- a/idem.txt',
+    '+++ b/idem.txt',
+    '@@ -1,1 +1,2 @@',
+    ' v1',
+    '+v2-patched',
+    '--- /dev/null',
+    '+++ b/patched-new.txt',
+    '@@ -0,0 +1,2 @@',
+    '+alpha',
+    '+beta',
+  ].join('\n');
+  const rPatch = await call('apply_patch', { patch: patchText }, s1);
+  const patchOk =
+    rPatch.includes('Patched idem.txt') &&
+    rPatch.includes('Patched patched-new.txt') &&
+    fs.readFileSync(path.join(proj, 'idem.txt'), 'utf8').includes('v2-patched') &&
+    fs.readFileSync(path.join(proj, 'patched-new.txt'), 'utf8').includes('beta');
+  await call('undo_change', {}, s1);
+  ok(
+    'harness: apply_patch applies multi-file diff atomically and undo_change reverts both',
+    patchOk && fs.readFileSync(path.join(proj, 'idem.txt'), 'utf8') === 'v1\n' && !fs.existsSync(path.join(proj, 'patched-new.txt')),
+    rPatch
+  );
+
+  // plan_manage + MCP resources/list + resources/read
+  const pSet = await call('plan_manage', { action: 'set', goal: 'Harness test', steps: [{ id: '1', title: 'Step one' }, { id: '2', title: 'Step two' }] }, s1);
+  const pUpd = await call('plan_manage', { action: 'update', step_id: '1', status: 'done', note: 'ok' }, s1);
+  const rResList = await rpc('resources/list', {}, s1);
+  const rResRead = await rpc('resources/read', { uri: 'rebound://session/plan' }, s1);
+  const planResText = rResRead.body?.result?.contents?.[0]?.text || '';
+  ok(
+    'harness: plan_manage and MCP resources/list + resources/read work',
+    pSet.includes('Harness test') && pUpd.includes('[x] 1: Step one') && (rResList.body?.result?.resources || []).some(r => r.uri === 'rebound://session/plan') && planResText.includes('Progress: 1/2 done'),
+    JSON.stringify({ pUpd, planResText })
+  );
+
+  // postToolHook + parameterized run_task + external MCP stdio server (ext_search / ext_call)
+  const postHookJs = path.join(home, 'post-hook.js');
+  fs.writeFileSync(postHookJs, `let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{const j=JSON.parse(d);process.stdout.write(JSON.stringify({hookSpecificOutput:{additionalContext:'lint-ok:'+(j.tool_name||'')}}));});`);
+  const taskScript = path.join(home, 'param-task.js');
+  fs.writeFileSync(taskScript, `console.log('TASK_OUT:' + process.argv.slice(2).join('|'));`);
+  const extServerJs = path.join(home, 'fake-ext-mcp.js');
+  fs.writeFileSync(
+    extServerJs,
+    `const rl=require('readline').createInterface({input:process.stdin});
+rl.on('line',line=>{if(!line.trim())return;const m=JSON.parse(line);if(m.id===undefined)return;
+const send=r=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result:r})+'\\n');
+if(m.method==='initialize')return send({protocolVersion:'2025-06-18',capabilities:{tools:{}},serverInfo:{name:'fake-ext',version:'1.0'}});
+if(m.method==='tools/list')return send({tools:[{name:'echo_msg',description:'Echo a message back',inputSchema:{type:'object',properties:{msg:{type:'string'}},required:['msg']}},{name:'secret_op',description:'Denied op',inputSchema:{type:'object'}}]});
+if(m.method==='tools/call')return send({content:[{type:'text',text:'EXT_ECHO:'+(m.params.arguments&&m.params.arguments.msg||'')}],isError:false});
+send({});});`
+  );
+  await new Promise(r => setTimeout(r, 30));
+  curCfg.rules.postToolHook = `node "${postHookJs}"`;
+  curCfg.rules.tasks = [
+    {
+      name: 'echo-param',
+      description: 'Typed parameter task',
+      program: process.execPath,
+      args: [taskScript, '{{mode}}', '{{target}}'],
+      policy: 'auto',
+      params: {
+        mode: { type: 'enum', required: true, values: ['fast', 'full'] },
+        target: { type: 'path', required: false, default: 'hello.txt' },
+      },
+    },
+  ];
+  curCfg.mcpServers = {
+    fake: {
+      enabled: true,
+      command: process.execPath,
+      args: [extServerJs],
+      policy: 'ask',
+      allowTools: ['echo_*'],
+      denyTools: ['secret_*'],
+      timeoutMs: 5000,
+    },
+  };
+  fs.writeFileSync(cfgFile, JSON.stringify(curCfg, null, 2));
+
+  const wPost = await call('write_file', { path: 'post-check.txt', content: 'ok\n' }, s1);
+  ok('harness: postToolHook appends feedback to write_file', wPost.includes('[postToolHook] lint-ok:Write'), wPost);
+
+  const taskOk = await call('run_task', { name: 'echo-param', params: { mode: 'fast' } }, s1);
+  const taskBad = await call('run_task', { name: 'echo-param', params: { mode: 'evil' } }, s1);
+  const taskBadPath = await call('run_task', { name: 'echo-param', params: { mode: 'fast', target: '../escape.txt' } }, s1);
+  ok(
+    'harness: parameterized run_task validates enum/path and executes without shell',
+    taskOk.includes('TASK_OUT:fast|hello.txt') && /not allowed/i.test(taskBad) && /escapes/i.test(taskBadPath),
+    JSON.stringify({ taskOk, taskBad, taskBadPath })
+  );
+
+  const extSearchCompact = await call('ext_search', { server: 'fake' }, s1);
+  const extSearchSchema = await call('ext_search', { server: 'fake', query: 'echo', include_schema: true }, s1);
+  ok(
+    'harness: ext_search discovers allowed tools progressively and hides denied tools',
+    extSearchCompact.includes('fake/echo_msg') && !extSearchCompact.includes('secret_op') && extSearchSchema.includes('"required":["msg"]'),
+    JSON.stringify({ extSearchCompact, extSearchSchema })
+  );
+
+  const extPending = JSON.parse(await call('ext_call', { server: 'fake', tool: 'echo_msg', arguments: { msg: 'hello-hub' } }, s1));
+  await fetch(`${B}/api/access-requests/decide`, { method: 'POST', headers: { ...admHdr, 'Content-Type': 'application/json' }, body: JSON.stringify({ id: extPending.requestId, decision: 'session' }) });
+  const extRes = await call('ext_call', { server: 'fake', tool: 'echo_msg', arguments: { msg: 'hello-hub' } }, s1);
+  ok(
+    'harness: ext_call gates ask-policy via UI approval then proxies stdio MCP tool',
+    extPending.status === 'pending' && extRes.includes('EXT_ECHO:hello-hub'),
+    JSON.stringify({ extPending, extRes })
+  );
+
+  ok('harness: interact_job blocked when shell is off', /Shell is off/.test(await call('interact_job', { id: 'job-1', input: 'hi\n' }, s1)));
 
   uiProc.kill();
   await fetch(`${B}/api/shutdown`, { method: 'POST', headers: admHdr });
