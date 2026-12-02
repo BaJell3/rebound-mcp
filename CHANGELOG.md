@@ -7,13 +7,13 @@ All notable changes to this project are documented in this file.
 ### Added
 
 **Plain words**:
-- Multi-Project Studio grid (`Solo` / `Multi`, `Ctrl+M`) with adaptive layouts (`Auto`, `Columns`, `Rows`), live per-project tiles, contextual tool cursor shapes, and global/zone progress indicators.
+- Multi-Project Studio grid (`Solo` / `Multi`, `Ctrl+M`) with adaptive layouts (`Auto`, `Columns`, `Rows`), live per-project tiles, contextual tool cursor shapes, global/zone progress indicators, and server-persisted Studio/tab/filter preferences.
 - Agent Harness v1: idempotent write/execution retries (`idempotency_key`), server-side call recovery (`get_recent_calls`), `postToolHook` feedback in Settings, atomic multi-file `apply_patch`, persistent session planning (`plan_manage`), interactive job stdin (`interact_job`), typed shell-free project tasks (`run_task` v2), live MCP Resources, and progressive external MCP server proxying (`ext_search`, `ext_call`).
 
 **Technical**:
 - Added `rust/src/harness.rs` (idempotency cache, `get_recent_calls`, `postToolHook`, unified multi-file `apply_patch` with single undo entry, `plan_manage`, and MCP Resources `resources/list` + `resources/read`) and `rust/src/mcp_hub.rs` (stdio/HTTP external `mcpServers` gateway behind `ext_search` and `ext_call` with `auto`/`ask`/`deny` policy enforcement).
 - Extended `rust/src/jobs.rs`, `rust/src/tools.rs`, `rust/src/config.rs`, and `rust/src/mcp.rs` with `interact_job` stdin/EOF streaming, typed parameter validation (`string`, `enum`, `path`, `bool`, `number`) on `run_task`, and `rules.postToolHook` configuration (`interface/textes.json`).
-- Added multi-project Studio grid (`basculerVueMulti`, `appliquerGeometrieMulti`, `sonderMultiMaintenant`), contextual cursor shapes (`modeCurseurPourOutil`), frame-rate independent typing speed, progress indicators in `interface/`, and Rust-side `/api/scene-file` line windowing in `rust/src/scene.rs` (verified by `test-rust.js` 59/59, `cargo test` 28/28, and `test-scene.js`).
+- Added multi-project Studio grid (`basculerVueMulti`, `appliquerGeometrieMulti`, `sonderMultiMaintenant`), contextual cursor shapes (`modeCurseurPourOutil`), frame-rate independent typing speed, progress indicators, and server-side `/api/prefs` batch persistence (`sauverPrefs`, `ALLOWED_UI_PREFS`) in `interface/` and `rust/src/ui.rs`, plus Rust-side `/api/scene-file` line windowing in `rust/src/scene.rs` (verified by `test-rust.js` 59/59, `cargo test` 29/29, and `test-scene.js`).
 
 ### Removed
 
