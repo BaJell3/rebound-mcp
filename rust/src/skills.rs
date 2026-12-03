@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-use crate::config::{current_rules, display_path, expand_env_vars, user_home, RulesConfig};
+use crate::config::{current_rules_for_project, display_path, expand_env_vars, user_home, RulesConfig};
 use crate::security::{is_path_blocked_by_rules, is_secret_rel_path};
 
 #[derive(Debug, Clone)]
@@ -180,7 +180,7 @@ pub fn discover_skills(
     project_root: &Path,
     read_only_folders: &HashMap<String, PathBuf>,
 ) -> Vec<SkillInfo> {
-    let rules = current_rules();
+    let rules = current_rules_for_project(project_root);
     let mut out = Vec::new();
     let mut seen_keys = HashSet::new();
     let mut seen_dirs = HashSet::new();

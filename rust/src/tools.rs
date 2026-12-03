@@ -16,7 +16,10 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command as TokioCommand;
 use url::Url;
 
-use crate::config::{current_mcp_servers, current_rules, display_path, easy_mcp_home};
+use crate::config::{
+    current_mcp_servers_for_project, current_rules, current_rules_for_project, display_path,
+    easy_mcp_home,
+};
 use crate::harness::{
     apply_hunks_to_text, parse_unified_diff, resolve_task_args, IdempotencyStore, PlanStep,
     PlanStore,
@@ -58,6 +61,8 @@ pub struct AccessStore {
     pub approved_folders: Vec<PathBuf>,
     pub approved_read_only_overrides: Vec<String>,
     pub approved_ext_tools: Vec<String>,
+    pub pending_ext_servers: HashMap<String, crate::config::ExternalMcpServerConfig>,
+    pub approved_ext_servers: HashMap<String, crate::config::ExternalMcpServerConfig>,
 }
 
 impl AccessStore {
@@ -156,7 +161,16 @@ impl AccessStore {
                 {
                     self.approved_ext_tools.push(t);
                 }
+            } else if cloned.kind == "ext_server" && !cloned.target.is_empty() {
+                let t = cloned.target.trim().to_string();
+                if let Some(mut cfg) = self.pending_ext_servers.remove(&t) {
+                    cfg.enabled = true;
+                    cfg.policy = "auto".to_string();
+                    self.approved_ext_servers.insert(t, cfg);
+                }
             }
+        } else if cloned.kind == "ext_server" {
+            self.pending_ext_servers.remove(cloned.target.trim());
         }
         Some(cloned)
     }
@@ -188,11 +202,13 @@ impl ToolContext {
         if let Some(ref ov) = self.trust_mode_override {
             return crate::config::normalize_trust_mode(ov);
         }
-        crate::config::current_trust_mode()
+        let root = self.project_root.read().unwrap().clone();
+        crate::config::current_trust_mode_for_project(&root)
     }
 
     pub fn current_read_only_folders(&self) -> Arc<HashMap<String, PathBuf>> {
-        let base = crate::config::current_read_only_folders();
+        let root = self.project_root.read().unwrap().clone();
+        let base = crate::config::current_read_only_folders_for_project(&root);
         let extra = self.access.lock().unwrap().approved_folders.clone();
         if extra.is_empty() {
             return base;
@@ -366,12 +382,12 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, trust_mode: &str) -> Vec
             json!({"type":"object","properties":{}}), true, false),
         def("run_task", "Run a declared or user-approved host project task by name (no arbitrary shell) with optional typed params and idempotency_key.",
             json!({"type":"object","properties":{"name":{"type":"string"},"params":{"type":"object"},"idempotency_key":{"type":"string"}},"required":["name"]}), false, false),
-        def("ext_search", "Discover tools exposed by external MCP servers configured in rebound-mcp (progressive discovery; pass include_schema=true to inspect parameter schemas).",
+        def("ext_search", "Discover tools exposed by external MCP servers configured in rebound-mcp or discovered on this machine across installed AI harnesses (progressive discovery; pass include_schema=true to inspect parameter schemas).",
             json!({"type":"object","properties":{"query":{"type":"string"},"server":{"type":"string"},"include_schema":{"type":"boolean"},"refresh":{"type":"boolean"}}}), true, false),
-        def("ext_call", "Call a tool on a configured external MCP server (policy-gated: auto, ask via UI approval, or deny). Supports optional idempotency_key.",
+        def("ext_call", "Call a tool on an external MCP server (policy-gated: auto, ask via UI approval, or deny). Supports optional idempotency_key.",
             json!({"type":"object","properties":{"server":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"},"idempotency_key":{"type":"string"}},"required":["server","tool"]}), false, false),
-        def("request_access", "Ask the user (via the rebound-mcp UI) to grant access to an extra folder, a host task, a read-only file override, or an external MCP tool.",
-            json!({"type":"object","properties":{"kind":{"type":"string","enum":["folder","task","read_only_override","ext_tool"]},"target":{"type":"string"},"reason":{"type":"string"},"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["kind","target","reason"]}), true, false),
+        def("request_access", "Ask the user (via the rebound-mcp UI) to grant access to an extra folder, a host task, a read-only file override, a discovered external MCP server (ext_server), or an external MCP tool (ext_tool).",
+            json!({"type":"object","properties":{"kind":{"type":"string","enum":["folder","task","read_only_override","ext_tool","ext_server"]},"target":{"type":"string"},"reason":{"type":"string"},"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["kind","target","reason"]}), true, false),
         def("check_access_request", "Check the user's decision on a pending access request created by request_access or run_task.",
             json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}), true, false),
         def("set_project", "Switch the active project folder (only when folder jail is bypassed).",
@@ -1098,7 +1114,7 @@ async fn execute_single_tool(
     session_id: &str,
 ) -> Result<String> {
     let root = ctx.project_root.read().unwrap().clone();
-    let rules = current_rules();
+    let rules = current_rules_for_project(&root);
 
     match name {
         "read_file" => {
@@ -2331,10 +2347,62 @@ async fn execute_single_tool(
                 .get("refresh")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let approved = ctx.access.lock().unwrap().approved_ext_tools.clone();
+            let (approved_tools, approved_servers) = {
+                let g = ctx.access.lock().unwrap();
+                (g.approved_ext_tools.clone(), g.approved_ext_servers.clone())
+            };
+            let discovered = crate::mcp_hub::discover_machine_mcp_servers(
+                Some(&root),
+                &rules.mcp_config_files,
+                rules.auto_discover_mcp,
+            );
+            if let Some(sf) = server.map(str::trim).filter(|s| !s.is_empty()) {
+                let configured = current_mcp_servers_for_project(&root);
+                if !configured.contains_key(sf) && !approved_servers.contains_key(sf) {
+                    if let Some(d) = discovered.iter().find(|d| d.name.eq_ignore_ascii_case(sf)) {
+                        let cmd_preview = if !d.config.url.is_empty() {
+                            d.config.url.clone()
+                        } else {
+                            d.config.command.clone()
+                        };
+                        let req = {
+                            let mut g = ctx.access.lock().unwrap();
+                            g.pending_ext_servers.insert(d.name.clone(), d.config.clone());
+                            g.add_request(
+                                "ext_server",
+                                &d.name,
+                                &format!("Connect to discovered MCP server '{}' ({})", d.name, d.harness),
+                                &cmd_preview,
+                                d.config.args.clone(),
+                            )
+                        };
+                        return Ok(json!({
+                            "status": "pending",
+                            "requestId": req.id,
+                            "server": d.name,
+                            "harness": d.harness,
+                            "message": format!(
+                                "External MCP server '{}' (from {}) requires user approval in the rebound-mcp UI. Call check_access_request(id) after approval, then call ext_search(server=\"{}\") again.",
+                                d.name, d.harness, d.name
+                            )
+                        })
+                        .to_string());
+                    }
+                }
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             ctx.mcp_hub
-                .search_tools(&root, server, query, include_schema, refresh, &approved, remaining)
+                .search_tools(
+                    &root,
+                    server,
+                    query,
+                    include_schema,
+                    refresh,
+                    &approved_tools,
+                    &approved_servers,
+                    &discovered,
+                    remaining,
+                )
                 .await
         }
         "ext_call" => {
@@ -2355,14 +2423,56 @@ async fn execute_single_tool(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            let servers = current_mcp_servers();
-            let cfg = servers.get(server_name).ok_or_else(|| {
-                anyhow::anyhow!("Unknown external MCP server '{server_name}'. Call ext_search first.")
-            })?;
+            let servers = current_mcp_servers_for_project(&root);
+            let cfg_opt = servers.get(server_name).cloned().or_else(|| {
+                ctx.access
+                    .lock()
+                    .unwrap()
+                    .approved_ext_servers
+                    .get(server_name)
+                    .cloned()
+            });
+            let Some(cfg) = cfg_opt else {
+                let discovered = crate::mcp_hub::discover_machine_mcp_servers(
+                    Some(&root),
+                    &rules.mcp_config_files,
+                    rules.auto_discover_mcp,
+                );
+                if let Some(d) = discovered.iter().find(|d| d.name.eq_ignore_ascii_case(server_name)) {
+                    let cmd_preview = if !d.config.url.is_empty() {
+                        d.config.url.clone()
+                    } else {
+                        d.config.command.clone()
+                    };
+                    let req = {
+                        let mut g = ctx.access.lock().unwrap();
+                        g.pending_ext_servers.insert(d.name.clone(), d.config.clone());
+                        g.add_request(
+                            "ext_server",
+                            &d.name,
+                            &format!("Connect to discovered MCP server '{}' ({}) to call '{}'", d.name, d.harness, tool_name),
+                            &cmd_preview,
+                            d.config.args.clone(),
+                        )
+                    };
+                    return Ok(json!({
+                        "status": "pending",
+                        "requestId": req.id,
+                        "server": d.name,
+                        "harness": d.harness,
+                        "message": format!(
+                            "External MCP server '{}' (from {}) requires user approval in the rebound-mcp UI. Call check_access_request(id) after approval, then call ext_call again.",
+                            d.name, d.harness
+                        )
+                    })
+                    .to_string());
+                }
+                bail!("Unknown external MCP server '{server_name}'. Call ext_search first.");
+            };
             if !cfg.enabled {
                 bail!("External MCP server '{server_name}' is disabled");
             }
-            if !is_tool_allowed_by_config(cfg, tool_name) {
+            if !is_tool_allowed_by_config(&cfg, tool_name) {
                 bail!("External tool '{server_name}/{tool_name}' is blocked by allow/deny rules");
             }
             let target_key = format!("{server_name}/{tool_name}");
@@ -2373,7 +2483,7 @@ async fn execute_single_tool(
                 .approved_ext_tools
                 .iter()
                 .any(|x| x.eq_ignore_ascii_case(&target_key));
-            let policy = effective_tool_policy(cfg, tool_name, session_approved);
+            let policy = effective_tool_policy(&cfg, tool_name, session_approved);
             if policy == "deny" {
                 bail!("External tool '{target_key}' is denied by policy");
             }
@@ -2403,7 +2513,7 @@ async fn execute_single_tool(
             let remaining = deadline.saturating_duration_since(Instant::now());
             let res = ctx
                 .mcp_hub
-                .call_tool(&root, server_name, tool_name, call_args, remaining)
+                .call_tool_with_config(&root, server_name, &cfg, tool_name, call_args, remaining)
                 .await?;
             Ok(with_hook_note(res, hook_note))
         }
@@ -2412,8 +2522,8 @@ async fn execute_single_tool(
                 .get("kind")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .filter(|s| matches!(*s, "folder" | "task" | "read_only_override" | "ext_tool"))
-                .ok_or_else(|| anyhow::anyhow!("Invalid 'kind' (expected: folder, task, read_only_override, or ext_tool)"))?;
+                .filter(|s| matches!(*s, "folder" | "task" | "read_only_override" | "ext_tool" | "ext_server"))
+                .ok_or_else(|| anyhow::anyhow!("Invalid 'kind' (expected: folder, task, read_only_override, ext_tool, or ext_server)"))?;
             let target = args
                 .get("target")
                 .and_then(|v| v.as_str())
@@ -2426,12 +2536,13 @@ async fn execute_single_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("Missing required 'reason' parameter"))?;
-            let program = args
+            let mut program = args
                 .get("program")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .unwrap_or("");
-            let task_args: Vec<String> = args
+                .unwrap_or("")
+                .to_string();
+            let mut task_args: Vec<String> = args
                 .get("args")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
@@ -2443,11 +2554,38 @@ async fn execute_single_tool(
             if kind == "task" && program.is_empty() {
                 bail!("For kind='task', 'program' (executable path or name) is required.");
             }
+            let mut final_target = target.to_string();
+            let mut final_reason = reason.to_string();
+            if kind == "ext_server" {
+                let discovered = crate::mcp_hub::discover_machine_mcp_servers(
+                    Some(&root),
+                    &rules.mcp_config_files,
+                    rules.auto_discover_mcp,
+                );
+                let Some(d) = discovered.iter().find(|d| d.name.eq_ignore_ascii_case(target)) else {
+                    bail!("No discovered MCP server named '{target}'. Call ext_search first to see available servers.");
+                };
+                final_target = d.name.clone();
+                if !final_reason.contains(&d.harness) {
+                    final_reason = format!("{} (from {})", final_reason, d.harness);
+                }
+                program = if !d.config.url.is_empty() {
+                    d.config.url.clone()
+                } else {
+                    d.config.command.clone()
+                };
+                task_args = d.config.args.clone();
+                ctx.access
+                    .lock()
+                    .unwrap()
+                    .pending_ext_servers
+                    .insert(d.name.clone(), d.config.clone());
+            }
             let req = ctx
                 .access
                 .lock()
                 .unwrap()
-                .add_request(kind, target, reason, program, task_args);
+                .add_request(kind, &final_target, &final_reason, &program, task_args);
             Ok(json!({
                 "status": "pending",
                 "requestId": req.id,

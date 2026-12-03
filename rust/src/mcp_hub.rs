@@ -3,19 +3,23 @@
 //! `"mcpServers"` in `~/.easy-mcp/config.json`, enforces allow/deny/ask policies, and flattens
 //! upstream responses into a single text block for universal web AI compatibility.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-use crate::config::{current_mcp_servers, expand_env_vars, ExternalMcpServerConfig, APP_VERSION};
+use crate::config::{
+    current_mcp_servers_for_project, display_path, expand_env_vars, normalize_project_key,
+    user_home, ExternalMcpServerConfig, APP_VERSION,
+};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -26,6 +30,59 @@ pub struct ExternalToolInfo {
     pub description: String,
     pub input_schema: Value,
     pub policy: String, // effective: auto | ask | deny
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredMcpServer {
+    pub name: String,
+    pub harness: String,
+    pub source_path: String,
+    pub project_match: bool,
+    pub config: ExternalMcpServerConfig,
+}
+
+#[cfg(windows)]
+fn build_stdio_command(program: &str, args: &[String]) -> Command {
+    let lower = program.to_ascii_lowercase();
+    let mut use_cmd_shim = lower.ends_with(".cmd") || lower.ends_with(".bat");
+    if !use_cmd_shim && !program.contains(['\\', '/']) && !lower.ends_with(".exe") {
+        if let Some(path_os) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_os) {
+                if dir.join(format!("{program}.exe")).is_file() {
+                    break;
+                }
+                if dir.join(format!("{program}.cmd")).is_file()
+                    || dir.join(format!("{program}.bat")).is_file()
+                {
+                    use_cmd_shim = true;
+                    break;
+                }
+            }
+        }
+    }
+    if use_cmd_shim {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.arg("/D").arg("/C").arg(program);
+        for a in args {
+            cmd.arg(expand_env_vars(a));
+        }
+        cmd
+    } else {
+        let mut cmd = Command::new(program);
+        for a in args {
+            cmd.arg(expand_env_vars(a));
+        }
+        cmd
+    }
+}
+
+#[cfg(not(windows))]
+fn build_stdio_command(program: &str, args: &[String]) -> Command {
+    let mut cmd = Command::new(program);
+    for a in args {
+        cmd.arg(expand_env_vars(a));
+    }
+    cmd
 }
 
 struct StdioClient {
@@ -42,10 +99,7 @@ impl StdioClient {
         if program.is_empty() {
             bail!("External MCP server is missing 'command'");
         }
-        let mut cmd = Command::new(&program);
-        for a in &cfg.args {
-            cmd.arg(expand_env_vars(a));
-        }
+        let mut cmd = build_stdio_command(&program, &cfg.args);
         if !cfg.cwd.trim().is_empty() {
             let expanded = expand_env_vars(cfg.cwd.trim());
             let p = Path::new(&expanded);
@@ -482,6 +536,17 @@ impl ExternalMcpHub {
         Ok(tools)
     }
 
+    pub async fn test_server(
+        &self,
+        server_name: &str,
+        cfg: &ExternalMcpServerConfig,
+        project_root: &Path,
+        timeout: Duration,
+    ) -> Result<Vec<Value>> {
+        self.list_server_tools(server_name, cfg, project_root, timeout, true)
+            .await
+    }
+
     pub async fn search_tools(
         &self,
         project_root: &Path,
@@ -490,12 +555,22 @@ impl ExternalMcpHub {
         include_schema: bool,
         refresh: bool,
         approved_ext_tools: &[String],
+        approved_ext_servers: &HashMap<String, ExternalMcpServerConfig>,
+        discovered_servers: &[DiscoveredMcpServer],
         budget: Duration,
     ) -> Result<String> {
-        let servers = current_mcp_servers();
-        if servers.is_empty() {
+        let mut servers = (*current_mcp_servers_for_project(project_root)).clone();
+        for (k, v) in approved_ext_servers {
+            servers.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        let unconfigured_discovered: Vec<&DiscoveredMcpServer> = discovered_servers
+            .iter()
+            .filter(|d| !servers.contains_key(&d.name))
+            .collect();
+
+        if servers.is_empty() && unconfigured_discovered.is_empty() {
             return Ok(
-                "No external MCP servers configured yet. Add an \"mcpServers\" object in ~/.easy-mcp/config.json (stdio command/args or Streamable HTTP url, with policy: \"auto\" | \"ask\" | \"deny\")."
+                "No external MCP servers configured or discovered on this machine. Configure them in Settings -> External MCP Servers or ~/.easy-mcp/config.json."
                     .to_string(),
             );
         }
@@ -506,9 +581,13 @@ impl ExternalMcpHub {
 
         if let Some(sf) = server_filter.map(str::trim).filter(|s| !s.is_empty()) {
             if !servers.contains_key(sf) {
+                let mut all_names = names.clone();
+                for d in &unconfigured_discovered {
+                    all_names.push(format!("{} [discovered]", d.name));
+                }
                 bail!(
-                    "Unknown external MCP server '{sf}' (configured: {})",
-                    names.join(", ")
+                    "Unknown external MCP server '{sf}' (available: {})",
+                    all_names.join(", ")
                 );
             }
             names.retain(|n| n == sf);
@@ -586,6 +665,30 @@ impl ExternalMcpHub {
             }
         }
 
+        if server_filter.map(str::trim).unwrap_or("").is_empty() && !unconfigured_discovered.is_empty() {
+            let matching_disc: Vec<&&DiscoveredMcpServer> = unconfigured_discovered
+                .iter()
+                .filter(|d| {
+                    q.is_empty()
+                        || d.name.to_ascii_lowercase().contains(&q)
+                        || d.harness.to_ascii_lowercase().contains(&q)
+                })
+                .collect();
+            if !matching_disc.is_empty() {
+                out.push_str("## Discovered on this machine (approval required before connecting)\n");
+                for d in matching_disc {
+                    let transport = if !d.config.url.trim().is_empty() { "http" } else { "stdio" };
+                    let tag = if d.project_match { ", project match" } else { "" };
+                    out.push_str(&format!(
+                        "- {} [{}{}, {}]: call ext_search(server=\"{}\") or request_access(kind=\"ext_server\", target=\"{}\", reason=\"...\") to ask user approval.\n",
+                        d.name, d.harness, tag, transport, d.name, d.name
+                    ));
+                    total_matched += 1;
+                }
+                out.push('\n');
+            }
+        }
+
         if total_matched == 0 && !q.is_empty() {
             out.push_str(&format!("No external tools matched query '{query}'."));
         } else if !include_schema && total_matched > 0 {
@@ -594,18 +697,15 @@ impl ExternalMcpHub {
         Ok(out.trim_end().to_string())
     }
 
-    pub async fn call_tool(
+    pub async fn call_tool_with_config(
         &self,
         project_root: &Path,
         server_name: &str,
+        cfg: &ExternalMcpServerConfig,
         tool_name: &str,
         arguments: Value,
         budget: Duration,
     ) -> Result<String> {
-        let servers = current_mcp_servers();
-        let cfg = servers
-            .get(server_name)
-            .ok_or_else(|| anyhow::anyhow!("Unknown external MCP server '{server_name}'"))?;
         if !cfg.enabled {
             bail!("External MCP server '{server_name}' is disabled");
         }
@@ -628,6 +728,607 @@ impl ExternalMcpHub {
             .await?;
         flatten_mcp_call_result(&result)
     }
+
+    #[allow(dead_code)]
+    pub async fn call_tool(
+        &self,
+        project_root: &Path,
+        server_name: &str,
+        tool_name: &str,
+        arguments: Value,
+        budget: Duration,
+    ) -> Result<String> {
+        let servers = current_mcp_servers_for_project(project_root);
+        let cfg = servers
+            .get(server_name)
+            .ok_or_else(|| anyhow::anyhow!("Unknown external MCP server '{server_name}'"))?;
+        self.call_tool_with_config(project_root, server_name, cfg, tool_name, arguments, budget)
+            .await
+    }
+}
+
+fn is_valid_server_name(name: &str) -> bool {
+    let t = name.trim();
+    !t.is_empty()
+        && t.len() <= 80
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+fn is_self_mcp_server(name: &str, cfg: &ExternalMcpServerConfig) -> bool {
+    let nl = name.to_ascii_lowercase();
+    if nl.contains("rebound-mcp") || nl.contains("easy-mcp") {
+        return true;
+    }
+    let cl = cfg.command.to_ascii_lowercase();
+    if cl.contains("easy-mcp") || cl.contains("rebound-mcp") {
+        return true;
+    }
+    if cfg.args.iter().any(|a| {
+        let al = a.to_ascii_lowercase();
+        al.contains("easy-mcp") || al.contains("rebound-mcp")
+    }) {
+        return true;
+    }
+    let ul = cfg.url.to_ascii_lowercase();
+    if !ul.is_empty()
+        && (ul.contains("rebound-mcp")
+            || ul.contains("easy-mcp")
+            || ((ul.contains("127.0.0.1") || ul.contains("localhost"))
+                && (ul.contains(":9494/") || ul.contains(":950") || ul.contains(":951"))))
+    {
+        return true;
+    }
+    false
+}
+
+fn parse_string_map(v: Option<&Value>) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(obj) = v.and_then(|x| x.as_object()) else {
+        return out;
+    };
+    for (k, val) in obj {
+        if let Some(s) = val.as_str() {
+            out.insert(k.clone(), s.to_string());
+        } else if val.is_number() || val.is_boolean() {
+            out.insert(k.clone(), val.to_string());
+        }
+    }
+    out
+}
+
+fn parse_string_vec(v: Option<&Value>) -> Vec<String> {
+    v.and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|i| i.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Parses a single server object from any harness format (Claude, Cursor, VS Code, Windsurf,
+/// Gemini CLI, OpenCode, Zed, Cline, Roo Code).
+pub fn parse_single_server_entry(val: &Value) -> Option<ExternalMcpServerConfig> {
+    let obj = val.as_object()?;
+    if obj.get("disabled").and_then(|v| v.as_bool()) == Some(true) {
+        return None;
+    }
+
+    let mut command = String::new();
+    let mut args = parse_string_vec(obj.get("args"));
+
+    // Standard: command: "npx", args: [...]
+    // OpenCode: command: ["npx", "-y", "..."]
+    // Zed: command: { path: "...", args: [...], env: {...} }
+    let mut extra_env = HashMap::new();
+    match obj.get("command") {
+        Some(Value::String(s)) => command = s.trim().to_string(),
+        Some(Value::Array(arr)) => {
+            let parts: Vec<String> = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect();
+            if let Some((first, rest)) = parts.split_first() {
+                command = first.trim().to_string();
+                if args.is_empty() {
+                    args = rest.to_vec();
+                }
+            }
+        }
+        Some(Value::Object(cmd_obj)) => {
+            if let Some(p) = cmd_obj.get("path").and_then(|v| v.as_str()) {
+                command = p.trim().to_string();
+            }
+            if args.is_empty() {
+                args = parse_string_vec(cmd_obj.get("args"));
+            }
+            extra_env = parse_string_map(cmd_obj.get("env"));
+        }
+        _ => {}
+    }
+
+    let url = obj
+        .get("url")
+        .or_else(|| obj.get("serverUrl"))
+        .or_else(|| obj.get("httpUrl"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    if command.is_empty() && url.is_empty() {
+        return None;
+    }
+
+    let mut env = parse_string_map(obj.get("env").or_else(|| obj.get("environment")));
+    for (k, v) in extra_env {
+        env.entry(k).or_insert(v);
+    }
+    let headers = parse_string_map(obj.get("headers").or_else(|| obj.get("httpHeaders")));
+    let cwd = obj
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let enabled = obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let policy = obj
+        .get("policy")
+        .and_then(|v| v.as_str())
+        .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => "auto".to_string(),
+            "deny" => "deny".to_string(),
+            _ => "ask".to_string(),
+        })
+        .unwrap_or_else(|| "ask".to_string());
+    let timeout_ms = obj
+        .get("timeoutMs")
+        .or_else(|| obj.get("timeout"))
+        .and_then(|v| v.as_u64())
+        .map(|t| if t > 0 && t <= 120 { t * 1000 } else { t })
+        .unwrap_or(10_000)
+        .clamp(1000, 60_000);
+
+    Some(ExternalMcpServerConfig {
+        enabled,
+        command,
+        args,
+        env,
+        cwd,
+        url,
+        headers,
+        policy,
+        allow_tools: parse_string_vec(obj.get("allowTools")),
+        deny_tools: parse_string_vec(obj.get("denyTools")),
+        auto_tools: parse_string_vec(obj.get("autoTools").or_else(|| obj.get("alwaysAllow"))),
+        timeout_ms,
+    })
+}
+
+fn extract_map_from_object(
+    obj: &Map<String, Value>,
+    out: &mut Vec<(String, ExternalMcpServerConfig)>,
+) {
+    for (name, entry) in obj {
+        if !is_valid_server_name(name) {
+            continue;
+        }
+        if let Some(cfg) = parse_single_server_entry(entry) {
+            if !is_self_mcp_server(name, &cfg) {
+                out.push((name.clone(), cfg));
+            }
+        }
+    }
+}
+
+/// Parses a JSON snippet pasted by a user or read from any harness file.
+/// Supports `{ "mcpServers": {...} }`, `{ "servers": {...} }`, `{ "mcp": {...} }`,
+/// `{ "context_servers": {...} }`, or a bare `{ "<name>": { "command": ... } }` map.
+pub fn parse_mcp_json_snippet(raw: &str) -> Result<Vec<(String, ExternalMcpServerConfig)>> {
+    let val: Value = serde_json::from_str(raw.trim()).context("Invalid JSON")?;
+    let Some(root) = val.as_object() else {
+        bail!("Expected a JSON object");
+    };
+    let mut out = Vec::new();
+    let mut found_container = false;
+    for container_key in ["mcpServers", "servers", "mcp", "context_servers"] {
+        if let Some(sub) = root.get(container_key).and_then(|v| v.as_object()) {
+            found_container = true;
+            if container_key == "mcp" {
+                if let Some(inner) = sub.get("servers").and_then(|v| v.as_object()) {
+                    extract_map_from_object(inner, &mut out);
+                    continue;
+                }
+            }
+            extract_map_from_object(sub, &mut out);
+        }
+    }
+    if !found_container {
+        extract_map_from_object(root, &mut out);
+    }
+    Ok(out)
+}
+
+fn unquote_toml(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
+        let inner = &t[1..t.len() - 1];
+        if t.starts_with('"') {
+            return inner
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\");
+        }
+        return inner.to_string();
+    }
+    t.to_string()
+}
+
+fn parse_toml_string_array(raw: &str) -> Vec<String> {
+    let t = raw.trim();
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or("");
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut escape = false;
+    for ch in inner.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if q == '"' && ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                in_quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+        } else if ch == ',' {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                items.push(trimmed.to_string());
+            }
+            cur.clear();
+        } else if !ch.is_whitespace() {
+            cur.push(ch);
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        items.push(trimmed.to_string());
+    }
+    items
+}
+
+/// Lightweight parser for OpenAI Codex CLI `config.toml` `[mcp_servers.<name>]` sections.
+pub fn parse_codex_toml_servers(raw: &str) -> Vec<(String, ExternalMcpServerConfig)> {
+    let mut map: HashMap<String, ExternalMcpServerConfig> = HashMap::new();
+    let mut cur_server: Option<String> = None;
+    let mut cur_sub: Option<String> = None; // "env" | "http_headers"
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let header = trimmed[1..trimmed.len() - 1].trim();
+            cur_server = None;
+            cur_sub = None;
+            if let Some(rest) = header.strip_prefix("mcp_servers.") {
+                let parts: Vec<&str> = rest.split('.').collect();
+                let sname = unquote_toml(parts[0]);
+                if is_valid_server_name(&sname) {
+                    map.entry(sname.clone()).or_insert_with(|| ExternalMcpServerConfig {
+                        enabled: true,
+                        command: String::new(),
+                        args: Vec::new(),
+                        env: HashMap::new(),
+                        cwd: String::new(),
+                        url: String::new(),
+                        headers: HashMap::new(),
+                        policy: "ask".to_string(),
+                        allow_tools: Vec::new(),
+                        deny_tools: Vec::new(),
+                        auto_tools: Vec::new(),
+                        timeout_ms: 10_000,
+                    });
+                    cur_server = Some(sname);
+                    if parts.len() >= 2 {
+                        cur_sub = Some(parts[1].trim().to_string());
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(ref sname) = cur_server else {
+            continue;
+        };
+        let Some((k_raw, v_raw)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let k = unquote_toml(k_raw);
+        let v_clean = v_raw.split(" #").next().unwrap_or(v_raw).trim();
+        let Some(cfg) = map.get_mut(sname) else {
+            continue;
+        };
+        match cur_sub.as_deref() {
+            Some("env") => {
+                cfg.env.insert(k, unquote_toml(v_clean));
+            }
+            Some("http_headers") | Some("headers") => {
+                cfg.headers.insert(k, unquote_toml(v_clean));
+            }
+            None => match k.as_str() {
+                "command" => cfg.command = unquote_toml(v_clean),
+                "args" => cfg.args = parse_toml_string_array(v_clean),
+                "url" => cfg.url = unquote_toml(v_clean),
+                "cwd" => cfg.cwd = unquote_toml(v_clean),
+                "enabled" => cfg.enabled = v_clean != "false",
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    let mut out: Vec<(String, ExternalMcpServerConfig)> = map
+        .into_iter()
+        .filter(|(name, cfg)| {
+            (!cfg.command.is_empty() || !cfg.url.is_empty()) && !is_self_mcp_server(name, cfg)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn scan_config_file(
+    path: &Path,
+    harness: &str,
+    project_match: bool,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<DiscoveredMcpServer>,
+) {
+    if !path.is_file() {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    let entries = if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+    {
+        parse_codex_toml_servers(&raw)
+    } else {
+        parse_mcp_json_snippet(&raw).unwrap_or_default()
+    };
+    let src_disp = display_path(path);
+    for (name, cfg) in entries {
+        let key = name.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(DiscoveredMcpServer {
+                name,
+                harness: harness.to_string(),
+                source_path: src_disp.clone(),
+                project_match,
+                config: cfg,
+            });
+        }
+    }
+}
+
+/// Discovers external MCP servers installed across all major AI harnesses on this machine
+/// (read-only scan; never spawns servers).
+pub fn discover_machine_mcp_servers(
+    project_root: Option<&Path>,
+    extra_files: &[String],
+    include_standard_harnesses: bool,
+) -> Vec<DiscoveredMcpServer> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let home = user_home();
+    let claude_json_path = home.join(".claude.json");
+    let claude_json_val: Option<Value> = if include_standard_harnesses && claude_json_path.is_file() {
+        fs::read_to_string(&claude_json_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    } else {
+        None
+    };
+
+    // 1. Project-local harness configs (highest priority)
+    if let Some(root) = project_root {
+        if include_standard_harnesses {
+            scan_config_file(&root.join(".mcp.json"), "Project (.mcp.json)", true, &mut seen, &mut out);
+            scan_config_file(&root.join(".cursor").join("mcp.json"), "Cursor (project)", true, &mut seen, &mut out);
+            scan_config_file(&root.join(".vscode").join("mcp.json"), "VS Code (project)", true, &mut seen, &mut out);
+            scan_config_file(&root.join(".gemini").join("settings.json"), "Gemini CLI (project)", true, &mut seen, &mut out);
+            scan_config_file(&root.join(".codex").join("config.toml"), "Codex (project)", true, &mut seen, &mut out);
+
+            // Matching project entry inside ~/.claude.json
+            if let Some(projects) = claude_json_val
+                .as_ref()
+                .and_then(|v| v.get("projects"))
+                .and_then(|v| v.as_object())
+            {
+                let target_norm = normalize_project_key(root);
+                let src_disp = display_path(&claude_json_path);
+                for (pk, pv) in projects {
+                    if normalize_project_key(Path::new(pk)) != target_norm {
+                        continue;
+                    }
+                    if let Some(ms) = pv.get("mcpServers").and_then(|v| v.as_object()) {
+                        let mut parsed = Vec::new();
+                        extract_map_from_object(ms, &mut parsed);
+                        for (name, cfg) in parsed {
+                            if seen.insert(name.to_ascii_lowercase()) {
+                                out.push(DiscoveredMcpServer {
+                                    name,
+                                    harness: "Claude Code (project)".to_string(),
+                                    source_path: src_disp.clone(),
+                                    project_match: true,
+                                    config: cfg,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. User-configured custom MCP config files (always scanned even if autoDiscoverMcp=false)
+    for raw_file in extra_files {
+        let expanded = expand_env_vars(raw_file.trim());
+        if expanded.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(&expanded);
+        let resolved = if p.is_absolute() {
+            p
+        } else if let Some(root) = project_root {
+            root.join(p)
+        } else {
+            p
+        };
+        scan_config_file(&resolved, "Custom", false, &mut seen, &mut out);
+    }
+
+    if !include_standard_harnesses {
+        return out;
+    }
+
+    // 3. Global harness configurations
+    if let Some(ref cj) = claude_json_val {
+        let src_disp = display_path(&claude_json_path);
+        if let Some(ms) = cj.get("mcpServers").and_then(|v| v.as_object()) {
+            let mut parsed = Vec::new();
+            extract_map_from_object(ms, &mut parsed);
+            for (name, cfg) in parsed {
+                if seen.insert(name.to_ascii_lowercase()) {
+                    out.push(DiscoveredMcpServer {
+                        name,
+                        harness: "Claude Code".to_string(),
+                        source_path: src_disp.clone(),
+                        project_match: false,
+                        config: cfg,
+                    });
+                }
+            }
+        }
+    }
+
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let mut global_sources: Vec<(PathBuf, &str)> = vec![
+        (home.join(".cursor").join("mcp.json"), "Cursor"),
+        (home.join(".codeium").join("windsurf").join("mcp_config.json"), "Windsurf"),
+        (home.join(".gemini").join("settings.json"), "Gemini CLI"),
+        (home.join(".gemini").join("antigravity").join("mcp_config.json"), "Antigravity"),
+        (home.join(".codex").join("config.toml"), "Codex"),
+        (home.join(".config").join("opencode").join("opencode.json"), "OpenCode"),
+        (home.join(".config").join("zed").join("settings.json"), "Zed"),
+        (home.join(".config").join("Claude").join("claude_desktop_config.json"), "Claude Desktop"),
+        (home.join(".config").join("Code").join("User").join("mcp.json"), "VS Code"),
+        (home.join("Library").join("Application Support").join("Claude").join("claude_desktop_config.json"), "Claude Desktop"),
+        (home.join("Library").join("Application Support").join("Code").join("User").join("mcp.json"), "VS Code"),
+    ];
+    if let Some(ad) = appdata {
+        global_sources.push((ad.join("Claude").join("claude_desktop_config.json"), "Claude Desktop"));
+        global_sources.push((ad.join("Code").join("User").join("mcp.json"), "VS Code"));
+        global_sources.push((
+            ad.join("Code")
+                .join("User")
+                .join("globalStorage")
+                .join("saoudrizwan.claude-dev")
+                .join("settings")
+                .join("cline_mcp_settings.json"),
+            "Cline",
+        ));
+        global_sources.push((
+            ad.join("Code")
+                .join("User")
+                .join("globalStorage")
+                .join("rooveterinaryinc.roo-cline")
+                .join("settings")
+                .join("mcp_settings.json"),
+            "Roo Code",
+        ));
+        global_sources.push((ad.join("Zed").join("settings.json"), "Zed"));
+    }
+
+    for (path, harness) in global_sources {
+        scan_config_file(&path, harness, false, &mut seen, &mut out);
+    }
+
+    // 4. Other project entries in ~/.claude.json (fallback: makes e.g. Roblox_Studio / obsidian
+    // configured for another project discoverable on the machine too)
+    if let Some(projects) = claude_json_val
+        .as_ref()
+        .and_then(|v| v.get("projects"))
+        .and_then(|v| v.as_object())
+    {
+        let src_disp = display_path(&claude_json_path);
+        let mut pkeys: Vec<&String> = projects.keys().collect();
+        pkeys.sort();
+        for pk in pkeys {
+            if let Some(ms) = projects
+                .get(pk)
+                .and_then(|v| v.get("mcpServers"))
+                .and_then(|v| v.as_object())
+            {
+                let mut parsed = Vec::new();
+                extract_map_from_object(ms, &mut parsed);
+                for (name, cfg) in parsed {
+                    if seen.insert(name.to_ascii_lowercase()) {
+                        out.push(DiscoveredMcpServer {
+                            name,
+                            harness: "Claude Code".to_string(),
+                            source_path: src_disp.clone(),
+                            project_match: false,
+                            config: cfg,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        b.project_match
+            .cmp(&a.project_match)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    out
+}
+
+/// Safe UI summary of a server config (exposes env/header key names only, never secret values).
+pub fn server_ui_summary(cfg: &ExternalMcpServerConfig) -> Value {
+    let mut env_keys: Vec<String> = cfg.env.keys().cloned().collect();
+    env_keys.sort();
+    let mut header_keys: Vec<String> = cfg.headers.keys().cloned().collect();
+    header_keys.sort();
+    let transport = if !cfg.url.trim().is_empty() { "http" } else { "stdio" };
+    json!({
+        "enabled": cfg.enabled,
+        "transport": transport,
+        "command": cfg.command,
+        "args": cfg.args,
+        "cwd": cfg.cwd,
+        "url": cfg.url,
+        "policy": cfg.policy,
+        "allowTools": cfg.allow_tools,
+        "denyTools": cfg.deny_tools,
+        "autoTools": cfg.auto_tools,
+        "timeoutMs": cfg.timeout_ms,
+        "envKeys": env_keys,
+        "headerKeys": header_keys,
+    })
 }
 
 #[cfg(test)]
@@ -680,5 +1381,51 @@ mod tests {
             "isError": true
         });
         assert!(flatten_mcp_call_result(&err).is_err());
+    }
+
+    #[test]
+    fn multi_harness_parsers_handle_json_variants_toml_and_skip_self() {
+        let vscode = r#"{
+            "servers": {
+                "blender": { "command": "uvx", "args": ["blender-mcp"], "env": { "SECRET": "x" } },
+                "rebound-mcp": { "url": "http://127.0.0.1:9501/mcp/tok" }
+            }
+        }"#;
+        let parsed_vs = parse_mcp_json_snippet(vscode).unwrap();
+        assert_eq!(parsed_vs.len(), 1);
+        assert_eq!(parsed_vs[0].0, "blender");
+        assert_eq!(parsed_vs[0].1.command, "uvx");
+
+        let opencode = r#"{
+            "mcp": {
+                "azgaar": { "type": "local", "command": ["node", "azgaar-mcp.js"], "environment": { "A": "1" } },
+                "remote_api": { "type": "remote", "url": "https://mcp.example.com/mcp" }
+            }
+        }"#;
+        let parsed_oc = parse_mcp_json_snippet(opencode).unwrap();
+        assert_eq!(parsed_oc.len(), 2);
+
+        let zed = r#"{
+            "context_servers": {
+                "roblox": { "command": { "path": "rbx-studio-mcp.exe", "args": ["--stdio"] } }
+            }
+        }"#;
+        let parsed_zed = parse_mcp_json_snippet(zed).unwrap();
+        assert_eq!(parsed_zed.len(), 1);
+        assert_eq!(parsed_zed[0].1.command, "rbx-studio-mcp.exe");
+
+        let codex = r#"
+[mcp_servers.blender]
+command = "uvx"
+args = ["blender-mcp", "--port", "9876"]
+
+[mcp_servers.blender.env]
+BLENDER_HOST = "127.0.0.1"
+"#;
+        let parsed_cx = parse_codex_toml_servers(codex);
+        assert_eq!(parsed_cx.len(), 1);
+        assert_eq!(parsed_cx[0].0, "blender");
+        assert_eq!(parsed_cx[0].1.args, vec!["blender-mcp", "--port", "9876"]);
+        assert_eq!(parsed_cx[0].1.env.get("BLENDER_HOST").map(String::as_str), Some("127.0.0.1"));
     }
 }

@@ -67,6 +67,15 @@ Launched without a folder it refuses (upstream shared its own code). On Windows,
 
 Paste the MCP link into your client: Gemini Web -> `gemini.google.com/customize/connectors` -> add a custom connector. Both Cloudflare quick tunnels and Tailscale Funnel (fixed URL) are supported.
 
+### Delegating to an AI agent
+
+Point any coding agent (Claude Code, Codex, Gemini CLI, Cursor) or connected web AI to **[LLM-GUIDE.md](LLM-GUIDE.md)** (and **[llms.txt](llms.txt)** for a compact index, or **[GUIDE-AGENT-bac-a-sable.md](GUIDE-AGENT-bac-a-sable.md)** for the Windows Docker sandbox):
+
+- **Install & configure on your machine:**
+  > Read `LLM-GUIDE.md` in this repo and set up `rebound-mcp` for my project folder `<path>` using `<Tailscale Funnel / Cloudflare / Docker sandbox>`. Verify every "Done when" check and ask me before any owner-only step.
+- **Work inside a connected project:**
+  > Follow the connected-LLM rules in `LLM-GUIDE.md`: read `AGENTS.md` first, use `batch_read` for reads, bundle writes with `apply_patch` / `write_files` + `idempotency_key`, and never print tokens.
+
 ## Rules & Hooks (Claude Code / Antigravity compatible)
 
 Add a `"rules"` object to `~/.easy-mcp/config.json` (hot-reloaded without restarting; core options are also exposed in **Settings -> Rules & Skills**) so web AIs obey the same project rules and guards as local agents:

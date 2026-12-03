@@ -1803,7 +1803,7 @@ async function handleRpc(msg, sessionId = '') {
       return reply({
         protocolVersion: ver,
         capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false }, prompts: { listChanged: false }, logging: {} },
-        serverInfo: { name: 'rebound-mcp', version: '3.9.0' },
+        serverInfo: { name: 'rebound-mcp', version: '3.9.1' },
         instructions: serverInstructions()
       });
     }

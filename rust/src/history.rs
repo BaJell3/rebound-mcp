@@ -7,7 +7,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-use crate::config::{current_rules, easy_mcp_home, random_hex, write_atomic};
+use crate::config::{current_rules_for_project, easy_mcp_home, random_hex, write_atomic};
 use crate::security::{assert_not_git_internal, assert_write_allowed, rel_of, resolve_in_project, sha256_hex};
 
 const HIST_MAX: usize = 1000;
@@ -62,7 +62,7 @@ pub fn load_changes(project_root: &Path) -> Result<Vec<ChangeRecord>> {
 
 pub fn save_changes(project_root: &Path, list: &mut Vec<ChangeRecord>) -> Result<()> {
     let dir = hist_dir(project_root);
-    let max_changes = crate::config::load_config()
+    let max_changes = crate::config::effective_config_for_project(project_root)
         .get("historyMaxChanges")
         .and_then(|v| v.as_u64())
         .map(|n| (n as usize).clamp(10, 10_000))
@@ -210,7 +210,7 @@ pub fn undo_change(
         bail!("Change #{} already undone", c.id);
     }
 
-    let rules = current_rules();
+    let rules = current_rules_for_project(project_root);
     let mut affected = Vec::new();
     for s in &c.steps {
         let abs = resolve_in_project(project_root, &s.path, skip_jail)?;

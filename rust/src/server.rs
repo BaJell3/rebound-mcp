@@ -20,7 +20,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
 
 use crate::config::{
-    activity_file, add_recent_project, admin_file, display_path, load_config, load_or_create_token,
+    activity_file, add_recent_project, admin_file, display_path, load_or_create_token,
     random_hex, save_config_patch, slugify_folder, write_atomic, AdminRecord, APP_VERSION,
 };
 use crate::history::{load_changes, undo_change};
@@ -226,7 +226,7 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
     let token = load_or_create_token(opts.token.as_deref(), opts.rotate_token);
     let admin_secret = random_hex(32);
 
-    let cfg = load_config();
+    let cfg = crate::config::effective_config_for_project(&project_canon);
     let sandbox = std::env::var("EASY_MCP_SANDBOX")
         .ok()
         .map(|s| s.trim().to_string())
@@ -847,6 +847,53 @@ async fn handle_admin(
                                         patch.insert("mcpServers".into(), m.clone());
                                     }
                                     let _ = save_config_patch(patch);
+                                } else {
+                                    let root = state.tool_ctx.project_root.read().unwrap().clone();
+                                    let _ = crate::config::update_project_overrides(&root, |m| {
+                                        if let Some(srv_obj) = m
+                                            .get_mut("mcpServers")
+                                            .and_then(|ms| ms.get_mut(srv_name))
+                                            .and_then(|v| v.as_object_mut())
+                                        {
+                                            let arr = srv_obj
+                                                .entry("autoTools")
+                                                .or_insert_with(|| json!([]))
+                                                .as_array_mut();
+                                            if let Some(list) = arr {
+                                                if !list.iter().any(|x| {
+                                                    x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(tool_name))
+                                                }) {
+                                                    list.push(json!(tool_name));
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        } else if req.kind == "ext_server" && !req.target.is_empty() {
+                            let approved_cfg = state
+                                .tool_ctx
+                                .access
+                                .lock()
+                                .unwrap()
+                                .approved_ext_servers
+                                .get(&req.target)
+                                .cloned();
+                            if let Some(srv_cfg) = approved_cfg {
+                                let root = state.tool_ctx.project_root.read().unwrap().clone();
+                                if let Ok(val) = serde_json::to_value(&srv_cfg) {
+                                    let target_name = req.target.clone();
+                                    let _ = crate::config::update_project_overrides(&root, |m| {
+                                        let ms = m
+                                            .entry("mcpServers".to_string())
+                                            .or_insert_with(|| Value::Object(Map::new()));
+                                        if !ms.is_object() {
+                                            *ms = Value::Object(Map::new());
+                                        }
+                                        if let Some(map) = ms.as_object_mut() {
+                                            map.insert(target_name, val);
+                                        }
+                                    });
                                 }
                             }
                         }
@@ -876,12 +923,15 @@ async fn handle_admin(
             let ro = *state.tool_ctx.read_only.read().unwrap();
             let ds = *state.tool_ctx.disable_shell.read().unwrap();
             let sj = *state.tool_ctx.skip_jail.read().unwrap();
-            let mut patch = Map::new();
-            patch.insert("readOnly".into(), json!(ro));
-            if state.tool_ctx.sandbox.is_none() {
-                patch.insert("disableShell".into(), json!(ds));
+            let persist = b.get("persist").and_then(|x| x.as_bool()).unwrap_or(true);
+            if persist {
+                let mut patch = Map::new();
+                patch.insert("readOnly".into(), json!(ro));
+                if state.tool_ctx.sandbox.is_none() {
+                    patch.insert("disableShell".into(), json!(ds));
+                }
+                let _ = save_config_patch(patch);
             }
-            let _ = save_config_patch(patch);
             Json(json!({ "success": true, "readOnly": ro, "disableShell": ds, "skipJail": sj })).into_response()
         }
         (Method::POST, "/api/set-project") => {

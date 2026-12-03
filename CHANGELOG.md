@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.9.1] - 2026-12-03
+
+### Added
+
+**Plain words**:
+- Added a complete English AI agent delegation guide (`LLM-GUIDE.md`), a compact `llms.txt` index, and ready-to-paste delegation prompts in `README.md`.
+
+**Technical**:
+- Added `LLM-GUIDE.md` and `llms.txt` covering installation modes, `~/.easy-mcp/config.json` schema (`rules`, `tasks`, `postToolHook`, `mcpServers`, `projects`), connected-LLM operating rules (`batch_read`, `apply_patch`, `idempotency_key`, `plan_manage`, `ext_search`/`ext_call`), and troubleshooting; registered both in `publish.json` and linked from `README.md`.
+
+### Fixed
+
+**Plain words**:
+- Permanent folders no longer flash a false "tunnel down" badge right after starting, and slow/offline networks no longer delay Funnel startup.
+- Checking Tailscale Funnel status on Windows no longer flashes a hidden console window.
+
+**Technical**:
+- Decoupled the 24h update check into its own Tokio task in `rust/src/ui.rs`, added a 10 s startup tunnel grace window (`perm_started_at`, `is_in_tunnel_grace`, `schedule_funnel_refresh`) with unit test coverage, and added `CREATE_NO_WINDOW` (`0x0800_0000`) + error logging to `refresh_funnel_routes`.
+
 ## [3.9.0] - 2026-12-02
 
 ### Added

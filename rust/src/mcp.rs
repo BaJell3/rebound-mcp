@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use crate::config::{load_config, APP_VERSION};
+use crate::config::APP_VERSION;
 use crate::tools::{execute_tool, extract_target, tool_definitions, ToolContext};
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -327,7 +327,7 @@ pub fn server_instructions(
         lines.push(format!("Project skills: {}.", project_skills.join(", ")));
     }
 
-    let cfg = load_config();
+    let cfg = crate::config::effective_config_for_project(project_root);
     let drive = std::env::var("EASY_MCP_DRIVE")
         .ok()
         .or_else(|| {
@@ -387,7 +387,8 @@ pub fn server_instructions(
         }
     }
 
-    let ext_servers = crate::config::current_mcp_servers();
+    let rules = crate::config::current_rules_for_project(project_root);
+    let ext_servers = crate::config::current_mcp_servers_for_project(project_root);
     let enabled_ext: Vec<String> = ext_servers
         .iter()
         .filter(|(_, c)| c.enabled)
@@ -401,8 +402,22 @@ pub fn server_instructions(
             sorted.join(", ")
         ));
     }
+    let discovered_ext: Vec<String> = crate::mcp_hub::discover_machine_mcp_servers(
+        Some(project_root),
+        &rules.mcp_config_files,
+        rules.auto_discover_mcp,
+    )
+    .into_iter()
+    .filter(|d| !ext_servers.contains_key(&d.name))
+    .map(|d| format!("{} ({})", d.name, d.harness))
+    .collect();
+    if !discovered_ext.is_empty() {
+        lines.push(format!(
+            "Discovered machine MCP servers (require user approval via ext_search/request_access): {}.",
+            discovered_ext.join(", ")
+        ));
+    }
 
-    let rules = crate::config::current_rules();
     if !rules.instructions_file.is_empty() {
         let expanded = crate::config::expand_env_vars(&rules.instructions_file);
         if let Ok(txt) = fs::read_to_string(&expanded) {
@@ -508,8 +523,8 @@ pub async fn handle_rpc(
             let root = tool_ctx.project_root.read().unwrap().clone();
             match uri {
                 "rebound://project/overview" => {
-                    let rules = crate::config::current_rules();
-                    let ext = crate::config::current_mcp_servers();
+                    let rules = crate::config::current_rules_for_project(&root);
+                    let ext = crate::config::current_mcp_servers_for_project(&root);
                     let tasks: Vec<&str> = rules.tasks.iter().map(|t| t.name.as_str()).collect();
                     let mut srvs: Vec<&str> = ext
                         .iter()

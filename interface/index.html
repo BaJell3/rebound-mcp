@@ -91,9 +91,16 @@
         <div class="perm-titre-wrap">
           <h2 data-t="ui.proj.list_title">My projects</h2>
           <span class="compte-pill" id="permanentes-compte">0</span>
+          <span class="proj-actifs-pill" id="projets-actifs-pill" hidden></span>
         </div>
         <div class="proj-entete-actions">
+          <div class="seg-group" id="filtre-projets-etat" hidden role="group">
+            <button type="button" class="mini-btn seg-btn" data-proj-filtre="tous" aria-pressed="true" data-t="ui.proj.filter_all">All</button>
+            <button type="button" class="mini-btn seg-btn" data-proj-filtre="actifs" aria-pressed="false" data-t="ui.proj.filter_running">Active</button>
+            <button type="button" class="mini-btn seg-btn" data-proj-filtre="arretes" aria-pressed="false" data-t="ui.proj.filter_stopped">Stopped</button>
+          </div>
           <input type="search" id="filtre-projets" class="input-compact" hidden data-t-placeholder="ui.proj.filter_placeholder" placeholder="Filter projects…" autocomplete="off">
+          <button type="button" class="mini-btn" id="btn-proj-multi" hidden data-t="ui.proj.open_multi" data-t-title="ui.proj.open_multi_title" title="Open all running projects side by side in Studio (Ctrl+M)">✦ Multi Studio</button>
           <button type="button" class="mini-btn" id="btn-perm-all" data-action="demarrer-toutes-permanentes" data-t="ui.perm.start_all" hidden>Start all</button>
           <button type="button" class="mini-btn danger" id="btn-perm-stop-all" data-action="arreter-toutes-permanentes" data-t="ui.perm.stop_all" hidden>Stop all</button>
         </div>
@@ -114,7 +121,8 @@
         </div>
       </div>
       <div class="proj-form-actions">
-        <button type="button" class="principal" id="btn-ajouter-perm" data-t="ui.proj.add_btn">+ Add</button>
+        <button type="button" class="principal" id="btn-ajouter-demarrer-perm" data-t="ui.proj.add_start_btn" data-t-title="ui.proj.add_start_title" title="Add this folder to permanent projects and start it right away">+ Add &amp; start</button>
+        <button type="button" id="btn-ajouter-perm" data-t="ui.proj.add_btn" data-t-title="ui.proj.add_only_title" title="Add this folder to permanent projects without starting it">+ Add</button>
         <button type="button" id="btn-lancer-temp" data-action="simple" data-t="ui.proj.quick_temp" data-t-title="ui.proj.quick_temp_title" title="Start this folder now without saving it to permanent projects">⚡ Quick launch</button>
         <button type="button" id="btn-lancer-sandbox" data-action="allumer" data-t="ui.proj.quick_sandbox" data-t-title="ui.proj.quick_sandbox_title" title="Launch this folder in the isolated Linux Docker container (safe shell + Drive sync)">🛡 Sandbox</button>
       </div>
@@ -562,6 +570,32 @@
   <!-- Settings: searchable grouped cards + flat jump pills + sticky save bar -->
   <section class="panneau" data-panneau="reglages" hidden>
     <div class="carte barre-reglages">
+      <div class="reglages-scope-bar">
+        <label class="reglages-scope-pick">
+          <span class="doux" data-t="ui.settings.scope_label">Scope</span>
+          <select id="select-scope-projet" aria-label="Scope"></select>
+        </label>
+        <span id="scope-override-pill" class="badge-mode" hidden></span>
+        <label class="perm-auto-lbl" id="wrap-filtre-modifies" hidden>
+          <input type="checkbox" id="cb-filtre-modifies">
+          <span data-t="ui.settings.only_overridden">Overridden only</span>
+        </label>
+        <button type="button" class="mini-btn" id="btn-reset-all-projet" hidden data-t="ui.settings.reset_all_project">Reset all</button>
+      </div>
+      <p id="scope-hint" class="doux reglages-scope-hint" data-t="ui.settings.scope_hint_global">These defaults apply to every project unless overridden per project.</p>
+      <div class="reglages-project-tools" id="reglages-project-tools" hidden>
+        <div class="reglages-presets">
+          <span class="doux" data-t="ui.settings.presets_label">Quick presets:</span>
+          <button type="button" class="mini-btn" data-preset="audit" data-t="ui.settings.preset_audit">🔒 Audit (RO)</button>
+          <button type="button" class="mini-btn" data-preset="dev" data-t="ui.settings.preset_dev">↺ Dev auto</button>
+          <button type="button" class="mini-btn" data-preset="full" data-t="ui.settings.preset_full">⚡ Full trust</button>
+          <button type="button" class="mini-btn" data-preset="inherit" data-t="ui.settings.preset_inherit">Inherit global</button>
+        </div>
+        <div class="reglages-clone">
+          <select id="select-clone-projet" aria-label="Clone from"></select>
+          <button type="button" class="mini-btn" id="btn-clone-projet" data-t="ui.settings.clone_btn">Copy</button>
+        </div>
+      </div>
       <div class="barre-reglages-top">
         <input type="search" id="filtre-reglages" data-t-placeholder="ui.settings.search_placeholder" placeholder="Search settings..." autocomplete="off">
         <div class="pied-reglages">
@@ -610,6 +644,87 @@
     </div>
     <form id="formulaire" class="reglages-groupes" autocomplete="off"></form>
     <p id="reglages-vide" class="carte doux vide" hidden data-t="ui.settings.no_match">No settings match your search.</p>
+
+    <details class="carte groupe-reglages" id="carte-mcp-externes" open>
+      <summary>
+        <h2 data-t="ui.settings.mcp_title">External MCP servers (hub &amp; machine discovery)</h2>
+        <span class="compte-pill" id="mcp-ext-compte">0</span>
+        <span class="badge-mode badge-proj-ov" id="mcp-disc-compte" hidden>0</span>
+      </summary>
+      <p class="doux" data-t="ui.settings.mcp_help">Connect MCP servers installed on your machine (Blender, Roblox, Azgaar, Obsidian, etc.) via live approval or 1-click import. Inherits global defaults unless overridden per project.</p>
+
+      <div class="mcp-ext-section">
+        <div class="mcp-ext-subhead">
+          <h3 data-t="ui.settings.mcp_configured_title">Configured servers</h3>
+        </div>
+        <div id="liste-mcp-configures" class="liste-mcp-ext"></div>
+      </div>
+
+      <div class="mcp-ext-section">
+        <div class="mcp-ext-subhead">
+          <h3 data-t="ui.settings.mcp_discovered_title">Discovered on this machine (all harnesses)</h3>
+          <div class="mcp-ext-head-acts">
+            <input type="search" id="filtre-mcp-decouverts" class="mcp-disc-search" data-t-placeholder="ui.settings.mcp_filter_placeholder" placeholder="Filter discovered MCPs…" autocomplete="off">
+            <button type="button" class="mini-btn" id="btn-mcp-rescan" data-t="ui.settings.mcp_rescan">↻ Rescan</button>
+            <button type="button" class="mini-btn principal" id="btn-mcp-import-all" hidden data-t="ui.settings.mcp_import_all">Import all</button>
+          </div>
+        </div>
+        <div id="mcp-harness-pills" class="mcp-harness-pills"></div>
+        <div id="liste-mcp-decouverts" class="liste-mcp-ext"></div>
+      </div>
+
+      <details class="mcp-add-details" id="mcp-add-details">
+        <summary data-t="ui.settings.mcp_add_title">+ Add manually (form or JSON / TOML)</summary>
+        <div class="mcp-add-tabs" role="tablist">
+          <button type="button" class="mini-btn seg-btn" id="tab-mcp-form" aria-pressed="true" data-t="ui.settings.mcp_tab_form">Form</button>
+          <button type="button" class="mini-btn seg-btn" id="tab-mcp-json" aria-pressed="false" data-t="ui.settings.mcp_tab_json">Paste JSON / TOML</button>
+        </div>
+        <div id="pane-mcp-form" class="mcp-add-form">
+          <div class="mcp-form-row">
+            <input id="mcp-in-name" type="text" data-t-placeholder="ui.settings.mcp_name_ph" placeholder="Name (e.g. blender, azgaar-mcp)" autocomplete="off">
+            <select id="mcp-in-transport">
+              <option value="stdio">stdio</option>
+              <option value="http">HTTP</option>
+            </select>
+            <select id="mcp-in-policy">
+              <option value="ask" data-t="ui.settings.mcp_policy_ask">Ask (UI approval)</option>
+              <option value="auto" data-t="ui.settings.mcp_policy_auto">Auto</option>
+              <option value="deny" data-t="ui.settings.mcp_policy_deny">Deny</option>
+            </select>
+            <input id="mcp-in-timeout" type="number" min="1000" max="60000" value="10000" title="Timeout (ms)">
+          </div>
+          <div id="mcp-stdio-fields" class="mcp-form-row">
+            <input id="mcp-in-cmd" type="text" data-t-placeholder="ui.settings.mcp_cmd_ph" placeholder="Command (e.g. npx, uvx, node)" autocomplete="off">
+            <input id="mcp-in-args" type="text" data-t-placeholder="ui.settings.mcp_args_ph" placeholder="Arguments (e.g. -y blender-mcp)" autocomplete="off">
+            <input id="mcp-in-cwd" type="text" data-t-placeholder="ui.settings.mcp_cwd_ph" placeholder="Working directory (optional)" autocomplete="off">
+          </div>
+          <div id="mcp-http-fields" class="mcp-form-row" hidden>
+            <input id="mcp-in-url" type="url" data-t-placeholder="ui.settings.mcp_url_ph" placeholder="Streamable HTTP URL (e.g. http://127.0.0.1:8080/mcp)" autocomplete="off">
+          </div>
+          <div class="mcp-form-row">
+            <input id="mcp-in-allow" type="text" data-t-placeholder="ui.settings.mcp_allow_tools" placeholder="Allowed tools (patterns, e.g. read_*, *)" autocomplete="off">
+            <input id="mcp-in-deny" type="text" data-t-placeholder="ui.settings.mcp_deny_tools" placeholder="Blocked tools (e.g. delete_*)" autocomplete="off">
+            <input id="mcp-in-auto" type="text" data-t-placeholder="ui.settings.mcp_auto_tools" placeholder="Auto-approved tools (e.g. get_*)" autocomplete="off">
+          </div>
+          <textarea id="mcp-in-env" rows="2" data-t-placeholder="ui.settings.mcp_env_ph" placeholder="Environment variables (one per line: KEY=VALUE)" spellcheck="false"></textarea>
+          <textarea id="mcp-in-headers" rows="2" hidden data-t-placeholder="ui.settings.mcp_headers_ph" placeholder="HTTP headers (one per line: Authorization=Bearer ...)" spellcheck="false"></textarea>
+          <div class="mcp-form-foot">
+            <button type="button" class="mini-btn principal" id="btn-mcp-save-form" data-t="ui.settings.mcp_add_btn">+ Save server</button>
+          </div>
+        </div>
+        <div id="pane-mcp-json" class="mcp-add-form" hidden>
+          <textarea id="mcp-in-json" rows="6" data-t-placeholder="ui.settings.mcp_json_ph" placeholder="Paste JSON (Claude, Cursor, VS Code, Windsurf, OpenCode, Zed) or TOML (Codex) snippet…" spellcheck="false"></textarea>
+          <div class="mcp-form-foot">
+            <select id="mcp-json-policy">
+              <option value="ask" data-t="ui.settings.mcp_policy_ask">Ask (UI approval)</option>
+              <option value="auto" data-t="ui.settings.mcp_policy_auto">Auto</option>
+              <option value="deny" data-t="ui.settings.mcp_policy_deny">Deny</option>
+            </select>
+            <button type="button" class="mini-btn principal" id="btn-mcp-import-json" data-t="ui.settings.mcp_json_import_btn">Import snippet</button>
+          </div>
+        </div>
+      </details>
+    </details>
 
     <details class="carte groupe-reglages" id="carte-taches-hote">
       <summary><h2 data-t="ui.settings.tasks_title">Windows host tasks (allowlisted commands)</h2><span class="compte-pill" id="taches-hote-compte">0</span></summary>
@@ -722,7 +837,7 @@
 <div class="drop-overlay" id="drop-overlay" hidden aria-hidden="true">
   <div class="drop-carte">
     <span class="drop-ico" aria-hidden="true">📂</span>
-    <strong data-t="ui.launch.drop_hint">Drop a folder here to load it into Launch</strong>
+    <strong data-t="ui.launch.drop_hint">Drop a folder here to add it to Projects</strong>
   </div>
 </div>
 

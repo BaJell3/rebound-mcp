@@ -1,0 +1,32 @@
+# rebound-mcp
+
+> Hardened MIT fork of `mrkaylabs/easy-mcp` (v3.9.1) connecting a local project folder to web AI clients (Gemini Web, Claude.ai, ChatGPT, Mistral Le Chat, Perplexity, Cursor, VS Code) over standard MCP connectors, with undo history, a native multi-project Studio UI, an isolated Windows Docker sandbox, and an Agent Harness (idempotent retries, `apply_patch`, `plan_manage`, typed shell-free `run_task`, MCP Resources, and progressive `ext_search`/`ext_call` proxying).
+
+## Primary Guides for AI Agents
+
+- [LLM-GUIDE.md](LLM-GUIDE.md): Complete end-to-end guide for AI agents delegated installation, configuration (`~/.easy-mcp/config.json`), troubleshooting, or operating inside a project connected via `rebound-mcp`.
+- [GUIDE-AGENT-bac-a-sable.md](GUIDE-AGENT-bac-a-sable.md): Step-by-step agent walkthrough for installing and verifying the isolated Windows Docker sandbox and optional Google Drive (`rclone`) sync.
+- [README.md](README.md): Project overview, security hardening summary, quick start, rules/hooks reference, and test commands.
+- [CHANGELOG.md](CHANGELOG.md): Release history (plain-words and technical notes).
+
+## Configuration & Templates
+
+- [bac-a-sable/config.exemple.json](bac-a-sable/config.exemple.json): Template for Windows Docker sandbox settings (CPU/RAM caps, shared folder, tools cache, Drive sync).
+- User config (hot-reloaded without restart): `~/.easy-mcp/config.json` (`%USERPROFILE%\.easy-mcp\config.json` on Windows) for `trustMode`, `lecture` read-only folders, `rules` (`blockedPaths`, `readOnlyFiles`, `warnOnRead`, `blockedCommands`, `blockUnsafeGit`, `preToolHook`, `postToolHook`, `tasks`), `mcpServers`, and per-project overrides under `projects`.
+
+## Key CLI Commands
+
+- `easy-mcp` / `easy-mcp ui`: Launch native Studio desktop window (or `easy-mcp ui --web` for browser mode).
+- `easy-mcp serve <folder> --funnel [--path-slug <slug>]`: Expose a project folder via Tailscale Funnel.
+- `easy-mcp serve <folder> --cloudflare`: Expose a project folder via Cloudflare Quick Tunnel.
+- `easy-mcp serve <folder> --no-tunnel`: Run local-only MCP server.
+- `easy-mcp sandbox start|stop|rotate-key`: Manage the isolated Docker sandbox on Windows.
+- `node easy-mcp.js <folder>`: Node.js fallback launcher (Node 18+).
+
+## Operating Rules for Connected LLMs
+
+- Read `AGENTS.md` at the project root first if present, and call `use_skill(name)` when the user invokes `/skill-name`.
+- Always bundle multiple read-only calls into `batch_read` (up to 50 in parallel, zero confirmation prompts); never use `batch` for pure reads.
+- Bundle multiple writes into `write_files`, `edit_file` (`edits[]`), `apply_patch` (atomic multi-file diff), or a single `batch`, always passing a unique `idempotency_key`.
+- Respect the ~15 s server reply budget (20 s web client cutoff): check `get_recent_calls`, `list_changes`, `git_status`, or `list_jobs` after any apparent timeout before retrying.
+- Never print, log, or commit `~/.easy-mcp/token` or the full `/mcp/<token>` URL.

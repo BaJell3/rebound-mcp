@@ -103,6 +103,306 @@ pub fn load_config() -> Map<String, Value> {
     load_json_object(&config_file())
 }
 
+/// Normalizes a project folder path into a stable lookup key (canonicalized when existing,
+/// forward slashes, no trailing slash, case-insensitive on Windows).
+pub fn normalize_project_key(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let disp = display_path(&resolved).replace('\\', "/");
+    let trimmed = if disp.len() > 1 && !disp.ends_with(":/") {
+        disp.trim_end_matches('/')
+    } else {
+        disp.as_str()
+    };
+    #[cfg(target_os = "windows")]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        trimmed.to_string()
+    }
+}
+
+/// Returns the stored display path key for a project (preserving original casing when canonicalized).
+pub fn canonical_project_display(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let disp = display_path(&resolved);
+    if disp.len() > 3 {
+        disp.trim_end_matches(['/', '\\']).to_string()
+    } else {
+        disp
+    }
+}
+
+pub fn find_project_override_key(cfg: &Map<String, Value>, project_root: &Path) -> Option<String> {
+    let projects = cfg.get("projects")?.as_object()?;
+    let target = normalize_project_key(project_root);
+    if target.is_empty() {
+        return None;
+    }
+    for k in projects.keys() {
+        if normalize_project_key(Path::new(k)) == target {
+            return Some(k.clone());
+        }
+    }
+    None
+}
+
+pub fn load_project_overrides_from(cfg: &Map<String, Value>, project_root: &Path) -> Map<String, Value> {
+    let Some(key) = find_project_override_key(cfg, project_root) else {
+        return Map::new();
+    };
+    cfg.get("projects")
+        .and_then(|v| v.as_object())
+        .and_then(|p| p.get(&key))
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[allow(dead_code)]
+pub fn load_project_overrides(project_root: &Path) -> Map<String, Value> {
+    load_project_overrides_from(&load_config(), project_root)
+}
+
+/// Merges global config with per-project overrides:
+/// - Top-level scalars/objects override global values
+/// - `rules` merges field-by-field; `rules.tasks` appends/overrides by task `name`
+/// - `mcpServers` merges server-by-server and field-by-field within each server
+pub fn merge_project_config(global: &Map<String, Value>, proj: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = global.clone();
+    out.remove("projects");
+    for (k, v) in proj {
+        if k == "projects" {
+            continue;
+        }
+        if k == "rules" {
+            if let Some(proj_rules) = v.as_object() {
+                let mut merged_rules = out
+                    .get("rules")
+                    .and_then(|r| r.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                for (rk, rv) in proj_rules {
+                    if rk == "tasks" {
+                        if let Some(proj_tasks) = rv.as_array() {
+                            let mut combined = merged_rules
+                                .get("tasks")
+                                .and_then(|t| t.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            for pt in proj_tasks {
+                                if let Some(name) = pt.get("name").and_then(|x| x.as_str()) {
+                                    combined.retain(|gt| {
+                                        gt.get("name").and_then(|x| x.as_str()) != Some(name)
+                                    });
+                                }
+                                combined.push(pt.clone());
+                            }
+                            merged_rules.insert("tasks".to_string(), Value::Array(combined));
+                            continue;
+                        }
+                    }
+                    merged_rules.insert(rk.clone(), rv.clone());
+                }
+                out.insert("rules".to_string(), Value::Object(merged_rules));
+                continue;
+            }
+        }
+        if k == "mcpServers" {
+            if let Some(proj_srvs) = v.as_object() {
+                let mut merged_srvs = out
+                    .get("mcpServers")
+                    .and_then(|s| s.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                for (sk, sv) in proj_srvs {
+                    if let (Some(Value::Object(base_srv)), Some(ov_srv)) =
+                        (merged_srvs.get(sk), sv.as_object())
+                    {
+                        let mut combined_srv = base_srv.clone();
+                        for (fk, fv) in ov_srv {
+                            combined_srv.insert(fk.clone(), fv.clone());
+                        }
+                        merged_srvs.insert(sk.clone(), Value::Object(combined_srv));
+                    } else {
+                        merged_srvs.insert(sk.clone(), sv.clone());
+                    }
+                }
+                out.insert("mcpServers".to_string(), Value::Object(merged_srvs));
+                continue;
+            }
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    out
+}
+
+pub fn effective_config_for_project(project_root: &Path) -> Map<String, Value> {
+    let global = load_config();
+    let proj = load_project_overrides_from(&global, project_root);
+    if proj.is_empty() {
+        let mut out = global;
+        out.remove("projects");
+        return out;
+    }
+    merge_project_config(&global, &proj)
+}
+
+pub fn count_project_overrides(proj: &Map<String, Value>) -> usize {
+    let mut n = 0usize;
+    for (k, v) in proj {
+        if k == "rules" || k == "mcpServers" {
+            if let Some(sub) = v.as_object() {
+                n += sub.len();
+                continue;
+            }
+        }
+        n += 1;
+    }
+    n
+}
+
+pub fn project_override_badges(proj: &Map<String, Value>) -> Vec<String> {
+    let mut badges = Vec::new();
+    if proj.get("readOnly").and_then(|v| v.as_bool()) == Some(true) {
+        badges.push("ro".to_string());
+    }
+    if proj.get("disableShell").and_then(|v| v.as_bool()) == Some(false) {
+        badges.push("shell".to_string());
+    }
+    if let Some(tm) = proj.get("trustMode").and_then(|v| v.as_str()) {
+        badges.push(format!("trust:{}", normalize_trust_mode(tm)));
+    }
+    if proj
+        .get("rules")
+        .and_then(|r| r.get("tasks"))
+        .and_then(|t| t.as_array())
+        .is_some_and(|a| !a.is_empty())
+    {
+        badges.push("tasks".to_string());
+    }
+    if proj
+        .get("mcpServers")
+        .and_then(|m| m.as_object())
+        .is_some_and(|m| !m.is_empty())
+    {
+        badges.push("mcp".to_string());
+    }
+    badges
+}
+
+pub fn set_nested_value(obj: &mut Map<String, Value>, dotted: &str, val: Value) {
+    let parts: Vec<&str> = dotted.split('.').collect();
+    if parts.len() == 1 {
+        obj.insert(parts[0].to_string(), val);
+        return;
+    }
+    let entry = obj
+        .entry(parts[0].to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(Map::new());
+    }
+    if let Some(sub) = entry.as_object_mut() {
+        set_nested_value(sub, &parts[1..].join("."), val);
+    }
+}
+
+pub fn remove_nested_value(obj: &mut Map<String, Value>, dotted: &str) -> bool {
+    let parts: Vec<&str> = dotted.split('.').collect();
+    if parts.len() == 1 {
+        return obj.remove(parts[0]).is_some();
+    }
+    let mut removed = false;
+    let mut now_empty = false;
+    if let Some(Value::Object(sub)) = obj.get_mut(parts[0]) {
+        removed = remove_nested_value(sub, &parts[1..].join("."));
+        now_empty = sub.is_empty();
+    }
+    if now_empty {
+        obj.remove(parts[0]);
+    }
+    removed
+}
+
+pub fn has_nested_key(obj: &Map<String, Value>, dotted: &str) -> bool {
+    let parts: Vec<&str> = dotted.split('.').collect();
+    let mut cur: Option<&Value> = obj.get(parts[0]);
+    for part in parts.iter().skip(1) {
+        cur = cur.and_then(|v| v.get(*part));
+    }
+    cur.is_some()
+}
+
+pub fn update_project_overrides(
+    project_root: &Path,
+    updater: impl FnOnce(&mut Map<String, Value>),
+) -> Result<()> {
+    let path = config_file();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if path.is_file() {
+        let _ = fs::copy(&path, path.with_extension("json.bak"));
+    }
+    let mut cfg = load_config();
+    let existing_key = find_project_override_key(&cfg, project_root);
+    let key = existing_key.unwrap_or_else(|| canonical_project_display(project_root));
+
+    let mut proj_map = cfg
+        .get("projects")
+        .and_then(|v| v.as_object())
+        .and_then(|p| p.get(&key))
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+
+    updater(&mut proj_map);
+
+    // Clean empty nested objects
+    if proj_map
+        .get("rules")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| m.is_empty())
+    {
+        proj_map.remove("rules");
+    }
+    if proj_map
+        .get("mcpServers")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| m.is_empty())
+    {
+        proj_map.remove("mcpServers");
+    }
+
+    let projects = cfg
+        .entry("projects".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !projects.is_object() {
+        *projects = Value::Object(Map::new());
+    }
+    if let Some(pmap) = projects.as_object_mut() {
+        if proj_map.is_empty() {
+            pmap.remove(&key);
+        } else {
+            pmap.insert(key, Value::Object(proj_map));
+        }
+    }
+    if cfg
+        .get("projects")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| m.is_empty())
+    {
+        cfg.remove("projects");
+    }
+
+    let json = serde_json::to_string_pretty(&Value::Object(cfg))? + "\n";
+    write_atomic(&path, json.as_bytes(), false)?;
+    invalidate_config_caches();
+    Ok(())
+}
+
 static CONFIG_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub fn invalidate_config_caches() {
@@ -117,6 +417,7 @@ pub fn normalize_trust_mode(raw: &str) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn load_trust_mode() -> String {
     if let Ok(env_v) = std::env::var("EASY_MCP_TRUST_MODE") {
         if !env_v.trim().is_empty() {
@@ -130,6 +431,7 @@ pub fn load_trust_mode() -> String {
         .unwrap_or_else(|| "standard".to_string())
 }
 
+#[allow(dead_code)]
 pub fn current_trust_mode() -> String {
     if let Ok(env_v) = std::env::var("EASY_MCP_TRUST_MODE") {
         if !env_v.trim().is_empty() {
@@ -149,6 +451,42 @@ pub fn current_trust_mode() -> String {
     }
     let fresh = load_trust_mode();
     *guard = Some((cfg_path, mtime, epoch, fresh.clone()));
+    fresh
+}
+
+pub fn load_trust_mode_for_project(project_root: &Path) -> String {
+    if let Ok(env_v) = std::env::var("EASY_MCP_TRUST_MODE") {
+        if !env_v.trim().is_empty() {
+            return normalize_trust_mode(&env_v);
+        }
+    }
+    effective_config_for_project(project_root)
+        .get("trustMode")
+        .and_then(|v| v.as_str())
+        .map(normalize_trust_mode)
+        .unwrap_or_else(|| "standard".to_string())
+}
+
+pub fn current_trust_mode_for_project(project_root: &Path) -> String {
+    if let Ok(env_v) = std::env::var("EASY_MCP_TRUST_MODE") {
+        if !env_v.trim().is_empty() {
+            return normalize_trust_mode(&env_v);
+        }
+    }
+    type CacheEntry = (PathBuf, Option<SystemTime>, u64, String);
+    static CACHE: OnceLock<Mutex<HashMap<String, CacheEntry>>> = OnceLock::new();
+    let cfg_path = config_file();
+    let mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+    let epoch = CONFIG_GEN.load(Ordering::SeqCst);
+    let key = normalize_project_key(project_root);
+    let mut guard = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    if let Some((p, cached_m, cached_g, mode)) = guard.get(&key) {
+        if *p == cfg_path && *cached_m == mtime && *cached_g == epoch {
+            return mode.clone();
+        }
+    }
+    let fresh = load_trust_mode_for_project(project_root);
+    guard.insert(key, (cfg_path, mtime, epoch, fresh.clone()));
     fresh
 }
 
@@ -254,14 +592,7 @@ pub fn find_repo_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// Loads read-only lent folders (`@name/path`) from `EASY_MCP_LECTURE` or config `lecture`.
-pub fn load_read_only_folders() -> HashMap<String, PathBuf> {
-    let raw: Value = std::env::var("EASY_MCP_LECTURE")
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .or_else(|| load_config().get("lecture").cloned())
-        .unwrap_or(Value::Object(Map::new()));
-
+fn parse_read_only_folders(raw: Value) -> HashMap<String, PathBuf> {
     let mut out = HashMap::new();
     let Some(obj) = raw.as_object() else {
         return out;
@@ -285,7 +616,28 @@ pub fn load_read_only_folders() -> HashMap<String, PathBuf> {
     out
 }
 
+/// Loads read-only lent folders (`@name/path`) from `EASY_MCP_LECTURE` or config `lecture`.
+#[allow(dead_code)]
+pub fn load_read_only_folders() -> HashMap<String, PathBuf> {
+    let raw: Value = std::env::var("EASY_MCP_LECTURE")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .or_else(|| load_config().get("lecture").cloned())
+        .unwrap_or(Value::Object(Map::new()));
+    parse_read_only_folders(raw)
+}
+
+pub fn load_read_only_folders_for_project(project_root: &Path) -> HashMap<String, PathBuf> {
+    let raw: Value = std::env::var("EASY_MCP_LECTURE")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .or_else(|| effective_config_for_project(project_root).get("lecture").cloned())
+        .unwrap_or(Value::Object(Map::new()));
+    parse_read_only_folders(raw)
+}
+
 /// Returns read-only lent folders with automatic hot-reload when `config.json` changes on disk.
+#[allow(dead_code)]
 pub fn current_read_only_folders() -> Arc<HashMap<String, PathBuf>> {
     if std::env::var("EASY_MCP_LECTURE").is_ok() {
         return Arc::new(load_read_only_folders());
@@ -303,6 +655,27 @@ pub fn current_read_only_folders() -> Arc<HashMap<String, PathBuf>> {
     }
     let fresh = Arc::new(load_read_only_folders());
     *guard = Some((cfg_path, mtime, epoch, Arc::clone(&fresh)));
+    fresh
+}
+
+pub fn current_read_only_folders_for_project(project_root: &Path) -> Arc<HashMap<String, PathBuf>> {
+    if std::env::var("EASY_MCP_LECTURE").is_ok() {
+        return Arc::new(load_read_only_folders_for_project(project_root));
+    }
+    type CacheEntry = (PathBuf, Option<SystemTime>, u64, Arc<HashMap<String, PathBuf>>);
+    static CACHE: OnceLock<Mutex<HashMap<String, CacheEntry>>> = OnceLock::new();
+    let cfg_path = config_file();
+    let mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+    let epoch = CONFIG_GEN.load(Ordering::SeqCst);
+    let key = normalize_project_key(project_root);
+    let mut guard = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    if let Some((p, cached_m, cached_g, map)) = guard.get(&key) {
+        if *p == cfg_path && *cached_m == mtime && *cached_g == epoch {
+            return Arc::clone(map);
+        }
+    }
+    let fresh = Arc::new(load_read_only_folders_for_project(project_root));
+    guard.insert(key, (cfg_path, mtime, epoch, Arc::clone(&fresh)));
     fresh
 }
 
@@ -408,6 +781,10 @@ pub struct RulesConfig {
     pub auto_discover_skills: bool,
     #[serde(default)]
     pub skill_dirs: Vec<String>,
+    #[serde(default = "default_true")]
+    pub auto_discover_mcp: bool,
+    #[serde(default)]
+    pub mcp_config_files: Vec<String>,
     #[serde(default)]
     pub extra_instructions: String,
     #[serde(default)]
@@ -430,6 +807,8 @@ impl Default for RulesConfig {
             block_unsafe_git: true,
             auto_discover_skills: true,
             skill_dirs: Vec::new(),
+            auto_discover_mcp: true,
+            mcp_config_files: Vec::new(),
             extra_instructions: String::new(),
             instructions_file: String::new(),
             pre_tool_hook: String::new(),
@@ -447,12 +826,7 @@ fn clean_rule_list(items: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-pub fn load_rules() -> RulesConfig {
-    let raw_val: Option<Value> = std::env::var("EASY_MCP_RULES")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .or_else(|| load_config().get("rules").cloned());
+fn parse_rules_value(raw_val: Option<Value>) -> RulesConfig {
     let Some(val) = raw_val else {
         return RulesConfig::default();
     };
@@ -462,6 +836,7 @@ pub fn load_rules() -> RulesConfig {
     cfg.warn_on_read = clean_rule_list(cfg.warn_on_read);
     cfg.blocked_commands = clean_rule_list(cfg.blocked_commands);
     cfg.skill_dirs = clean_rule_list(cfg.skill_dirs);
+    cfg.mcp_config_files = clean_rule_list(cfg.mcp_config_files);
     cfg.extra_instructions = cfg.extra_instructions.trim().to_string();
     cfg.instructions_file = cfg.instructions_file.trim().to_string();
     cfg.pre_tool_hook = cfg.pre_tool_hook.trim().to_string();
@@ -469,12 +844,25 @@ pub fn load_rules() -> RulesConfig {
     cfg
 }
 
-pub fn load_mcp_servers() -> HashMap<String, ExternalMcpServerConfig> {
-    let raw_val: Option<Value> = std::env::var("EASY_MCP_SERVERS")
+pub fn load_rules() -> RulesConfig {
+    let raw_val: Option<Value> = std::env::var("EASY_MCP_RULES")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .and_then(|s| serde_json::from_str(&s).ok())
-        .or_else(|| load_config().get("mcpServers").cloned());
+        .or_else(|| load_config().get("rules").cloned());
+    parse_rules_value(raw_val)
+}
+
+pub fn load_rules_for_project(project_root: &Path) -> RulesConfig {
+    let raw_val: Option<Value> = std::env::var("EASY_MCP_RULES")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .or_else(|| effective_config_for_project(project_root).get("rules").cloned());
+    parse_rules_value(raw_val)
+}
+
+fn parse_mcp_servers_value(raw_val: Option<Value>) -> HashMap<String, ExternalMcpServerConfig> {
     let Some(Value::Object(obj)) = raw_val else {
         return HashMap::new();
     };
@@ -502,6 +890,26 @@ pub fn load_mcp_servers() -> HashMap<String, ExternalMcpServerConfig> {
     out
 }
 
+#[allow(dead_code)]
+pub fn load_mcp_servers() -> HashMap<String, ExternalMcpServerConfig> {
+    let raw_val: Option<Value> = std::env::var("EASY_MCP_SERVERS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .or_else(|| load_config().get("mcpServers").cloned());
+    parse_mcp_servers_value(raw_val)
+}
+
+pub fn load_mcp_servers_for_project(project_root: &Path) -> HashMap<String, ExternalMcpServerConfig> {
+    let raw_val: Option<Value> = std::env::var("EASY_MCP_SERVERS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .or_else(|| effective_config_for_project(project_root).get("mcpServers").cloned());
+    parse_mcp_servers_value(raw_val)
+}
+
+#[allow(dead_code)]
 pub fn current_mcp_servers() -> Arc<HashMap<String, ExternalMcpServerConfig>> {
     if std::env::var("EASY_MCP_SERVERS")
         .ok()
@@ -530,6 +938,37 @@ pub fn current_mcp_servers() -> Arc<HashMap<String, ExternalMcpServerConfig>> {
     fresh
 }
 
+pub fn current_mcp_servers_for_project(
+    project_root: &Path,
+) -> Arc<HashMap<String, ExternalMcpServerConfig>> {
+    if std::env::var("EASY_MCP_SERVERS")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Arc::new(load_mcp_servers_for_project(project_root));
+    }
+    type CacheEntry = (
+        PathBuf,
+        Option<SystemTime>,
+        u64,
+        Arc<HashMap<String, ExternalMcpServerConfig>>,
+    );
+    static CACHE: OnceLock<Mutex<HashMap<String, CacheEntry>>> = OnceLock::new();
+    let cfg_path = config_file();
+    let mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+    let epoch = CONFIG_GEN.load(Ordering::SeqCst);
+    let key = normalize_project_key(project_root);
+    let mut guard = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    if let Some((p, cached_m, cached_g, map)) = guard.get(&key) {
+        if *p == cfg_path && *cached_m == mtime && *cached_g == epoch {
+            return Arc::clone(map);
+        }
+    }
+    let fresh = Arc::new(load_mcp_servers_for_project(project_root));
+    guard.insert(key, (cfg_path, mtime, epoch, Arc::clone(&fresh)));
+    fresh
+}
+
 pub fn current_rules() -> Arc<RulesConfig> {
     if std::env::var("EASY_MCP_RULES")
         .ok()
@@ -550,6 +989,30 @@ pub fn current_rules() -> Arc<RulesConfig> {
     }
     let fresh = Arc::new(load_rules());
     *guard = Some((cfg_path, mtime, epoch, Arc::clone(&fresh)));
+    fresh
+}
+
+pub fn current_rules_for_project(project_root: &Path) -> Arc<RulesConfig> {
+    if std::env::var("EASY_MCP_RULES")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Arc::new(load_rules_for_project(project_root));
+    }
+    type CacheEntry = (PathBuf, Option<SystemTime>, u64, Arc<RulesConfig>);
+    static CACHE: OnceLock<Mutex<HashMap<String, CacheEntry>>> = OnceLock::new();
+    let cfg_path = config_file();
+    let mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+    let epoch = CONFIG_GEN.load(Ordering::SeqCst);
+    let key = normalize_project_key(project_root);
+    let mut guard = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    if let Some((p, cached_m, cached_g, rules)) = guard.get(&key) {
+        if *p == cfg_path && *cached_m == mtime && *cached_g == epoch {
+            return Arc::clone(rules);
+        }
+    }
+    let fresh = Arc::new(load_rules_for_project(project_root));
+    guard.insert(key, (cfg_path, mtime, epoch, Arc::clone(&fresh)));
     fresh
 }
 
@@ -744,5 +1207,73 @@ mod tests {
         assert_eq!(normalize_trust_mode("standard"), "standard");
         assert_eq!(normalize_trust_mode("invalid"), "standard");
         assert_eq!(normalize_trust_mode(""), "standard");
+    }
+
+    #[test]
+    fn merge_project_config_inherits_global_and_overrides_fields() {
+        let global: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "readOnly": false,
+            "disableShell": true,
+            "trustMode": "standard",
+            "budgetAppelMs": 15000,
+            "rules": {
+                "blockUnsafeGit": true,
+                "blockedPaths": [".env"],
+                "extraInstructions": "Global note",
+                "tasks": [
+                    { "name": "lint", "program": "npm", "args": ["run", "lint"], "policy": "ask" },
+                    { "name": "test", "program": "npm", "args": ["test"], "policy": "ask" }
+                ]
+            },
+            "mcpServers": {
+                "gh": { "enabled": true, "command": "gh-mcp", "policy": "ask" }
+            }
+        }))
+        .unwrap();
+
+        let proj: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "trustMode": "undoable",
+            "rules": {
+                "blockedPaths": [".env", "secrets/**"],
+                "tasks": [
+                    { "name": "test", "program": "cargo", "args": ["test"], "policy": "auto" },
+                    { "name": "build", "program": "cargo", "args": ["build"], "policy": "ask" }
+                ]
+            },
+            "mcpServers": {
+                "gh": { "enabled": false }
+            }
+        }))
+        .unwrap();
+
+        let merged = merge_project_config(&global, &proj);
+        assert_eq!(merged["readOnly"], serde_json::json!(false));
+        assert_eq!(merged["disableShell"], serde_json::json!(true));
+        assert_eq!(merged["trustMode"], serde_json::json!("undoable"));
+        assert_eq!(merged["budgetAppelMs"], serde_json::json!(15000));
+        assert_eq!(merged["rules"]["blockUnsafeGit"], serde_json::json!(true));
+        assert_eq!(merged["rules"]["extraInstructions"], serde_json::json!("Global note"));
+        assert_eq!(merged["rules"]["blockedPaths"], serde_json::json!([".env", "secrets/**"]));
+
+        let tasks = merged["rules"]["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 3);
+        let test_task = tasks.iter().find(|t| t["name"] == "test").unwrap();
+        assert_eq!(test_task["program"], serde_json::json!("cargo"));
+        assert_eq!(test_task["policy"], serde_json::json!("auto"));
+
+        assert_eq!(merged["mcpServers"]["gh"]["enabled"], serde_json::json!(false));
+        assert_eq!(merged["mcpServers"]["gh"]["command"], serde_json::json!("gh-mcp"));
+    }
+
+    #[test]
+    fn remove_nested_value_prunes_empty_parent_objects() {
+        let mut obj: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "rules": { "extraInstructions": "only me" },
+            "readOnly": true
+        }))
+        .unwrap();
+        assert!(remove_nested_value(&mut obj, "rules.extraInstructions"));
+        assert!(!obj.contains_key("rules"));
+        assert_eq!(count_project_overrides(&obj), 1);
     }
 }

@@ -66,6 +66,10 @@ $Champs = @(
      Aide = 'cfg.unsafe_git.help' }
   @{ Fichier = 'easy'; Cle = 'rules.skillDirs'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.skill_dirs.label'; Type = 'liste'; Requis = $false
      Aide = 'cfg.skill_dirs.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.autoDiscoverMcp'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.auto_mcp.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
+     Aide = 'cfg.auto_mcp.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.mcpConfigFiles'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.mcp_config_files.label'; Type = 'liste'; Requis = $false
+     Aide = 'cfg.mcp_config_files.help' }
   @{ Fichier = 'easy'; Cle = 'rules.blockedPaths'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.blocked_paths.label'; Type = 'liste'; Requis = $false
      Aide = 'cfg.blocked_paths.help' }
   @{ Fichier = 'easy'; Cle = 'rules.readOnlyFiles'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.readonly_files.label'; Type = 'liste'; Requis = $false

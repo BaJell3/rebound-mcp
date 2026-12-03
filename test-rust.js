@@ -177,8 +177,8 @@ async function call(name, args, sessionId = '') {
   const keys = Array.isArray(cfgResp.champs) ? cfgResp.champs.map(c => c.k) : [];
   const lectureField = (cfgResp.champs || []).find(c => c.k === 'easy:lecture');
   ok(
-    'UI /api/config returns all 38 settings fields (incl. trustMode, ui.trayIcon, full rules + postToolHook, advanced & dynamic easy:lecture) & themes',
-    keys.length === 38 &&
+    'UI /api/config returns all 40 settings fields (incl. trustMode, ui.trayIcon, full rules + autoDiscoverMcp + mcpConfigFiles + postToolHook, advanced & dynamic easy:lecture) & themes',
+    keys.length === 40 &&
       lectureField &&
       lectureField.type === 'dossiers-map' &&
       keys.includes('easy:portFunnel') &&
@@ -192,6 +192,8 @@ async function call(name, args, sessionId = '') {
       keys.includes('easy:rules.autoDiscoverSkills') &&
       keys.includes('easy:rules.blockUnsafeGit') &&
       keys.includes('easy:rules.skillDirs') &&
+      keys.includes('easy:rules.autoDiscoverMcp') &&
+      keys.includes('easy:rules.mcpConfigFiles') &&
       keys.includes('easy:rules.blockedPaths') &&
       keys.includes('easy:rules.readOnlyFiles') &&
       keys.includes('easy:rules.warnOnRead') &&
@@ -505,6 +507,101 @@ send({});});`
   );
 
   ok('harness: interact_job blocked when shell is off', /Shell is off/.test(await call('interact_job', { id: 'job-1', input: 'hi\n' }, s1)));
+
+  // Per-project settings inheritance, overrides, presets, reset & hot-reload
+  const uiPost = (ep, body) => fetch(`${uiBase}${ep}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': uiTok },
+    body: JSON.stringify(body),
+  }).then(r => r.json());
+  const uiGet = (ep) => fetch(`${uiBase}${ep}`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
+
+  fs.writeFileSync(path.join(proj, 'proj-private-note.txt'), 'top-private\n');
+  const cfgBeforeProj = await uiGet(`/api/config?project=${encodeURIComponent(proj)}`);
+  ok(
+    'project-config: inherits global defaults with 0 overrides initially',
+    cfgBeforeProj.scope === 'project' && cfgBeforeProj.overrideCount === 0 && cfgBeforeProj.champs.every(c => c.overridden === false),
+    JSON.stringify({ scope: cfgBeforeProj.scope, ov: cfgBeforeProj.overrideCount })
+  );
+
+  await new Promise(r => setTimeout(r, 30));
+  const saveProjOv = await uiPost('/api/reglages', { _project: proj, 'easy:rules.blockedPaths': 'blocked-dir, proj-private-note.txt', 'easy:trustMode': 'undoable' });
+  const cfgAfterProj = await uiGet(`/api/config?project=${encodeURIComponent(proj)}`);
+  const tmField = cfgAfterProj.champs.find(c => c.k === 'easy:trustMode');
+  const roField = cfgAfterProj.champs.find(c => c.k === 'easy:readOnly');
+  const blockedReadProj = await call('read_file', { path: 'proj-private-note.txt' }, s1);
+  ok(
+    'project-config: overrides apply to target project and hot-reload on live MCP server',
+    saveProjOv.ok === true && cfgAfterProj.overrideCount === 2 && tmField?.overridden === true && tmField?.valeur === 'undoable' && roField?.overridden === false && /blocked by rules/i.test(blockedReadProj),
+    JSON.stringify({ ok: saveProjOv.ok, ov: cfgAfterProj.overrideCount, tmOv: tmField?.overridden, tmVal: tmField?.valeur, roOv: roField?.overridden, blockedReadProj })
+  );
+
+  const presetAudit = await uiPost('/api/reglages', { _project: proj, _preset: 'audit' });
+  const cfgAudit = await uiGet(`/api/config?project=${encodeURIComponent(proj)}`);
+  const roAudit = cfgAudit.champs.find(c => c.k === 'easy:readOnly');
+  ok(
+    'project-config: audit preset enables readOnly override',
+    presetAudit.ok === true && roAudit?.overridden === true && roAudit?.valeur === 'True',
+    JSON.stringify({ presetAudit, roAudit })
+  );
+
+  const resetOne = await uiPost('/api/reglages', { _project: proj, _resetKey: 'easy:readOnly' });
+  const cfgAfterResetOne = await uiGet(`/api/config?project=${encodeURIComponent(proj)}`);
+  const roAfterReset = cfgAfterResetOne.champs.find(c => c.k === 'easy:readOnly');
+  const resetAll = await uiPost('/api/reglages', { _project: proj, _resetAll: true });
+  const cfgAfterResetAll = await uiGet(`/api/config?project=${encodeURIComponent(proj)}`);
+  ok(
+    'project-config: _resetKey and _resetAll restore global inheritance',
+    resetOne.ok === true && roAfterReset?.overridden === false && resetAll.ok === true && cfgAfterResetAll.overrideCount === 0,
+    JSON.stringify({ resetOne, roAfterReset, resetAll, ov: cfgAfterResetAll.overrideCount })
+  );
+
+  // Machine MCP auto-discovery across harnesses + user approval + UI CRUD/test
+  const cursorDir = path.join(home, '.cursor');
+  fs.mkdirSync(cursorDir, { recursive: true });
+  fs.writeFileSync(path.join(cursorDir, 'mcp.json'), JSON.stringify({
+    mcpServers: {
+      disc_echo: { command: process.execPath, args: [extServerJs], env: { SECRET_KEY: 'hidden-val' } },
+      'rebound-mcp': { url: 'http://127.0.0.1:9511/mcp/self' },
+    },
+  }));
+  const extSearchDisc = await call('ext_search', { query: 'disc_echo' }, s1);
+  ok(
+    'mcp-discovery: ext_search announces machine-discovered server without spawning it and skips self',
+    extSearchDisc.includes('disc_echo') && extSearchDisc.includes('Cursor') && !extSearchDisc.includes('rebound-mcp'),
+    extSearchDisc
+  );
+
+  const discPending = JSON.parse(await call('ext_search', { server: 'disc_echo' }, s1));
+  await fetch(`${B}/api/access-requests/decide`, {
+    method: 'POST',
+    headers: { ...admHdr, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: discPending.requestId, decision: 'always' }),
+  });
+  const discAfterApprove = await call('ext_search', { server: 'disc_echo' }, s1);
+  const discCallRes = await call('ext_call', { server: 'disc_echo', tool: 'echo_msg', arguments: { msg: 'from-discovered' } }, s1);
+  ok(
+    'mcp-discovery: ext_server approval persists server per-project and enables ext_search + ext_call',
+    discPending.status === 'pending' && discAfterApprove.includes('disc_echo/echo_msg') && discCallRes.includes('EXT_ECHO:from-discovered'),
+    JSON.stringify({ st: discPending.status, discAfterApprove, discCallRes })
+  );
+
+  const cfgWithMcp = await uiGet(`/api/config?project=${encodeURIComponent(proj)}`);
+  const discUi = (cfgWithMcp.discoveredMcpServers || []).find(d => d.name === 'disc_echo');
+  const confUi = (cfgWithMcp.mcpServers || []).find(s => s.name === 'disc_echo');
+  const testMcpRes = await uiPost('/api/action', { nom: 'tester-mcp', name: 'disc_echo', project: proj });
+  const toggleMcpRes = await uiPost('/api/action', { nom: 'basculer-mcp', name: 'disc_echo', enabled: false, project: proj });
+  const jsonImportRes = await uiPost('/api/action', {
+    nom: 'importer-mcp-json',
+    project: proj,
+    raw: JSON.stringify({ servers: { pasted_srv: { command: process.execPath, args: [extServerJs] } } }),
+  });
+  const delMcpRes = await uiPost('/api/action', { nom: 'supprimer-mcp', name: 'pasted_srv', project: proj });
+  ok(
+    'mcp-discovery: UI config masks secrets, tests live tools, toggles, imports JSON snippet & removes',
+    !!discUi && discUi.alreadyConfigured === true && Array.isArray(discUi.envKeys) && discUi.envKeys.includes('SECRET_KEY') && !JSON.stringify(cfgWithMcp).includes('hidden-val') && !!confUi && testMcpRes.ok === true && testMcpRes.count >= 1 && toggleMcpRes.ok === true && jsonImportRes.ok === true && delMcpRes.ok === true,
+    JSON.stringify({ discUi, testMcpRes, toggleMcpRes, jsonImportRes, delMcpRes })
+  );
 
   uiProc.kill();
   await fetch(`${B}/api/shutdown`, { method: 'POST', headers: admHdr });
