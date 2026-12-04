@@ -6,14 +6,16 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
-use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::any;
+use axum::routing::{any, post};
 use axum::{Json, Router};
 use chrono::Local;
+use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::process::Command;
 
@@ -105,6 +107,7 @@ struct UiState {
     films: Arc<Mutex<HashMap<String, FilmJob>>>,
     funnel_host: Arc<RwLock<String>>,
     funnel_routes: Arc<RwLock<Vec<(u16, String, u16)>>>,
+    funnel_repair_failures: Arc<RwLock<HashMap<String, u32>>>,
     perm_started_at: Arc<Mutex<HashMap<u16, Instant>>>,
     update_info: Arc<RwLock<UpdateInfo>>,
     instances_cache: Arc<Mutex<Option<(Instant, Vec<AdminRecord>)>>>,
@@ -437,6 +440,7 @@ async fn run_ui_server_inner(
         films: Arc::new(Mutex::new(HashMap::new())),
         funnel_host: Arc::new(RwLock::new(String::new())),
         funnel_routes: Arc::new(RwLock::new(Vec::new())),
+        funnel_repair_failures: Arc::new(RwLock::new(HashMap::new())),
         perm_started_at: Arc::new(Mutex::new(HashMap::new())),
         update_info: Arc::new(RwLock::new(initial_update)),
         instances_cache: Arc::new(Mutex::new(None)),
@@ -484,13 +488,15 @@ async fn run_ui_server_inner(
                     }
                 }
             }
-            if spawned_any {
-                tokio::time::sleep(Duration::from_millis(2500)).await;
-            }
-            refresh_funnel_routes(&st).await;
             let mut repair_tracker = FunnelRepairTracker::default();
+            if spawned_any {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                auto_repair_permanent_funnel_routes(&st, &mut repair_tracker).await;
+            } else {
+                refresh_funnel_routes(&st).await;
+            }
             loop {
-                tokio::time::sleep(Duration::from_secs(15)).await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
                 auto_repair_permanent_funnel_routes(&st, &mut repair_tracker).await;
             }
         });
@@ -522,6 +528,10 @@ async fn run_ui_server_inner(
     }
 
     let app = Router::new()
+        .route(
+            "/api/film",
+            post(handle_ui_film_upload).layer(DefaultBodyLimit::disable()),
+        )
         .fallback(any(handle_ui_request))
         .with_state(state);
 
@@ -562,7 +572,7 @@ async fn run_ui_server_inner(
 
 const FUNNEL_REPAIR_BASE_BACKOFF_SECS: u64 = 30;
 const FUNNEL_REPAIR_MAX_BACKOFF_SECS: u64 = 600;
-const PERM_TUNNEL_GRACE_SECS: u64 = 10;
+const PERM_TUNNEL_GRACE_SECS: u64 = 20;
 
 fn is_in_tunnel_grace(started_at: Option<Instant>, now: Instant) -> bool {
     started_at
@@ -575,8 +585,24 @@ fn schedule_funnel_refresh(state: &UiState) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(2500)).await;
         refresh_funnel_routes(&st).await;
-        tokio::time::sleep(Duration::from_millis(3500)).await;
+        tokio::time::sleep(Duration::from_millis(3000)).await;
         refresh_funnel_routes(&st).await;
+        let running_ports: std::collections::HashSet<u16> =
+            st.list_instances().into_iter().map(|r| r.port).collect();
+        let missing: Vec<(u16, String)> = {
+            let routes = st.funnel_routes.read().unwrap();
+            load_permanent_instances()
+                .into_iter()
+                .filter(|inst| running_ports.contains(&inst.port) && !has_funnel_route(&routes, inst.port, &inst.slug))
+                .map(|inst| (inst.port, inst.slug))
+                .collect()
+        };
+        if !missing.is_empty() {
+            for (port, slug) in missing {
+                let _ = ensure_funnel_path(port, &slug).await;
+            }
+            refresh_funnel_routes(&st).await;
+        }
     });
 }
 
@@ -630,6 +656,7 @@ async fn auto_repair_permanent_funnel_routes(state: &UiState, tracker: &mut Funn
     let perms = load_permanent_instances();
     if perms.is_empty() {
         tracker.entries.clear();
+        state.funnel_repair_failures.write().unwrap().clear();
         return;
     }
 
@@ -669,6 +696,11 @@ async fn auto_repair_permanent_funnel_routes(state: &UiState, tracker: &mut Funn
     }
 
     if attempted.is_empty() {
+        let mut fail_map = state.funnel_repair_failures.write().unwrap();
+        fail_map.clear();
+        for (id, (count, _)) in &tracker.entries {
+            fail_map.insert(id.clone(), *count);
+        }
         return;
     }
 
@@ -700,6 +732,13 @@ async fn auto_repair_permanent_funnel_routes(state: &UiState, tracker: &mut Funn
                 "Funnel auto-repair failed for /{slug} (retry in {}s)",
                 wait.as_secs()
             ));
+        }
+    }
+    {
+        let mut fail_map = state.funnel_repair_failures.write().unwrap();
+        fail_map.clear();
+        for (id, (count, _)) in &tracker.entries {
+            fail_map.insert(id.clone(), *count);
         }
     }
 }
@@ -837,7 +876,6 @@ async fn handle_ui_request(
         "/api/mcp-arreter" => handle_ui_mcp_stop_job(&state, &body).await,
         "/api/mcp-annuler" => handle_ui_mcp_undo(&state, &body).await,
         "/api/access-decide" => handle_ui_access_decide(&state, &body).await,
-        "/api/film" if method == Method::POST => handle_ui_film_start(&state, body),
         "/api/film-etat" => handle_ui_film_status(&state, &body),
         "/api/film-fichier" => handle_ui_film_download(&state, &query),
         "/api/memoire" => handle_ui_memory(&state, &body),
@@ -1025,7 +1063,13 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
     let is_project_scope = project_path.is_some();
 
     let bac_path = state.repo_root.join("bac-a-sable").join("config.json");
-    let bac = load_json_object(&bac_path);
+    let bac_global = load_json_object(&bac_path);
+    let mut bac = bac_global.clone();
+    if is_project_scope {
+        if let Some(proj_sb) = proj_overrides.get("sandbox").and_then(|v| v.as_object()) {
+            crate::sandbox::apply_sandbox_overrides(&mut bac, proj_sb);
+        }
+    }
     let get_val = |obj: &Map<String, Value>, dotted: &str| -> String {
         let mut cur = obj.get(dotted.split('.').next().unwrap_or(""));
         for part in dotted.split('.').skip(1) {
@@ -1068,8 +1112,12 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
         m.insert("type".into(), json!(ty));
         m.insert("valeur".into(), json!(val));
         if is_project_scope {
-            let rest = k.strip_prefix("easy:").unwrap_or(k);
-            let overridden = crate::config::has_nested_key(&proj_overrides, rest);
+            let overridden = if let Some(rest) = k.strip_prefix("bac:") {
+                crate::config::has_nested_key(&proj_overrides, &format!("sandbox.{rest}"))
+            } else {
+                let rest = k.strip_prefix("easy:").unwrap_or(k);
+                crate::config::has_nested_key(&proj_overrides, rest)
+            };
             m.insert("overridden".into(), json!(overridden));
             if let Some(dg) = def_global {
                 m.insert("defautGlobal".into(), json!(dg));
@@ -1117,8 +1165,12 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
             ]
         })),
         field("easy:allowOauth", "cfg.group.easy", "cfg.allow_oauth.label", &state.t("cfg.allow_oauth.help", &[]), "oui-non", with_default(get_val(&easy, "allowOauth"), "False"), Some(with_default(get_val(&global_easy, "allowOauth"), "False")), json!({})),
+        field("easy:allowPrivateNetwork", "cfg.group.easy", "cfg.allow_private_net.label", &state.t("cfg.allow_private_net.help", &[]), "oui-non", with_default(get_val(&easy, "allowPrivateNetwork"), "False"), Some(with_default(get_val(&global_easy, "allowPrivateNetwork"), "False")), json!({})),
+        field("easy:skipJail", "cfg.group.easy", "cfg.skip_jail.label", &state.t("cfg.skip_jail.help", &[]), "oui-non", with_default(get_val(&easy, "skipJail"), "False"), Some(with_default(get_val(&global_easy, "skipJail"), "False")), json!({})),
         field("easy:rules.autoDiscoverSkills", "cfg.group.rules", "cfg.auto_skills.label", &state.t("cfg.auto_skills.help", &[]), "oui-non", with_default(get_val(&easy, "rules.autoDiscoverSkills"), "True"), Some(with_default(get_val(&global_easy, "rules.autoDiscoverSkills"), "True")), json!({})),
         field("easy:rules.blockUnsafeGit", "cfg.group.rules", "cfg.unsafe_git.label", &state.t("cfg.unsafe_git.help", &[]), "oui-non", with_default(get_val(&easy, "rules.blockUnsafeGit"), "True"), Some(with_default(get_val(&global_easy, "rules.blockUnsafeGit"), "True")), json!({})),
+        field("easy:rules.allowSecretFiles", "cfg.group.rules", "cfg.allow_secret_files.label", &state.t("cfg.allow_secret_files.help", &[]), "oui-non", with_default(get_val(&easy, "rules.allowSecretFiles"), "False"), Some(with_default(get_val(&global_easy, "rules.allowSecretFiles"), "False")), json!({})),
+        field("easy:rules.allowUnsafeHostGit", "cfg.group.rules", "cfg.allow_unsafe_host_git.label", &state.t("cfg.allow_unsafe_host_git.help", &[]), "oui-non", with_default(get_val(&easy, "rules.allowUnsafeHostGit"), "False"), Some(with_default(get_val(&global_easy, "rules.allowUnsafeHostGit"), "False")), json!({})),
         field("easy:rules.skillDirs", "cfg.group.rules", "cfg.skill_dirs.label", &state.t("cfg.skill_dirs.help", &[]), "liste", get_val(&easy, "rules.skillDirs"), Some(get_val(&global_easy, "rules.skillDirs")), json!({})),
         field("easy:rules.autoDiscoverMcp", "cfg.group.rules", "cfg.auto_mcp.label", &state.t("cfg.auto_mcp.help", &[]), "oui-non", with_default(get_val(&easy, "rules.autoDiscoverMcp"), "True"), Some(with_default(get_val(&global_easy, "rules.autoDiscoverMcp"), "True")), json!({})),
         field("easy:rules.mcpConfigFiles", "cfg.group.rules", "cfg.mcp_config_files.label", &state.t("cfg.mcp_config_files.help", &[]), "liste", get_val(&easy, "rules.mcpConfigFiles"), Some(get_val(&global_easy, "rules.mcpConfigFiles")), json!({})),
@@ -1131,13 +1183,48 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
         field("easy:rules.instructionsFile", "cfg.group.rules", "cfg.instructions_file.label", &state.t("cfg.instructions_file.help", &[]), "fichier", get_val(&easy, "rules.instructionsFile"), Some(get_val(&global_easy, "rules.instructionsFile")), json!({})),
         field("easy:rules.extraInstructions", "cfg.group.rules", "cfg.extra_instructions.label", &state.t("cfg.extra_instructions.help", &[]), "texte-long", get_val(&easy, "rules.extraInstructions"), Some(get_val(&global_easy, "rules.extraInstructions")), json!({})),
     ];
-    if !is_project_scope {
+    if is_project_scope {
+        champs.extend([
+            field("bac:moteur", "cfg.group.sandbox", "cfg.sandbox_engine.label", &state.t("cfg.sandbox_engine.help", &[]), "choix", with_default(get_val(&bac, "moteur"), "docker"), Some(with_default(get_val(&bac_global, "moteur"), "docker")), json!({
+                "choix": [
+                    { "v": "docker", "l": state.t("cfg.sandbox_engine.docker", &[]) },
+                    { "v": "wsl-bwrap", "l": state.t("cfg.sandbox_engine.wsl_bwrap", &[]) }
+                ]
+            })),
+            field("bac:wslDistro", "cfg.group.sandbox", "cfg.sandbox_wsl_distro.label", &state.t("cfg.sandbox_wsl_distro.help", &[]), "texte", with_default(get_val(&bac, "wslDistro"), "rebound-sandbox"), Some(with_default(get_val(&bac_global, "wslDistro"), "rebound-sandbox")), json!({})),
+            field("bac:wslReseau", "cfg.group.sandbox", "cfg.sandbox_wsl_net.label", &state.t("cfg.sandbox_wsl_net.help", &[]), "choix", with_default(get_val(&bac, "wslReseau"), "none"), Some(with_default(get_val(&bac_global, "wslReseau"), "none")), json!({
+                "choix": [
+                    { "v": "none", "l": state.t("cfg.sandbox_wsl_net.none", &[]) },
+                    { "v": "shared", "l": state.t("cfg.sandbox_wsl_net.shared", &[]) }
+                ]
+            })),
+            field("bac:outils", "cfg.group.sandbox", "cfg.tools_dir.label", &state.t("cfg.tools_dir.help", &[]), "dossier", get_val(&bac, "outils"), Some(get_val(&bac_global, "outils")), json!({})),
+            field("bac:cpus", "cfg.group.sandbox", "cfg.cpus.label", &state.t("cfg.cpus.help", &[("cpus", cpus.to_string())]), "nombre", with_default(get_val(&bac, "cpus"), "4"), Some(with_default(get_val(&bac_global, "cpus"), "4")), json!({ "min": 1, "max": cpus })),
+            field("bac:memoire", "cfg.group.sandbox", "cfg.memory.label", &state.t("cfg.memory.help", &[]), "texte", with_default(get_val(&bac, "memoire"), "6g"), Some(with_default(get_val(&bac_global, "memoire"), "6g")), json!({})),
+            field("bac:image", "cfg.group.sandbox", "cfg.image.label", &state.t("cfg.image.help", &[]), "texte", with_default(get_val(&bac, "image"), "node:22-bookworm"), Some(with_default(get_val(&bac_global, "image"), "node:22-bookworm")), json!({})),
+            field("bac:autoriserReseauLocal", "cfg.group.sandbox", "cfg.sandbox_allow_lan.label", &state.t("cfg.sandbox_allow_lan.help", &[]), "oui-non", with_default(get_val(&bac, "autoriserReseauLocal"), "False"), Some(with_default(get_val(&bac_global, "autoriserReseauLocal"), "False")), json!({})),
+            field("bac:worktreeParSeance", "cfg.group.sandbox", "cfg.sandbox_worktree.label", &state.t("cfg.sandbox_worktree.help", &[]), "oui-non", with_default(get_val(&bac, "worktreeParSeance"), "False"), Some(with_default(get_val(&bac_global, "worktreeParSeance"), "False")), json!({})),
+        ]);
+    } else {
         champs.extend([
             field("bac:superviseur.extinctionAuto", "cfg.group.auto", "cfg.auto_off.label", &state.t("cfg.auto_off.help", &[]), "oui-non", with_default(get_val(&bac, "superviseur.extinctionAuto"), "True"), None, json!({})),
             field("bac:superviseur.delaiMinutes", "cfg.group.auto", "cfg.idle_min.label", &state.t("cfg.idle_min.help", &[]), "nombre", with_default(get_val(&bac, "superviseur.delaiMinutes"), "15"), None, json!({ "min": 2, "max": 240 })),
             field("bac:superviseur.demarrageWindows", "cfg.group.auto", "cfg.win_startup.label", &state.t("cfg.win_startup.help", &[]), "oui-non", with_default(get_val(&bac, "superviseur.demarrageWindows"), "True"), None, json!({})),
             field("easy:ui.trayIcon", "cfg.group.auto", "cfg.tray_icon.label", &state.t("cfg.tray_icon.help", &[]), "oui-non", with_default(get_val(&easy, "ui.trayIcon"), "True"), None, json!({})),
             field("bac:dossierTravail", "cfg.group.sandbox", "cfg.work_dir.label", &state.t("cfg.work_dir.help", &[]), "dossier", get_val(&bac, "dossierTravail"), None, json!({})),
+            field("bac:moteur", "cfg.group.sandbox", "cfg.sandbox_engine.label", &state.t("cfg.sandbox_engine.help", &[]), "choix", with_default(get_val(&bac, "moteur"), "docker"), None, json!({
+                "choix": [
+                    { "v": "docker", "l": state.t("cfg.sandbox_engine.docker", &[]) },
+                    { "v": "wsl-bwrap", "l": state.t("cfg.sandbox_engine.wsl_bwrap", &[]) }
+                ]
+            })),
+            field("bac:wslDistro", "cfg.group.sandbox", "cfg.sandbox_wsl_distro.label", &state.t("cfg.sandbox_wsl_distro.help", &[]), "texte", with_default(get_val(&bac, "wslDistro"), "rebound-sandbox"), None, json!({})),
+            field("bac:wslReseau", "cfg.group.sandbox", "cfg.sandbox_wsl_net.label", &state.t("cfg.sandbox_wsl_net.help", &[]), "choix", with_default(get_val(&bac, "wslReseau"), "none"), None, json!({
+                "choix": [
+                    { "v": "none", "l": state.t("cfg.sandbox_wsl_net.none", &[]) },
+                    { "v": "shared", "l": state.t("cfg.sandbox_wsl_net.shared", &[]) }
+                ]
+            })),
             field("bac:outils", "cfg.group.sandbox", "cfg.tools_dir.label", &state.t("cfg.tools_dir.help", &[]), "dossier", get_val(&bac, "outils"), None, json!({})),
             field("bac:drive.distant", "cfg.group.sandbox", "cfg.rclone_remote.label", &state.t("cfg.rclone_remote.help", &[]), "texte", get_val(&bac, "drive.distant"), None, json!({})),
             field("bac:drive.sauvegardes", "cfg.group.sandbox", "cfg.backups_dir.label", &state.t("cfg.backups_dir.help", &[]), "dossier", get_val(&bac, "drive.sauvegardes"), None, json!({})),
@@ -1149,6 +1236,8 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
             field("bac:conteneurTravail", "cfg.group.sandbox", "cfg.work_container.label", &state.t("cfg.work_container.help", &[]), "texte", with_default(get_val(&bac, "conteneurTravail"), "bas-travail"), None, json!({})),
             field("bac:conteneurGarde", "cfg.group.sandbox", "cfg.guard_container.label", &state.t("cfg.guard_container.help", &[]), "texte", with_default(get_val(&bac, "conteneurGarde"), "bas-garde"), None, json!({})),
             field("bac:volumeCaches", "cfg.group.sandbox", "cfg.caches_volume.label", &state.t("cfg.caches_volume.help", &[]), "texte", with_default(get_val(&bac, "volumeCaches"), "bas-caches"), None, json!({})),
+            field("bac:autoriserReseauLocal", "cfg.group.sandbox", "cfg.sandbox_allow_lan.label", &state.t("cfg.sandbox_allow_lan.help", &[]), "oui-non", with_default(get_val(&bac, "autoriserReseauLocal"), "False"), None, json!({})),
+            field("bac:worktreeParSeance", "cfg.group.sandbox", "cfg.sandbox_worktree.label", &state.t("cfg.sandbox_worktree.help", &[]), "oui-non", with_default(get_val(&bac, "worktreeParSeance"), "False"), None, json!({})),
         ]);
     }
 
@@ -1282,6 +1371,51 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
     })
     .collect();
 
+    let proj_lsp_names: std::collections::HashSet<String> = proj_overrides
+        .get("lspServers")
+        .and_then(|v| v.as_object())
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    let global_lsp_names: std::collections::HashSet<String> = global_easy
+        .get("lspServers")
+        .and_then(|v| v.as_object())
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    let effective_lsp = if let Some(ref p) = project_path {
+        crate::config::load_lsp_servers_for_project(p)
+    } else {
+        crate::config::load_lsp_servers()
+    };
+    let mut lsp_names: Vec<String> = effective_lsp.keys().cloned().collect();
+    lsp_names.sort_by_key(|a| a.to_ascii_lowercase());
+    let lsp_servers: Vec<Value> = lsp_names
+        .iter()
+        .map(|name| {
+            let cfg = &effective_lsp[name];
+            let in_proj = proj_lsp_names.contains(name);
+            let in_global = global_lsp_names.contains(name);
+            let mut summary = crate::lsp::lsp_server_ui_summary(cfg);
+            if let Some(obj) = summary.as_object_mut() {
+                obj.insert("name".into(), json!(name));
+                obj.insert("inherited".into(), json!(is_project_scope && !in_proj));
+                obj.insert("overridden".into(), json!(is_project_scope && in_proj && in_global));
+                obj.insert("projectOnly".into(), json!(is_project_scope && in_proj && !in_global));
+            }
+            summary
+        })
+        .collect();
+    let detected_lsp_servers: Vec<Value> = crate::lsp::detected_builtin_lsp_servers()
+        .into_iter()
+        .map(|mut item| {
+            let nm = item["name"].as_str().unwrap_or("").to_string();
+            let already = effective_lsp.keys().any(|k| k.eq_ignore_ascii_case(&nm));
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("alreadyConfigured".into(), json!(already));
+            }
+            item
+        })
+        .collect();
+
     let projects_list = collect_known_projects(&global_easy, project_param);
     let project_display = project_path
         .as_deref()
@@ -1307,6 +1441,8 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
         "hostTasks": host_tasks,
         "mcpServers": mcp_servers,
         "discoveredMcpServers": discovered_mcp_servers,
+        "lspServers": lsp_servers,
+        "detectedLspServers": detected_lsp_servers,
     }))
     .into_response()
 }
@@ -1330,6 +1466,11 @@ fn set_nested(obj: &mut Map<String, Value>, dotted: &str, val: Value) {
 
 async fn sync_live_project_settings(state: &UiState, target_project: Option<&Path>) {
     let target_norm = target_project.map(crate::config::normalize_project_key);
+    let bac_global = load_json_object(&state.repo_root.join("bac-a-sable").join("config.json"));
+    let bac_global_wt = bac_global
+        .get("worktreeParSeance")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     for rec in state.list_instances() {
         if rec.project.is_empty() {
             continue;
@@ -1344,9 +1485,33 @@ async fn sync_live_project_settings(state: &UiState, target_project: Option<&Pat
         let mut patch = Map::new();
         let ro = eff.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false);
         patch.insert("readOnly".to_string(), Value::Bool(ro));
+        let apn = eff.get("allowPrivateNetwork").and_then(|v| v.as_bool()).unwrap_or(false);
+        patch.insert("allowPrivateNetwork".to_string(), Value::Bool(apn));
+        let budget = eff
+            .get("budgetAppelMs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(15_000)
+            .clamp(3_000, 60_000);
+        patch.insert("budgetAppelMs".to_string(), json!(budget));
+        let has_wt_override = eff.get("worktreeIsolation").and_then(|v| v.as_bool()).is_some()
+            || eff
+                .get("sandbox")
+                .and_then(|s| s.get("worktreeParSeance"))
+                .and_then(|v| v.as_bool())
+                .is_some();
+        let wt = if has_wt_override {
+            crate::config::effective_worktree_isolation(&eff)
+        } else if rec.sandbox {
+            bac_global_wt
+        } else {
+            false
+        };
+        patch.insert("worktreeIsolation".to_string(), Value::Bool(wt));
         if !rec.sandbox {
             let ds = eff.get("disableShell").and_then(|v| v.as_bool()).unwrap_or(true);
             patch.insert("disableShell".to_string(), Value::Bool(ds));
+            let sj = eff.get("skipJail").and_then(|v| v.as_bool()).unwrap_or(false);
+            patch.insert("skipJail".to_string(), Value::Bool(sj));
         }
         patch.insert("persist".to_string(), Value::Bool(false));
         let _ = state
@@ -1381,11 +1546,30 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let rest = reset_key.strip_prefix("easy:").unwrap_or(reset_key);
+            let (nested_key, need_sync) = if let Some(rest) = reset_key.strip_prefix("bac:") {
+                (
+                    format!("sandbox.{rest}"),
+                    matches!(rest, "worktreeParSeance" | "autoriserReseauLocal"),
+                )
+            } else {
+                let rest = reset_key.strip_prefix("easy:").unwrap_or(reset_key);
+                (
+                    rest.to_string(),
+                    matches!(
+                        rest,
+                        "readOnly"
+                            | "disableShell"
+                            | "skipJail"
+                            | "allowPrivateNetwork"
+                            | "budgetAppelMs"
+                            | "worktreeIsolation"
+                    ),
+                )
+            };
             let _ = crate::config::update_project_overrides(proj_p, |m| {
-                crate::config::remove_nested_value(m, rest);
+                crate::config::remove_nested_value(m, &nested_key);
             });
-            if matches!(rest, "readOnly" | "disableShell") {
+            if need_sync {
                 sync_live_project_settings(state, Some(proj_p)).await;
             }
             return Json(json!({
@@ -1401,7 +1585,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let valid = matches!(preset, "inherit" | "audit" | "dev" | "full");
+            let valid = matches!(preset, "inherit" | "audit" | "dev" | "full" | "unrestricted");
             if !valid {
                 return Json(json!({ "ok": false, "erreurs": ["Unknown preset"] })).into_response();
             }
@@ -1419,6 +1603,16 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                 "full" => {
                     m.insert("readOnly".into(), Value::Bool(false));
                     m.insert("trustMode".into(), Value::String("full".into()));
+                }
+                "unrestricted" => {
+                    m.insert("readOnly".into(), Value::Bool(false));
+                    m.insert("disableShell".into(), Value::Bool(false));
+                    m.insert("skipJail".into(), Value::Bool(true));
+                    m.insert("allowPrivateNetwork".into(), Value::Bool(true));
+                    m.insert("trustMode".into(), Value::String("full".into()));
+                    crate::config::set_nested_value(m, "rules.blockUnsafeGit", Value::Bool(false));
+                    crate::config::set_nested_value(m, "rules.allowSecretFiles", Value::Bool(true));
+                    crate::config::set_nested_value(m, "rules.allowUnsafeHostGit", Value::Bool(true));
                 }
                 _ => {}
             });
@@ -1449,6 +1643,58 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
             }))
             .into_response();
         }
+    } else if let Some(preset) = payload
+        .get("_preset")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let valid = matches!(preset, "audit" | "dev" | "full" | "unrestricted");
+        if !valid {
+            return Json(json!({ "ok": false, "erreurs": ["Unknown preset"] })).into_response();
+        }
+        let mut g = load_json_object(&config_file());
+        match preset {
+            "audit" => {
+                g.insert("readOnly".into(), Value::Bool(true));
+                g.insert("disableShell".into(), Value::Bool(true));
+                g.insert("trustMode".into(), Value::String("standard".into()));
+            }
+            "dev" => {
+                g.insert("readOnly".into(), Value::Bool(false));
+                g.insert("trustMode".into(), Value::String("undoable".into()));
+            }
+            "full" => {
+                g.insert("readOnly".into(), Value::Bool(false));
+                g.insert("trustMode".into(), Value::String("full".into()));
+            }
+            "unrestricted" => {
+                g.insert("readOnly".into(), Value::Bool(false));
+                g.insert("disableShell".into(), Value::Bool(false));
+                g.insert("skipJail".into(), Value::Bool(true));
+                g.insert("allowPrivateNetwork".into(), Value::Bool(true));
+                g.insert("trustMode".into(), Value::String("full".into()));
+                set_nested(&mut g, "rules.blockUnsafeGit", Value::Bool(false));
+                set_nested(&mut g, "rules.allowSecretFiles", Value::Bool(true));
+                set_nested(&mut g, "rules.allowUnsafeHostGit", Value::Bool(true));
+            }
+            _ => {}
+        }
+        let cfg_p = config_file();
+        if cfg_p.is_file() {
+            let _ = fs::copy(&cfg_p, cfg_p.with_extension("json.bak"));
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(g)) {
+            let _ = write_atomic(&cfg_p, &bytes, false);
+            crate::config::invalidate_config_caches();
+        }
+        sync_live_project_settings(state, None).await;
+        return Json(json!({
+            "ok": true,
+            "recharger": true,
+            "message": state.t("srv.save.project_preset", &[("preset", preset.to_string())])
+        }))
+        .into_response();
     }
 
     let mut easy = load_json_object(&config_file());
@@ -1531,7 +1777,15 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
             json!(s)
         };
         if let Some(rest) = k.strip_prefix("easy:") {
-            if matches!(rest, "readOnly" | "disableShell") {
+            if matches!(
+                rest,
+                "readOnly"
+                    | "disableShell"
+                    | "skipJail"
+                    | "allowPrivateNetwork"
+                    | "budgetAppelMs"
+                    | "worktreeIsolation"
+            ) {
                 live_sync_needed = true;
             }
             let val_to_write = if matches!(rest, "rules.skillDirs" | "rules.mcpConfigFiles" | "rules.blockedPaths" | "rules.readOnlyFiles" | "rules.warnOnRead" | "rules.blockedCommands") {
@@ -1595,10 +1849,11 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
             }
             touched_easy = true;
         } else if let Some(rest) = k.strip_prefix("bac:") {
-            if project_path.is_some() {
+            let is_proj_bac = project_path.is_some();
+            if is_proj_bac && !crate::sandbox::PER_PROJECT_SANDBOX_KEYS.contains(&rest) {
                 continue;
             }
-            if rest == "outils" {
+            let validated_val: Option<Value> = if rest == "outils" {
                 let raw = s.trim();
                 if !raw.is_empty() {
                     let expanded = crate::config::expand_env_vars(raw);
@@ -1608,11 +1863,24 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                         continue;
                     }
                 }
-                set_nested(&mut bac, rest, Value::String(raw.to_string()));
-                touched_bac = true;
-                continue;
-            }
-            if matches!(rest, "conteneurTravail" | "conteneurGarde" | "volumeCaches") {
+                Some(Value::String(raw.to_string()))
+            } else if rest == "moteur" {
+                let raw = s.trim();
+                if !matches!(raw, "docker" | "wsl-bwrap") {
+                    let lbl = state.t("cfg.sandbox_engine.label", &[]);
+                    errors.push(state.t("err.field_unknown_choice", &[("label", lbl), ("val", raw.to_string())]));
+                    continue;
+                }
+                Some(Value::String(raw.to_string()))
+            } else if rest == "wslReseau" {
+                let raw = s.trim();
+                if !matches!(raw, "none" | "shared") {
+                    let lbl = state.t("cfg.sandbox_wsl_net.label", &[]);
+                    errors.push(state.t("err.field_unknown_choice", &[("label", lbl), ("val", raw.to_string())]));
+                    continue;
+                }
+                Some(Value::String(raw.to_string()))
+            } else if matches!(rest, "conteneurTravail" | "conteneurGarde" | "volumeCaches" | "wslDistro") {
                 let raw = s.trim();
                 let valid = !raw.is_empty()
                     && raw.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
@@ -1621,21 +1889,62 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                     let (lk, hk) = match rest {
                         "conteneurTravail" => ("cfg.work_container.label", "cfg.work_container.help"),
                         "conteneurGarde" => ("cfg.guard_container.label", "cfg.guard_container.help"),
+                        "wslDistro" => ("cfg.sandbox_wsl_distro.label", "cfg.sandbox_wsl_distro.help"),
                         _ => ("cfg.caches_volume.label", "cfg.caches_volume.help"),
                     };
                     errors.push(state.t("err.field_pattern", &[("label", state.t(lk, &[])), ("help", state.t(hk, &[]))]));
                     continue;
                 }
-                set_nested(&mut bac, rest, Value::String(raw.to_string()));
-                touched_bac = true;
-                continue;
+                Some(Value::String(raw.to_string()))
+            } else if rest == "cpus" {
+                let max_cpus = std::thread::available_parallelism()
+                    .map(|n| n.get() as i64)
+                    .unwrap_or(64);
+                let n = s.trim().parse::<i64>().unwrap_or(-1);
+                if !(1..=max_cpus).contains(&n) {
+                    let lbl = state.t("cfg.cpus.label", &[]);
+                    errors.push(state.t("err.field_int_range", &[("label", lbl), ("min", "1".into()), ("max", max_cpus.to_string())]));
+                    continue;
+                }
+                Some(json!(n))
+            } else if rest == "memoire" {
+                let raw = s.trim();
+                let valid = raw.len() >= 2
+                    && matches!(raw.as_bytes().last(), Some(b'm' | b'g'))
+                    && raw[..raw.len() - 1].chars().all(|c| c.is_ascii_digit());
+                if !valid {
+                    errors.push(state.t("err.field_pattern", &[("label", state.t("cfg.memory.label", &[])), ("help", state.t("cfg.memory.help", &[]))]));
+                    continue;
+                }
+                Some(Value::String(raw.to_string()))
+            } else if rest == "image" {
+                let raw = s.trim();
+                let valid = !raw.is_empty()
+                    && raw.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | ':' | '-'));
+                if !valid {
+                    errors.push(state.t("err.field_pattern", &[("label", state.t("cfg.image.label", &[])), ("help", state.t("cfg.image.help", &[]))]));
+                    continue;
+                }
+                Some(Value::String(raw.to_string()))
+            } else {
+                if !is_proj_bac && rest == "superviseur.demarrageWindows" {
+                    let res = ensure_startup_entry(parsed_val.as_bool().unwrap_or(false));
+                    startup_extra = format!(" ({res})");
+                }
+                Some(parsed_val)
+            };
+            if let Some(val_to_write) = validated_val {
+                if rest == "worktreeParSeance" {
+                    live_sync_needed = true;
+                }
+                if is_proj_bac {
+                    proj_patch_entries.push((format!("sandbox.{rest}"), val_to_write));
+                    touched_easy = true;
+                } else {
+                    set_nested(&mut bac, rest, val_to_write);
+                    touched_bac = true;
+                }
             }
-            if rest == "superviseur.demarrageWindows" {
-                let res = ensure_startup_entry(parsed_val.as_bool().unwrap_or(false));
-                startup_extra = format!(" ({res})");
-            }
-            set_nested(&mut bac, rest, parsed_val);
-            touched_bac = true;
         }
     }
     if !errors.is_empty() {
@@ -1740,14 +2049,24 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>) -> Resp
         .into_response();
     };
 
+    let global_cfg = load_config();
     let inst: Vec<Value> = all
         .iter()
         .map(|r| {
+            let ov = if r.project.is_empty() {
+                Map::new()
+            } else {
+                crate::config::load_project_overrides_from(&global_cfg, Path::new(&r.project))
+            };
+            let ov_count = crate::config::count_project_overrides(&ov);
+            let ov_badges = crate::config::project_override_badges(&ov);
             json!({
                 "port": r.port,
                 "dossier": r.project,
                 "sandbox": r.sandbox,
                 "actif": r.port == target.port,
+                "overrideCount": ov_count,
+                "overrideBadges": ov_badges,
             })
         })
         .collect();
@@ -1838,6 +2157,7 @@ async fn handle_ui_mcp(state: &UiState, query: &HashMap<String, String>) -> Resp
         "lectureSeule": d["readOnly"],
         "shell": !d["disableShell"].as_bool().unwrap_or(true),
         "horsDossier": d["skipJail"],
+        "reseauLocal": d["allowPrivateNetwork"],
         "trustMode": d["trustMode"],
         "toolsHash": d["toolsHash"],
         "taches": taches,
@@ -1945,7 +2265,7 @@ async fn handle_ui_mcp_setting(state: &UiState, body: &Bytes) -> Response {
     let b: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
     let port = b.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
     let mut patch = Map::new();
-    for k in ["readOnly", "disableShell", "skipJail"] {
+    for k in ["readOnly", "disableShell", "skipJail", "allowPrivateNetwork"] {
         if let Some(v) = b.get(k).and_then(|x| x.as_bool()) {
             patch.insert(k.into(), json!(v));
         }
@@ -2010,12 +2330,92 @@ async fn handle_ui_access_decide(state: &UiState, body: &Bytes) -> Response {
     }
 }
 
-fn handle_ui_film_start(state: &UiState, body: Bytes) -> Response {
+const MAX_FILM_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+async fn handle_ui_film_upload(
+    State(state): State<UiState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let expected_ip = format!("127.0.0.1:{}", state.port);
+    let expected_lh = format!("localhost:{}", state.port);
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if host != expected_ip && host != expected_lh {
+        return (StatusCode::FORBIDDEN, Json(json!({ "erreur": "host denied" }))).into_response();
+    }
+    let tok = headers
+        .get("x-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !safe_equal(tok, &state.token) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "erreur": "invalid token" }))).into_response();
+    }
+    let embed_origins = configured_embed_origins();
+
     let id = random_hex(12);
     let dir = std::env::temp_dir().join(format!("easy-mcp-film-{id}"));
-    if fs::create_dir_all(&dir).is_err() || fs::write(dir.join("source"), &body).is_err() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "erreur": "write failed" }))).into_response();
+    if fs::create_dir_all(&dir).is_err() {
+        let mut resp = (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "erreur": "temp folder creation failed" }))).into_response();
+        ui_security_headers(&mut resp, &embed_origins);
+        return resp;
     }
+    let source_path = dir.join("source");
+    let mut file = match tokio::fs::File::create(&source_path).await {
+        Ok(f) => f,
+        Err(_) => {
+            let _ = fs::remove_dir_all(&dir);
+            let mut resp = (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "erreur": "write failed" }))).into_response();
+            ui_security_headers(&mut resp, &embed_origins);
+            return resp;
+        }
+    };
+
+    let mut total: u64 = 0;
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_dir_all(&dir);
+                let mut resp = (StatusCode::BAD_REQUEST, Json(json!({ "erreur": format!("upload interrupted: {e}") }))).into_response();
+                ui_security_headers(&mut resp, &embed_origins);
+                return resp;
+            }
+        };
+        total = total.saturating_add(bytes.len() as u64);
+        if total > MAX_FILM_UPLOAD_BYTES {
+            drop(file);
+            let _ = fs::remove_dir_all(&dir);
+            let mut resp = (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "erreur": "recording exceeds 512 MB limit" }))).into_response();
+            ui_security_headers(&mut resp, &embed_origins);
+            return resp;
+        }
+        if file.write_all(&bytes).await.is_err() {
+            drop(file);
+            let _ = fs::remove_dir_all(&dir);
+            let mut resp = (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "erreur": "write failed" }))).into_response();
+            ui_security_headers(&mut resp, &embed_origins);
+            return resp;
+        }
+    }
+    if file.flush().await.is_err() || total == 0 {
+        drop(file);
+        let _ = fs::remove_dir_all(&dir);
+        let (code, msg) = if total == 0 {
+            (StatusCode::BAD_REQUEST, "empty recording")
+        } else {
+            (StatusCode::INTERNAL_SERVER_ERROR, "write failed")
+        };
+        let mut resp = (code, Json(json!({ "erreur": msg }))).into_response();
+        ui_security_headers(&mut resp, &embed_origins);
+        return resp;
+    }
+    drop(file);
+
     state.films.lock().unwrap().insert(
         id.clone(),
         FilmJob {
@@ -2047,16 +2447,19 @@ fn handle_ui_film_start(state: &UiState, body: Bytes) -> Response {
         }
     });
 
-    Json(json!({ "id": id })).into_response()
+    let mut resp = Json(json!({ "id": id })).into_response();
+    ui_security_headers(&mut resp, &embed_origins);
+    resp
 }
 
 /// Cross-platform VFR H.264 re-encoder (replaces `interface/film.ps1`).
-/// Tries hardware encoders first (NVENC / AMF / QSV on Windows/Linux, VideoToolbox on macOS, VAAPI on Linux),
-/// then falls back to `libx264`.
+/// Prefers `libx264` with `mpdecimate` + animation tuning for ultra-compact UI/code recordings,
+/// falling back to hardware encoders (VideoToolbox / NVENC / AMF / QSV) if unavailable.
 async fn encode_vfr_h264(dir: &Path) -> Result<String> {
     let source = dir.join("source");
     let output = dir.join("film.mp4");
-    let probe = Command::new("ffprobe")
+    let mut probe_cmd = Command::new("ffprobe");
+    probe_cmd
         .args([
             "-v",
             "error",
@@ -2067,9 +2470,12 @@ async fn encode_vfr_h264(dir: &Path) -> Result<String> {
             "-of",
             "csv=p=0",
         ])
-        .arg(&source)
-        .output()
-        .await?;
+        .arg(&source);
+    #[cfg(target_os = "windows")]
+    {
+        probe_cmd.creation_flags(0x0800_0000);
+    }
+    let probe = probe_cmd.output().await?;
     let dims = String::from_utf8_lossy(&probe.stdout).trim().to_string();
     let mut parts = dims.split(',');
     let w: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -2080,16 +2486,17 @@ async fn encode_vfr_h264(dir: &Path) -> Result<String> {
     let w_even = (w + 1) & !1;
     let h_even = (h + 1) & !1;
     let vf = format!(
-        "scale={w_even}:{h_even}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w_even}:{h_even}:-1:-1,format=yuv420p"
+        "mpdecimate,scale={w_even}:{h_even}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w_even}:{h_even}:-1:-1,format=yuv420p"
     );
 
-    let mut encoders: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut encoders: Vec<(&str, Vec<&str>)> = vec![
+        ("libx264", vec!["-preset", "fast", "-crf", "28", "-maxrate", "2500k", "-bufsize", "5000k", "-profile:v", "high", "-tune", "animation", "-g", "240"]),
+    ];
     #[cfg(target_os = "macos")]
-    encoders.push(("h264_videotoolbox", vec!["-q:v", "65", "-profile:v", "high", "-g", "120"]));
-    encoders.push(("h264_nvenc", vec!["-preset", "p5", "-rc", "vbr", "-cq", "26", "-b:v", "0", "-maxrate", "6M", "-bufsize", "12M", "-profile:v", "high", "-g", "120"]));
-    encoders.push(("h264_amf", vec!["-quality", "balanced", "-rc", "cqp", "-qp_i", "26", "-qp_p", "28", "-profile:v", "high", "-g", "120"]));
-    encoders.push(("h264_qsv", vec!["-preset", "medium", "-global_quality", "26", "-profile:v", "high", "-g", "120"]));
-    encoders.push(("libx264", vec!["-preset", "veryfast", "-crf", "25", "-maxrate", "6M", "-bufsize", "12M", "-profile:v", "high", "-tune", "animation", "-g", "120"]));
+    encoders.push(("h264_videotoolbox", vec!["-q:v", "55", "-profile:v", "high", "-g", "240"]));
+    encoders.push(("h264_nvenc", vec!["-preset", "p5", "-rc", "vbr", "-cq", "30", "-b:v", "0", "-maxrate", "2500k", "-bufsize", "5000k", "-profile:v", "high", "-g", "240"]));
+    encoders.push(("h264_amf", vec!["-quality", "quality", "-rc", "cqp", "-qp_i", "30", "-qp_p", "32", "-profile:v", "high", "-g", "240"]));
+    encoders.push(("h264_qsv", vec!["-preset", "medium", "-global_quality", "30", "-profile:v", "high", "-g", "240"]));
 
     let mut last_err = String::new();
     for (enc, opts) in encoders {
@@ -2100,6 +2507,10 @@ async fn encode_vfr_h264(dir: &Path) -> Result<String> {
             .args(&opts)
             .args(["-movflags", "+faststart"])
             .arg(&output);
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
         if let Ok(out) = cmd.output().await {
             if out.status.success() {
                 return Ok(enc.to_string());
@@ -2135,9 +2546,14 @@ fn handle_ui_film_download(state: &UiState, query: &HashMap<String, String>) -> 
     let Some(j) = job else {
         return (StatusCode::NOT_FOUND, Json(json!({ "erreur": "unknown recording" }))).into_response();
     };
-    let bytes = fs::read(j.dir.join("film.mp4")).unwrap_or_default();
+    let read_res = fs::read(j.dir.join("film.mp4"));
     let _ = fs::remove_dir_all(&j.dir);
-    (StatusCode::OK, [(header::CONTENT_TYPE, "video/mp4")], bytes).into_response()
+    match read_res {
+        Ok(bytes) if !bytes.is_empty() => {
+            (StatusCode::OK, [(header::CONTENT_TYPE, "video/mp4")], bytes).into_response()
+        }
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "erreur": "compressed video missing" }))).into_response(),
+    }
 }
 
 fn handle_ui_memory(state: &UiState, body: &Bytes) -> Response {
@@ -2551,8 +2967,8 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
             if program.is_empty() {
                 return Json(json!({ "ok": false, "message": "Empty program" })).into_response();
             }
-            let mut cmd = Command::new(&program);
-            cmd.args(&args).stdin(Stdio::null());
+            let mut cmd = crate::jobs::build_program_command(&program, &args);
+            cmd.stdin(Stdio::null());
             if let Some(p) = project {
                 if Path::new(p).is_dir() {
                     cmd.current_dir(p);
@@ -3062,6 +3478,254 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
                 Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
             }
         }
+        "importer-lsp" => {
+            let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let project = b.get("project").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let Some(lsp_cfg) = crate::lsp::builtin_lsp_config(&name) else {
+                return Json(json!({ "ok": false, "message": state.t("srv.err.lsp_not_found", &[("name", name)]) })).into_response();
+            };
+            let val = serde_json::to_value(&lsp_cfg).unwrap_or_else(|_| json!({}));
+            if let Some(proj) = project {
+                let nm = name.clone();
+                let _ = crate::config::update_project_overrides(Path::new(proj), |m| {
+                    let ls = m.entry("lspServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
+                    if !ls.is_object() {
+                        *ls = Value::Object(Map::new());
+                    }
+                    if let Some(map) = ls.as_object_mut() {
+                        map.insert(nm, val);
+                    }
+                });
+            } else {
+                let mut cfg = load_config();
+                let ls = cfg.entry("lspServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
+                if !ls.is_object() {
+                    *ls = Value::Object(Map::new());
+                }
+                if let Some(map) = ls.as_object_mut() {
+                    map.insert(name.clone(), val);
+                }
+                let mut patch = Map::new();
+                if let Some(m) = cfg.get("lspServers") {
+                    patch.insert("lspServers".into(), m.clone());
+                }
+                let _ = crate::config::save_config_patch(patch);
+            }
+            Json(json!({ "ok": true, "recharger": true, "message": state.t("srv.act.lsp_saved", &[("name", name)]) })).into_response()
+        }
+        "enregistrer-lsp" => {
+            let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let valid_name = !name.is_empty()
+                && name.len() <= 80
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+            if !valid_name {
+                return Json(json!({ "ok": false, "message": state.t("srv.err.lsp_invalid_name", &[]) })).into_response();
+            }
+            let command = b.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if command.is_empty() {
+                return Json(json!({ "ok": false, "message": state.t("srv.err.lsp_invalid_cmd", &[]) })).into_response();
+            }
+            let project = b.get("project").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let args: Vec<String> = match b.get("args") {
+                Some(Value::Array(arr)) => arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+                Some(Value::String(s)) => split_cli_args(s),
+                _ => Vec::new(),
+            };
+            let parse_csv = |key: &str| -> Vec<String> {
+                match b.get(key) {
+                    Some(Value::Array(arr)) => arr.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect(),
+                    Some(Value::String(s)) => s.split([',', ';']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+                    _ => Vec::new(),
+                }
+            };
+            let extensions: Vec<String> = parse_csv("extensions")
+                .into_iter()
+                .map(|e| {
+                    let low = e.to_ascii_lowercase();
+                    if low.starts_with('.') { low } else { format!(".{low}") }
+                })
+                .collect();
+            let language_ids: Vec<String> = parse_csv("languageIds")
+                .into_iter()
+                .map(|l| l.to_ascii_lowercase())
+                .collect();
+            let cwd = b.get("cwd").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let enabled = b.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            let timeout_ms = b.get("timeoutMs").and_then(|v| v.as_u64()).unwrap_or(12_000).clamp(1000, 60_000);
+            let existing = match project {
+                Some(p) => crate::config::load_lsp_servers_for_project(Path::new(p)).remove(&name),
+                None => crate::config::load_lsp_servers().remove(&name),
+            };
+            let mut env = existing.as_ref().map(|e| e.env.clone()).unwrap_or_default();
+            if let Some(raw) = b.get("env").and_then(|v| v.as_str()) {
+                for line in raw.lines() {
+                    let t = line.trim();
+                    if t.is_empty() || t.starts_with('#') {
+                        continue;
+                    }
+                    if let Some((k, v)) = t.split_once('=') {
+                        let kt = k.trim();
+                        if !kt.is_empty() {
+                            env.insert(kt.to_string(), v.trim().to_string());
+                        }
+                    }
+                }
+            }
+            let lsp_cfg = crate::config::LspServerConfig {
+                enabled,
+                command,
+                args,
+                env,
+                cwd,
+                extensions,
+                language_ids,
+                initialization_options: existing.as_ref().and_then(|e| e.initialization_options.clone()),
+                settings: existing.as_ref().and_then(|e| e.settings.clone()),
+                timeout_ms,
+            };
+            let val = serde_json::to_value(&lsp_cfg).unwrap_or_else(|_| json!({}));
+            if let Some(proj) = project {
+                let nm = name.clone();
+                let _ = crate::config::update_project_overrides(Path::new(proj), |m| {
+                    let ls = m.entry("lspServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
+                    if !ls.is_object() {
+                        *ls = Value::Object(Map::new());
+                    }
+                    if let Some(map) = ls.as_object_mut() {
+                        map.insert(nm, val);
+                    }
+                });
+            } else {
+                let mut cfg = load_config();
+                let ls = cfg.entry("lspServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
+                if !ls.is_object() {
+                    *ls = Value::Object(Map::new());
+                }
+                if let Some(map) = ls.as_object_mut() {
+                    map.insert(name.clone(), val);
+                }
+                let mut patch = Map::new();
+                if let Some(m) = cfg.get("lspServers") {
+                    patch.insert("lspServers".into(), m.clone());
+                }
+                let _ = crate::config::save_config_patch(patch);
+            }
+            Json(json!({ "ok": true, "recharger": true, "message": state.t("srv.act.lsp_saved", &[("name", name)]) })).into_response()
+        }
+        "basculer-lsp" => {
+            let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let project = b.get("project").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            if name.is_empty() {
+                return Json(json!({ "ok": false, "message": state.t("srv.err.lsp_invalid_name", &[]) })).into_response();
+            }
+            let apply_fields = |obj: &mut Map<String, Value>| {
+                if let Some(en) = b.get("enabled").and_then(|v| v.as_bool()) {
+                    obj.insert("enabled".into(), Value::Bool(en));
+                }
+                if let Some(tm) = b.get("timeoutMs").and_then(|v| v.as_u64()) {
+                    obj.insert("timeoutMs".into(), json!(tm.clamp(1000, 60_000)));
+                }
+                if let Some(raw) = b.get("extensions") {
+                    let items: Vec<Value> = match raw {
+                        Value::Array(arr) => arr.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_lowercase())).filter(|s| !s.is_empty()).map(|e| Value::String(if e.starts_with('.') { e } else { format!(".{e}") })).collect(),
+                        Value::String(s) => s.split([',', ';']).map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()).map(|e| Value::String(if e.starts_with('.') { e } else { format!(".{e}") })).collect(),
+                        _ => Vec::new(),
+                    };
+                    obj.insert("extensions".into(), Value::Array(items));
+                }
+                if let Some(raw) = b.get("languageIds") {
+                    let items: Vec<Value> = match raw {
+                        Value::Array(arr) => arr.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_lowercase())).filter(|s| !s.is_empty()).map(Value::String).collect(),
+                        Value::String(s) => s.split([',', ';']).map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()).map(Value::String).collect(),
+                        _ => Vec::new(),
+                    };
+                    obj.insert("languageIds".into(), Value::Array(items));
+                }
+            };
+            if let Some(proj) = project {
+                let nm = name.clone();
+                let _ = crate::config::update_project_overrides(Path::new(proj), |m| {
+                    let ls = m.entry("lspServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
+                    if !ls.is_object() {
+                        *ls = Value::Object(Map::new());
+                    }
+                    if let Some(map) = ls.as_object_mut() {
+                        let entry = map.entry(nm).or_insert_with(|| Value::Object(Map::new()));
+                        if !entry.is_object() {
+                            *entry = Value::Object(Map::new());
+                        }
+                        if let Some(obj) = entry.as_object_mut() {
+                            apply_fields(obj);
+                        }
+                    }
+                });
+            } else {
+                let mut cfg = load_config();
+                if let Some(obj) = cfg
+                    .get_mut("lspServers")
+                    .and_then(|m| m.get_mut(&name))
+                    .and_then(|v| v.as_object_mut())
+                {
+                    apply_fields(obj);
+                    let mut patch = Map::new();
+                    if let Some(m) = cfg.get("lspServers") {
+                        patch.insert("lspServers".into(), m.clone());
+                    }
+                    let _ = crate::config::save_config_patch(patch);
+                } else {
+                    return Json(json!({ "ok": false, "message": state.t("srv.err.lsp_not_found", &[("name", name)]) })).into_response();
+                }
+            }
+            Json(json!({ "ok": true, "recharger": true, "message": state.t("srv.act.lsp_saved", &[("name", name)]) })).into_response()
+        }
+        "supprimer-lsp" => {
+            let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let project = b.get("project").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            if let Some(proj) = project {
+                let nm = name.clone();
+                let _ = crate::config::update_project_overrides(Path::new(proj), |m| {
+                    if let Some(map) = m.get_mut("lspServers").and_then(|v| v.as_object_mut()) {
+                        map.remove(&nm);
+                    }
+                });
+            } else {
+                let mut cfg = load_config();
+                if let Some(map) = cfg.get_mut("lspServers").and_then(|v| v.as_object_mut()) {
+                    map.remove(&name);
+                }
+                let mut patch = Map::new();
+                if let Some(m) = cfg.get("lspServers") {
+                    patch.insert("lspServers".into(), m.clone());
+                }
+                let _ = crate::config::save_config_patch(patch);
+            }
+            Json(json!({ "ok": true, "recharger": true, "message": state.t("srv.act.lsp_removed", &[("name", name)]) })).into_response()
+        }
+        "tester-lsp" => {
+            let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let project = b.get("project").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let effective_lsp = match project {
+                Some(p) => crate::config::load_lsp_servers_for_project(Path::new(p)),
+                None => crate::config::load_lsp_servers(),
+            };
+            let cfg_opt = effective_lsp
+                .get(&name)
+                .cloned()
+                .or_else(|| crate::lsp::builtin_lsp_config(&name));
+            let Some(lsp_cfg) = cfg_opt else {
+                return Json(json!({ "ok": false, "error": state.t("srv.err.lsp_not_found", &[("name", name)]) })).into_response();
+            };
+            let root = project
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| state.repo_root.clone());
+            let hub = crate::lsp::LspHub::default();
+            let timeout = Duration::from_millis(lsp_cfg.timeout_ms.clamp(2000, 15_000));
+            match hub.test_server(&name, &lsp_cfg, &root, timeout).await {
+                Ok(info) => Json(json!({ "ok": true, "server": info })).into_response(),
+                Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
+            }
+        }
         _ => Json(json!({ "ok": false, "message": state.t("srv.err.unknown_action", &[("name", nom.to_string())]) })).into_response(),
     }
 }
@@ -3285,6 +3949,7 @@ fn spawn_permanent_instance(inst: &PermanentInstance) -> bool {
 fn build_permanentes_json(state: &UiState, running: &[AdminRecord]) -> Vec<Value> {
     let host = state.funnel_host.read().unwrap().clone();
     let routes = state.funnel_routes.read().unwrap().clone();
+    let repair_failures = state.funnel_repair_failures.read().unwrap().clone();
     let now = Instant::now();
     let started_snapshot: HashMap<u16, Instant> = {
         let mut map = state.perm_started_at.lock().unwrap();
@@ -3298,6 +3963,8 @@ fn build_permanentes_json(state: &UiState, running: &[AdminRecord]) -> Vec<Value
             let actif = running.iter().any(|r| r.port == inst.port);
             let in_grace = is_in_tunnel_grace(started_snapshot.get(&inst.port).copied(), now);
             let tunnel_ok = has_funnel_route(&routes, inst.port, &inst.slug) || in_grace;
+            let failures = repair_failures.get(&inst.id).copied().unwrap_or(0);
+            let tunnel_repairing = actif && !tunnel_ok && failures < 2;
             let apercu = if host.is_empty() {
                 format!("/{}/mcp/•••", inst.slug)
             } else {
@@ -3314,6 +3981,7 @@ fn build_permanentes_json(state: &UiState, running: &[AdminRecord]) -> Vec<Value
                 "autostart": inst.autostart,
                 "actif": actif,
                 "tunnelOk": !actif || tunnel_ok,
+                "tunnelRepairing": tunnel_repairing,
                 "lienApercu": apercu,
                 "overrideCount": ov_count,
                 "overrideBadges": ov_badges,

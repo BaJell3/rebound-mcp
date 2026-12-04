@@ -85,6 +85,11 @@ fn build_stdio_command(program: &str, args: &[String]) -> Command {
     cmd
 }
 
+enum UpstreamCallError {
+    Rpc(String),
+    Transport(anyhow::Error),
+}
+
 struct StdioClient {
     config_sig: String,
     _child: Child,
@@ -148,6 +153,10 @@ impl StdioClient {
                 timeout,
             )
             .await
+            .map_err(|e| match e {
+                UpstreamCallError::Rpc(m) => anyhow::anyhow!("{m}"),
+                UpstreamCallError::Transport(err) => err,
+            })
             .context("External MCP stdio initialize failed")?;
         client
             .notify("notifications/initialized", json!({}))
@@ -163,7 +172,7 @@ impl StdioClient {
         Ok(())
     }
 
-    async fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+    async fn request(&mut self, method: &str, params: Value, timeout: Duration) -> std::result::Result<Value, UpstreamCallError> {
         let id = self.next_id;
         self.next_id += 1;
         let msg = json!({
@@ -173,16 +182,28 @@ impl StdioClient {
             "params": params
         });
         let line = format!("{}\n", msg);
-        self.stdin.write_all(line.as_bytes()).await?;
-        self.stdin.flush().await?;
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| UpstreamCallError::Transport(e.into()))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| UpstreamCallError::Transport(e.into()))?;
 
         let read_fut = async {
             let mut buf = String::new();
             loop {
                 buf.clear();
-                let n = self.stdout.read_line(&mut buf).await?;
+                let n = self
+                    .stdout
+                    .read_line(&mut buf)
+                    .await
+                    .map_err(|e| UpstreamCallError::Transport(e.into()))?;
                 if n == 0 {
-                    bail!("External MCP stdio server closed stdout unexpectedly");
+                    return Err(UpstreamCallError::Transport(anyhow::anyhow!(
+                        "External MCP stdio server closed stdout unexpectedly"
+                    )));
                 }
                 let trimmed = buf.trim();
                 if trimmed.is_empty() || !trimmed.starts_with('{') {
@@ -200,14 +221,18 @@ impl StdioClient {
                         .get("message")
                         .and_then(|v| v.as_str())
                         .unwrap_or("External MCP error");
-                    bail!("{emsg}");
+                    return Err(UpstreamCallError::Rpc(emsg.to_string()));
                 }
                 return Ok(val.get("result").cloned().unwrap_or_else(|| json!({})));
             }
         };
         tokio::time::timeout(timeout, read_fut)
             .await
-            .map_err(|_| anyhow::anyhow!("External MCP request '{method}' timed out"))?
+            .map_err(|_| {
+                UpstreamCallError::Transport(anyhow::anyhow!(
+                    "External MCP request '{method}' timed out"
+                ))
+            })?
     }
 }
 
@@ -274,6 +299,34 @@ async fn http_rpc(
         bail!("{emsg}");
     }
     Ok(val.get("result").cloned().unwrap_or_else(|| json!({})))
+}
+
+async fn http_notify(
+    http: &reqwest::Client,
+    cfg: &ExternalMcpServerConfig,
+    st: &HttpClientState,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": params
+    });
+    let mut req = http
+        .post(expand_env_vars(cfg.url.trim()))
+        .timeout(timeout.min(Duration::from_secs(3)))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&body);
+    if let Some(ref sid) = st.session_id {
+        req = req.header("Mcp-Session-Id", sid);
+    }
+    for (k, v) in &cfg.headers {
+        req = req.header(k, expand_env_vars(v));
+    }
+    let _ = req.send().await;
 }
 
 fn parse_json_or_sse(raw: &str) -> Option<Value> {
@@ -455,6 +508,15 @@ impl ExternalMcpHub {
                     timeout,
                 )
                 .await?;
+                http_notify(
+                    &self.http,
+                    cfg,
+                    &st,
+                    "notifications/initialized",
+                    json!({}),
+                    timeout,
+                )
+                .await;
                 st.initialized = true;
             }
             return http_rpc(&self.http, cfg, &mut st, method, params, timeout).await;
@@ -464,7 +526,8 @@ impl ExternalMcpHub {
             bail!("External MCP server '{server_name}' has neither 'command' nor 'url'");
         }
 
-        // Stdio transport with automatic lazy spawn and reconnect once on failure
+        // Stdio transport: reconnect once ONLY on transport failure (EOF/timeout/broken pipe),
+        // never on a normal JSON-RPC application error (which would double-execute side effects).
         for attempt in 0..2 {
             let client_arc = {
                 let mut map = self.stdio_clients.lock().await;
@@ -490,7 +553,8 @@ impl ExternalMcpHub {
             };
             match res {
                 Ok(v) => return Ok(v),
-                Err(e) => {
+                Err(UpstreamCallError::Rpc(msg)) => bail!("{msg}"),
+                Err(UpstreamCallError::Transport(e)) => {
                     self.stdio_clients.lock().await.remove(server_name);
                     if attempt == 1 {
                         return Err(e);
@@ -1005,6 +1069,29 @@ fn parse_toml_string_array(raw: &str) -> Vec<String> {
     items
 }
 
+fn strip_toml_comment(raw: &str) -> &str {
+    let mut in_quote: Option<char> = None;
+    let mut escape = false;
+    for (idx, ch) in raw.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if q == '"' && ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+        } else if ch == '#' {
+            return raw[..idx].trim();
+        }
+    }
+    raw.trim()
+}
+
 /// Lightweight parser for OpenAI Codex CLI `config.toml` `[mcp_servers.<name>]` sections.
 pub fn parse_codex_toml_servers(raw: &str) -> Vec<(String, ExternalMcpServerConfig)> {
     let mut map: HashMap<String, ExternalMcpServerConfig> = HashMap::new();
@@ -1053,7 +1140,7 @@ pub fn parse_codex_toml_servers(raw: &str) -> Vec<(String, ExternalMcpServerConf
             continue;
         };
         let k = unquote_toml(k_raw);
-        let v_clean = v_raw.split(" #").next().unwrap_or(v_raw).trim();
+        let v_clean = strip_toml_comment(v_raw);
         let Some(cfg) = map.get_mut(sname) else {
             continue;
         };

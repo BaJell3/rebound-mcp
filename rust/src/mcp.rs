@@ -44,6 +44,7 @@ pub struct ActiveCall {
 pub struct McpSession {
     pub id: String,
     pub slot: u32,
+    #[allow(dead_code)]
     pub label: String,
     pub client: String,
     pub protocol_version: String,
@@ -477,7 +478,7 @@ pub async fn handle_rpc(
                     "logging": {}
                 },
                 "serverInfo": { "name": "rebound-mcp", "version": APP_VERSION },
-                "instructions": server_instructions(&root, &tool_ctx.current_read_only_folders(), tool_ctx.budget_ms)
+                "instructions": server_instructions(&root, &tool_ctx.current_read_only_folders(), tool_ctx.current_budget_ms())
             }))
         }
         "notifications/initialized"
@@ -525,6 +526,7 @@ pub async fn handle_rpc(
                 "rebound://project/overview" => {
                     let rules = crate::config::current_rules_for_project(&root);
                     let ext = crate::config::current_mcp_servers_for_project(&root);
+                    let lsp_srvs = crate::config::current_lsp_servers_for_project(&root);
                     let tasks: Vec<&str> = rules.tasks.iter().map(|t| t.name.as_str()).collect();
                     let mut srvs: Vec<&str> = ext
                         .iter()
@@ -532,12 +534,33 @@ pub async fn handle_rpc(
                         .map(|(k, _)| k.as_str())
                         .collect();
                     srvs.sort();
+                    let mut lsps: Vec<&str> = lsp_srvs
+                        .iter()
+                        .filter(|(_, c)| c.enabled)
+                        .map(|(k, _)| k.as_str())
+                        .collect();
+                    lsps.sort();
+                    let wt_info = {
+                        let wt = tool_ctx.worktrees.lock().unwrap();
+                        if wt.enabled {
+                            format!("enabled ({} active)", wt.list_info(&root).len())
+                        } else {
+                            "disabled".to_string()
+                        }
+                    };
+                    let sb_summary = tool_ctx
+                        .sandbox
+                        .as_ref()
+                        .map(|s| s.summary())
+                        .unwrap_or_else(|| "none".to_string());
                     let text = format!(
-                        "Project: {}\nSandbox: {}\nDeclared tasks: {}\nExternal MCP servers: {}",
+                        "Project: {}\nSandbox: {}\nWorktree isolation: {}\nDeclared tasks: {}\nExternal MCP servers: {}\nConfigured LSP servers: {}",
                         crate::config::display_path(&root),
-                        tool_ctx.sandbox.as_deref().unwrap_or("none"),
+                        sb_summary,
+                        wt_info,
                         if tasks.is_empty() { "none".to_string() } else { tasks.join(", ") },
                         if srvs.is_empty() { "none".to_string() } else { srvs.join(", ") },
+                        if lsps.is_empty() { "auto".to_string() } else { lsps.join(", ") },
                     );
                     reply(json!({ "contents": [{ "uri": uri, "mimeType": "text/plain", "text": text }] }))
                 }
@@ -610,8 +633,9 @@ pub async fn handle_rpc(
         }
         "tools/list" => {
             let sj = *tool_ctx.skip_jail.read().unwrap();
+            let apn = *tool_ctx.allow_private_network.read().unwrap();
             let tm = tool_ctx.active_trust_mode();
-            reply(json!({ "tools": tool_definitions(sj, tool_ctx.sandbox.is_some(), &tm) }))
+            reply(json!({ "tools": tool_definitions(sj, tool_ctx.sandbox.is_some(), apn, &tm) }))
         }
         "tools/call" => {
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -619,7 +643,7 @@ pub async fn handle_rpc(
             let cible = extract_target(tool_name, &tool_args);
             let active_id = hub.lock().unwrap().start_active_call(tool_name, &cible, session_id);
             let t0 = Instant::now();
-            let deadline = t0 + Duration::from_millis(tool_ctx.budget_ms);
+            let deadline = t0 + Duration::from_millis(tool_ctx.current_budget_ms());
             let res = execute_tool(tool_ctx, tool_name, tool_args, deadline, session_id).await;
             let ms = t0.elapsed().as_millis() as u64;
             let ok = res.is_ok();

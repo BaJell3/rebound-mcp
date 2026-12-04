@@ -1231,7 +1231,24 @@ body.en-veille *, body.en-veille *::before, body.en-veille *::after {
 .reperes i.plus { background: var(--ok); }
 .reperes i.moins { background: var(--erreur); }
 
-#ed-code { padding: 6px 0; }
+#ed-code { position: relative; padding: 6px 0; }
+.ed-scan-beam {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2.5em;
+  pointer-events: none;
+  z-index: 2;
+  background: linear-gradient(180deg,
+    transparent 0%,
+    color-mix(in srgb, #38bdf8 20%, transparent) 42%,
+    color-mix(in srgb, #38bdf8 30%, transparent) 55%,
+    transparent 100%);
+  border-left: 3px solid #38bdf8;
+  opacity: 0;
+  will-change: transform, opacity;
+}
 #ed-code.ed-code-entree { animation: ed-code-entree .16s ease-out; }
 @keyframes ed-code-entree { from { opacity: .65; } to { opacity: 1; } }
 #ed-code .l { position: relative; white-space: pre; min-height: 1.48em; padding-right: 12px; transition: background .22s ease; }
@@ -1254,7 +1271,7 @@ body.en-veille *, body.en-veille *::before, body.en-veille *::after {
   box-shadow: inset 3px 0 0 #38bdf8 !important;
   transition: background .18s ease, box-shadow .18s ease;
 }
-#ed-code .efface { animation: efface .22s cubic-bezier(.4, 0, .2, 1) forwards; }
+#ed-code .efface { animation: efface var(--efface-dur, .22s) cubic-bezier(.4, 0, .2, 1) var(--efface-delay, 0ms) forwards; }
 #ed-code .saut { color: var(--doux); opacity: .65; }
 #ed-code .ed-chunk-bar {
   display: block;
@@ -1311,8 +1328,8 @@ body.en-veille *, body.en-veille *::before, body.en-veille *::after {
   border-radius: 7px;
   background: color-mix(in srgb, var(--carte-fond) 55%, transparent);
   border: 1px solid color-mix(in srgb, var(--champ-bord) 75%, transparent);
-  animation: term-entree .22s cubic-bezier(.22, 1, .36, 1) both;
 }
+.term-bloc.term-entree { animation: term-entree .22s cubic-bezier(.22, 1, .36, 1) both; }
 .term-bloc.en-cours {
   border-color: color-mix(in srgb, #c084fc 75%, var(--champ-bord));
   background: color-mix(in srgb, #c084fc 10%, var(--carte-fond));
@@ -1388,6 +1405,8 @@ body.en-veille *, body.en-veille *::before, body.en-veille *::after {
 }
 .agent-curseurs { position: absolute; inset: 0; pointer-events: none; z-index: 25; overflow: hidden; }
 .agent-curseur {
+  --bx: 0px;
+  --by: 0px;
   position: absolute;
   top: 0;
   left: 0;
@@ -1452,7 +1471,10 @@ body.en-veille *, body.en-veille *::before, body.en-veille *::after {
   50% { opacity: .55; }
 }
 .agent-curseur.clic .agent-fleche { transform: scale(.86); }
-.agent-curseur.flip-x .agent-bulle { transform: translateX(calc(-100% - 14px)); }
+.agent-curseur.flip-x { --bx: calc(-100% - 14px); }
+.agent-curseur.flip-y { --by: -36px; }
+.agent-curseur.flip-x .agent-bulle,
+.agent-curseur.flip-y .agent-bulle { transform: translate(var(--bx), var(--by)); }
 .agent-fleche { transition: transform .12s ease; filter: drop-shadow(0 2px 4px rgba(0, 0, 0, .5)); flex: none; }
 .agent-bulle-verdict {
   display: inline-flex;
@@ -2226,11 +2248,101 @@ body.mode-embed .deco { display: none !important; }
 body.mode-embed main { max-width: none; padding: 6px 8px 12px; }
 body.mode-embed .barre { padding: 6px 10px; margin-bottom: 8px; }
 body.mode-embed .barre-identite h1 { font-size: 14px; }
-body.densite-compacte main { padding: 10px 12px 36px; }
-body.densite-compacte .carte { padding: 11px 13px; margin-bottom: 10px; }
-body.densite-compacte .ligne { padding: 6px 0; gap: 8px; }
-body.densite-compacte .perm-card, body.densite-compacte .instance-card { padding: 9px 11px; }
-body.densite-compacte .onglets button { padding: 5px 10px; font-size: 12.5px; }
+
+/* Compact density: proportionally tighter typography, spacing, controls, and Studio panes
+   without breaking themes (e.g. unity-editor), Studio viewport height, or mobile breakpoints. */
+body.densite-compacte {
+  font-size: clamp(11.5px, calc(var(--taille) - 1.5px), 13.5px);
+  line-height: 1.35;
+}
+body.densite-compacte:not([data-theme="unity-editor"]) {
+  --carte-marge: 11px 13px;
+  --h2-marge: 0 0 8px;
+}
+body.densite-compacte[data-theme="unity-editor"] {
+  --carte-marge: 0 10px 10px;
+  --h2-marge: 0 -10px 8px;
+  --h2-pad: 4px 10px;
+}
+body.densite-compacte[data-theme="unity-editor"] details.groupe-reglages > summary {
+  margin: 0 -10px 8px;
+  padding: 4px 10px;
+}
+body.densite-compacte[data-theme="unity-editor"] details.groupe-reglages:not([open]) > summary {
+  margin-bottom: -10px;
+}
+@media (min-width: 561px) {
+  body.densite-compacte:not(.vue-studio):not(.mode-embed) main { padding: 8px 12px 24px; }
+  body.densite-compacte.vue-studio:not(.mode-embed) main { padding: 6px 10px 8px; }
+}
+body.densite-compacte .barre { padding: 3px 8px; min-height: 36px; margin-bottom: 6px; gap: 4px 6px; }
+body.densite-compacte .barre h1 { font-size: 14px; }
+body.densite-compacte .etat { padding: 2px 7px; }
+@media (min-width: 561px) {
+  body.densite-compacte .onglets button { padding: 3px 7px; font-size: 12px; gap: 4px; }
+}
+body.densite-compacte h2 { font-size: 14px; }
+body.densite-compacte h3 { margin: 12px 0 6px; padding-top: 10px; font-size: 11px; }
+body.densite-compacte .entete-carte-inline { margin-bottom: 7px; gap: 8px; }
+body.densite-compacte .grille-2,
+body.densite-compacte .reglages-groupes,
+body.densite-compacte .seance-wrap,
+body.densite-compacte .credits-wrap { gap: 9px; }
+body.densite-compacte .liste-permanentes,
+body.densite-compacte .liste-instances,
+body.densite-compacte .kpi-grille { gap: 8px; }
+body.densite-compacte .carte-apparence,
+body.densite-compacte .carte-confort,
+body.densite-compacte .carte-connecter { margin-bottom: 9px; }
+body.densite-compacte .carte-ajout-projet,
+body.densite-compacte .carte-instances { margin-top: 9px; }
+
+/* Compact controls (zero-specificity body guard so specialized button/input classes keep priority) */
+:where(body.densite-compacte) button { padding: 5px 10px; font-size: 12.5px; }
+body.densite-compacte .mini-btn { padding: 1px 6px; font-size: 11px; }
+body.densite-compacte :where(input[type=text], input[type=number], input[type=search], select, textarea):not(.input-alias):not(.input-compact):not(.select-compact) {
+  padding: 5px 8px;
+  font-size: 12.5px;
+}
+body.densite-compacte .interrupteur { width: 36px; height: 19px; }
+body.densite-compacte .interrupteur::after { width: 13px; height: 13px; }
+body.densite-compacte .interrupteur:checked::after { transform: translateX(17px); }
+
+/* Compact cards, forms, lists & KPIs */
+body.densite-compacte .ligne { margin-top: 7px; gap: 3px 10px; }
+body.densite-compacte .ligne > label { font-size: 12.5px; }
+body.densite-compacte .ligne .aide { font-size: 11.5px; line-height: 1.3; }
+body.densite-compacte .ligne-toggle { padding: 6px 10px; }
+body.densite-compacte details.groupe-reglages[open] > summary { margin-bottom: 6px; }
+body.densite-compacte .perm-card,
+body.densite-compacte .instance-card { padding: 8px 10px; gap: 5px; }
+body.densite-compacte .perm-card-foot { padding-top: 5px; }
+body.densite-compacte .perm-card-nom,
+body.densite-compacte .instance-card-nom { font-size: 13px; }
+body.densite-compacte .kpi-carte { padding: 8px 11px; gap: 2px; }
+body.densite-compacte .kpi-label { font-size: 10.5px; }
+body.densite-compacte .kpi-val { font-size: 15px; }
+body.densite-compacte .mode-btn { padding: 9px 11px; gap: 2px; }
+body.densite-compacte .mode-btn strong { font-size: 13px; }
+body.densite-compacte .tache-hote-item,
+body.densite-compacte .session-row,
+body.densite-compacte .liste-actions li,
+body.densite-compacte .liste-details li { padding: 5px 9px; font-size: 12px; }
+body.densite-compacte .liste-appels li { padding: 3px 7px; font-size: 11.5px; }
+
+/* Compact Studio panes */
+body.densite-compacte .studio-topbar { margin-bottom: 5px; gap: 5px 8px; }
+body.densite-compacte .studio-shell { --ed-font: 11.5px; }
+body.densite-compacte .onglet { padding: 3px 8px; font-size: 11.5px; }
+body.densite-compacte .ed-onglets { min-height: 26px; padding: 2px 4px 0; }
+body.densite-compacte .ed-tab { padding: 3px 8px; font-size: 11.5px; }
+body.densite-compacte .arbre { padding: 4px 3px; font-size: 11.5px; line-height: 1.35; }
+body.densite-compacte .arbre .f { padding: 1px 5px; gap: 4px; }
+body.densite-compacte .fil-liste { padding: 4px; gap: 3px; }
+body.densite-compacte .fil-item { padding: 4px 6px; gap: 6px; font-size: 11.5px; }
+body.densite-compacte .agent { height: 27px; padding: 2px 8px 2px 5px; gap: 5px; }
+body.densite-compacte .poignee-v { width: 6px; }
+body.densite-compacte .poignee-h { height: 6px; }
 
 /* Update, inline confirm & unsaved banners */
 .bandeau-update, .bandeau-confirm {
@@ -2266,8 +2378,9 @@ body.densite-compacte .onglets button { padding: 5px 10px; font-size: 12.5px; }
 .pill-unsaved[hidden] { display: none; }
 .dossier-btns { display: inline-flex; gap: 6px; align-items: center; }
 
-/* Tunnel warning badge */
-.tunnel-down-badge {
+/* Tunnel warning / self-healing badges */
+.tunnel-down-badge,
+.tunnel-repairing-badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -2275,9 +2388,16 @@ body.densite-compacte .onglets button { padding: 5px 10px; font-size: 12.5px; }
   border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
+}
+.tunnel-down-badge {
   color: var(--attente);
   background: color-mix(in srgb, var(--attente) 16%, transparent);
   border: 1px solid color-mix(in srgb, var(--attente) 55%, transparent);
+}
+.tunnel-repairing-badge {
+  color: var(--champ-focus);
+  background: color-mix(in srgb, var(--champ-focus) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--champ-focus) 45%, transparent);
 }
 
 /* Collapsible Settings groups & Windows Host Tasks / Updates cards */
@@ -3212,7 +3332,7 @@ body.vue-studio.vue-studio-multi .studio-topbar {
   transition: background .18s ease, box-shadow .18s ease;
 }
 .multi-tile-code .l.efface {
-  animation: efface .22s cubic-bezier(.4, 0, .2, 1) forwards;
+  animation: efface var(--efface-dur, .22s) cubic-bezier(.4, 0, .2, 1) var(--efface-delay, 0ms) forwards;
 }
 .multi-tile-code.en-frappe .curseur {
   animation: none;

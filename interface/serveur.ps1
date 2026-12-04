@@ -313,14 +313,14 @@ function Get-EtatEasyMcp([int]$PortCible = 0, [string]$Session = '') {
   @{ enMarche = $true; port = [int]$cible.port; sandbox = [bool]$d.sandbox; instances = $inst
      sessions = @($d.sessions | ForEach-Object { @{ id = $_.id; label = $_.label; client = $_.client; calls = $_.calls; errors = $_.errors; active = $_.active } })
      dossier = $d.project; lien = $d.mcpUrl; lienSse = $d.sseUrl; tunnel = $d.tunnelMode; tunnelErreur = $d.tunnelError; minutes = [math]::Floor($d.uptimeSec / 60)
-     appels = $d.totalCalls; erreurs = $d.totalErrors; lectureSeule = $d.readOnly; shell = -not $d.disableShell; horsDossier = $d.skipJail
+     appels = $d.totalCalls; erreurs = $d.totalErrors; lectureSeule = $d.readOnly; shell = -not $d.disableShell; horsDossier = $d.skipJail; reseauLocal = [bool]$d.allowPrivateNetwork
      taches = @($d.jobs | Where-Object { $_.status -eq 'running' } | ForEach-Object { @{ id = $_.id; commande = $_.command } })
      derniers = @($d.recentCalls | Select-Object -First 20 | ForEach-Object { @{ id = $_.id; heure = ([datetime]$_.ts).ToLocalTime().ToString('HH:mm:ss'); outil = $_.tool; ok = $_.ok; ms = $_.ms; cible = $_.cible; isBatch = [bool]$_.isBatch; sessionId = $_.sessionId } })
      enCours = @($d.activeCalls | ForEach-Object { @{ id = $_.id; outil = $_.tool; cible = $_.cible; debut = $_.debut; isBatch = [bool]$_.isBatch; sessionId = $_.sessionId } })
      changements = @($d.changes | ForEach-Object { @{ id = $_.id; heure = ([datetime]$_.ts).ToLocalTime().ToString('HH:mm:ss'); resume = $_.summary; annule = $_.undone; sessionId = $_.sessionId } }) }
 }
 function Set-ReglageEasyMcp($Corps) {
-  $c = @{}; foreach ($k in 'readOnly', 'disableShell', 'skipJail') { if ($Corps.$k -is [bool]) { $c[$k] = $Corps.$k } }
+  $c = @{}; foreach ($k in 'readOnly', 'disableShell', 'skipJail', 'allowPrivateNetwork') { if ($Corps.$k -is [bool]) { $c[$k] = $Corps.$k } }
   if (-not $c.Count) { return @{ ok = $false; message = (Get-Texte 'srv.err.mcp_unknown') } }
   $portCible = if ($Corps.port) { [int]$Corps.port } else { 0 }
   try { $r = Invoke-EasyMcp 'settings' $c $portCible } catch { return @{ ok = $false; message = (Get-Texte 'srv.err.mcp_down' @{ err = $_.Exception.Message }) } }

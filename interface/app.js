@@ -74,6 +74,8 @@ let confirmCallback = null;
 let hostTasksListe = [];
 let mcpServersListe = [];
 let discoveredMcpListe = [];
+let lspServersListe = [];
+let detectedLspListe = [];
 let mcpHarnessFiltre = '';
 let reglagesProjet = '';
 let reglagesProjetsListe = [];
@@ -125,9 +127,10 @@ function infoSession(id) {
   sessionMetaMap.set(id, info);
   return info;
 }
+const echappeHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 function badgeSessionHtml(id) {
   const s = infoSession(id);
-  return s ? `<span class="sess-tag" style="--sess-c:${s.couleur}">${s.label}</span>` : '';
+  return s ? `<span class="sess-tag" style="--sess-c:${echappeHtml(s.couleur)}">${echappeHtml(s.label)}</span>` : '';
 }
 function animerCopie(el) {
   if (!el) return;
@@ -629,6 +632,7 @@ function synchroniserTerminalActif(enCours) {
     entete.append(invite, badgeRun, chrono);
     bloc.append(entete);
     term.append(bloc);
+    pulseElement(bloc, 'term-entree', 250);
     ajoute = true;
   }
   const runPill = $('#term-running-pill');
@@ -1027,11 +1031,13 @@ function telecharger(video, ext) {
 }
 async function compresser(prise) {
   const headers = { 'X-Token': JETON };
-  const envoi = await fetch('./api/film', { method: 'POST', headers, body: prise }); if (!envoi.ok) throw new Error(envoi.statusText);
+  const envoi = await fetch('./api/film', { method: 'POST', headers, body: prise });
+  if (!envoi.ok) throw new Error((await envoi.json().catch(() => ({}))).erreur || envoi.statusText || `HTTP ${envoi.status}`);
   const { id } = await envoi.json();
   let etat; do { await pause(900); etat = await api('film-etat', { id }); } while (!etat.fini);
   if (!etat.ok) throw new Error(etat.erreur);
-  const r = await fetch('./api/film-fichier?id=' + id, { headers }); if (!r.ok) throw new Error(r.statusText);
+  const r = await fetch('./api/film-fichier?id=' + id, { headers });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).erreur || r.statusText || `HTTP ${r.status}`);
   return { video: await r.blob(), encodeur: etat.encodeur };
 }
 function fermerModalFilm() {
@@ -1044,7 +1050,8 @@ function fermerModalFilm() {
 async function lancerCompressionPrise() {
   if (!priseActuelle || compression) return;
   const ciblePrise = priseActuelle;
-  const avantMo = (ciblePrise.blob.size / 1048576).toFixed(1);
+  const avantTaille = ciblePrise.blob.size;
+  const avantMo = (avantTaille / 1048576).toFixed(1);
   const btn = $('#film-compresser'), fp = $('#film-progress'), fpTxt = $('#film-progress-txt');
   compression = true; btn.disabled = true; btn.hidden = false; btn.textContent = t('ui.studio.compressing'); libelleFilm();
   majGlobalProgress();
@@ -1057,20 +1064,25 @@ async function lancerCompressionPrise() {
   try {
     const { video, encodeur } = await compresser(ciblePrise.blob);
     if (priseActuelle !== ciblePrise || !video.size) return;
-    URL.revokeObjectURL(priseActuelle.url);
-    priseActuelle.blob = video;
-    priseActuelle.ext = 'mp4';
-    priseActuelle.url = URL.createObjectURL(video);
-    priseActuelle.compresse = true;
-    const v = $('#film-video');
-    v.src = priseActuelle.url;
-    v.load();
-    const apresMo = (video.size / 1048576).toFixed(1);
-    if (video.size < ciblePrise.blob.size) {
-      $('#film-modal-meta').textContent = t('ui.studio.modal_compressed', { size: apresMo, before: avantMo, encoder: encodeur });
-      toast(t('ui.studio.record_compressed', { size: apresMo, before: avantMo, encoder: encodeur }));
+    if (video.size < avantTaille || ciblePrise.ext !== 'mp4') {
+      URL.revokeObjectURL(priseActuelle.url);
+      priseActuelle.blob = video;
+      priseActuelle.ext = 'mp4';
+      priseActuelle.url = URL.createObjectURL(video);
+      priseActuelle.compresse = true;
+      const v = $('#film-video');
+      v.src = priseActuelle.url;
+      v.load();
+      const apresMo = (video.size / 1048576).toFixed(1);
+      if (video.size < avantTaille) {
+        $('#film-modal-meta').textContent = t('ui.studio.modal_compressed', { size: apresMo, before: avantMo, encoder: encodeur });
+        toast(t('ui.studio.record_compressed', { size: apresMo, before: avantMo, encoder: encodeur }));
+      } else {
+        $('#film-modal-meta').textContent = t('ui.studio.modal_meta', { dur: priseActuelle.duree, size: apresMo, fmt: `MP4 (${encodeur})` });
+      }
     } else {
-      $('#film-modal-meta').textContent = t('ui.studio.modal_meta', { dur: priseActuelle.duree, size: apresMo, fmt: `MP4 (${encodeur})` });
+      priseActuelle.compresse = true;
+      $('#film-modal-meta').textContent = t('ui.studio.modal_meta', { dur: priseActuelle.duree, size: avantMo, fmt: ciblePrise.ext.toUpperCase() });
     }
     btn.hidden = true;
   } catch (e) {
@@ -1140,7 +1152,7 @@ async function filmer() {
   let flux;
   try {
     flux = await navigator.mediaDevices.getDisplayMedia({
-      video: { frameRate: { ideal: 60, max: 60 }, displaySurface: 'browser' },
+      video: { frameRate: { ideal: 30, max: 60 }, displaySurface: 'browser' },
       audio: false,
       preferCurrentTab: true,
       selfBrowserSurface: 'include',
@@ -1547,7 +1559,113 @@ function ondeClic(x, y, couleur = '') {
   cont.append(o);
   setTimeout(() => o.remove(), 380);
 }
-async function deplacerCurseurVers(el, label, cliquer = false, vite = false, sessionId = '', ratioX = 0.35, suivre = true, garderTape = false, mode = '') {
+function animerTrajectoireCurseur(cur, prevX, prevY, x, y, durMs, courbe) {
+  if (cur._arcAnim) {
+    try { cur._arcAnim.cancel(); } catch {}
+    cur._arcAnim = null;
+  }
+  const rx = Math.round(x), ry = Math.round(y);
+  if (courbe && typeof cur.animate === 'function') {
+    const dx = x - prevX, dy = y - prevY;
+    const dist = Math.hypot(dx, dy) || 1;
+    let nx = -dy / dist, ny = dx / dist;
+    if (ny > 0) { nx = -nx; ny = -ny; }
+    const lift = Math.min(34, Math.max(12, dist * 0.09));
+    const cx = (prevX + x) * 0.5 + nx * lift;
+    const cy = (prevY + y) * 0.5 + ny * lift;
+    const frames = [0, 0.25, 0.5, 0.75, 1].map(t => {
+      const u = 1 - t;
+      const px = Math.round(u * u * prevX + 2 * u * t * cx + t * t * x);
+      const py = Math.round(u * u * prevY + 2 * u * t * cy + t * t * y);
+      return { transform: `translate3d(${px}px, ${py}px, 0)` };
+    });
+    cur.style.transition = 'none';
+    cur.style.transform = `translate3d(${rx}px, ${ry}px, 0)`;
+    const anim = cur.animate(frames, { duration: durMs, easing: 'cubic-bezier(.22, 1, .36, 1)' });
+    cur._arcAnim = anim;
+    anim.onfinish = () => {
+      if (cur._arcAnim === anim) {
+        cur._arcAnim = null;
+        if (cur.isConnected) cur.style.removeProperty('transition');
+      }
+    };
+    return;
+  }
+  cur.style.removeProperty('transition');
+  cur.style.setProperty('--cur-dur', durMs + 'ms');
+  cur.style.transform = `translate3d(${rx}px, ${ry}px, 0)`;
+}
+function preparerFrappeColoree(el, html, curseur) {
+  const tmp = document.createElement('div');
+  tmp.innerHTML = html;
+  const segs = [];
+  const collect = node => {
+    for (let c = node.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 3) {
+        if (c.data.length) {
+          segs.push({ tn: c, full: c.data });
+          c.data = '';
+        }
+      } else if (c.nodeType === 1) {
+        collect(c);
+      }
+    }
+  };
+  collect(tmp);
+  const frag = document.createDocumentFragment();
+  while (tmp.firstChild) frag.append(tmp.firstChild);
+  el.replaceChildren(frag);
+  let total = 0;
+  for (const s of segs) { s.start = total; total += s.full.length; s.end = total; }
+  if (segs.length) segs[0].tn.after(curseur);
+  else el.append(curseur);
+  let lastSegIdx = 0;
+  return {
+    total,
+    setPos(pos) {
+      const clamped = Math.max(0, Math.min(total, pos));
+      let activeIdx = 0;
+      for (let i = 0; i < segs.length; i++) {
+        const s = segs[i];
+        if (clamped >= s.end) {
+          if (s.tn.data.length !== s.full.length) s.tn.data = s.full;
+          activeIdx = i;
+        } else if (clamped > s.start) {
+          s.tn.data = s.full.slice(0, clamped - s.start);
+          activeIdx = i;
+        } else {
+          if (s.tn.data.length) s.tn.data = '';
+        }
+      }
+      if (segs.length && activeIdx !== lastSegIdx) {
+        lastSegIdx = activeIdx;
+        segs[activeIdx].tn.after(curseur);
+      }
+    },
+    finish() {
+      for (const s of segs) if (s.tn.data.length !== s.full.length) s.tn.data = s.full;
+      curseur.remove();
+    }
+  };
+}
+function animerFaisceauLecture(conteneur, firstEl, lastEl, durMs) {
+  if (!conteneur || !firstEl || !lastEl || typeof conteneur.animate !== 'function') return null;
+  const startY = firstEl.offsetTop;
+  const endY = lastEl.offsetTop;
+  const beam = Object.assign(document.createElement('div'), { className: 'ed-scan-beam' });
+  conteneur.append(beam);
+  const anim = beam.animate([
+    { transform: `translate3d(0, ${startY}px, 0)`, opacity: 0 },
+    { transform: `translate3d(0, ${Math.round(startY + (endY - startY) * 0.12)}px, 0)`, opacity: 1, offset: 0.12 },
+    { transform: `translate3d(0, ${Math.round(startY + (endY - startY) * 0.88)}px, 0)`, opacity: 1, offset: 0.88 },
+    { transform: `translate3d(0, ${endY}px, 0)`, opacity: 0 }
+  ], { duration: durMs, easing: 'ease-in-out', fill: 'forwards' });
+  const nettoyer = () => { if (beam.isConnected) beam.remove(); };
+  anim.onfinish = nettoyer;
+  anim.oncancel = nettoyer;
+  return { beam, anim, stop() { try { anim.cancel(); } catch {} nettoyer(); } };
+}
+async function deplacerCurseurVers(el, label, cliquer = false, vite = false, sessionId = '', ratioX = 0.35, suivre = true, garderTape = false, mode = '', durOverride = 0) {
   if (!voirCurseur || !ANIME || !el || ongletActuel !== 'studio' || vueMultiActive) return;
   const zone = $('#zone-studio'), cur = obtenirCurseur(sessionId);
   if (!zone || !cur) return;
@@ -1583,22 +1701,25 @@ async function deplacerCurseurVers(el, label, cliquer = false, vite = false, ses
     cur.dataset.posSig = posSig;
     const dist = Math.hypot(x - prevX, y - prevY);
     const rapide = vite || attente.length >= RATTRAPAGE;
-    const durMs = (rapide && dist < 48)
-      ? 90
-      : Math.round(Math.max(115, Math.min(280, 100 + dist * 0.34)) * (vitesseStudio === 2 ? 0.65 : 1));
+    const durMs = durOverride > 0
+      ? Math.round(durOverride)
+      : (rapide && dist < 48)
+        ? 90
+        : Math.round(Math.max(115, Math.min(280, 100 + dist * 0.34)) * (vitesseStudio === 2 ? 0.65 : 1));
     cur.classList.toggle('flip-x', x > zr.width - 210);
+    cur.classList.toggle('flip-y', y > zr.height - 62);
     if (!hasPrev) {
       cur.style.transition = 'none';
       cur.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
       cur.classList.add('pret');
       requestAnimationFrame(() => { if (cur.isConnected) cur.style.removeProperty('transition'); });
     } else {
-      cur.style.setProperty('--cur-dur', durMs + 'ms');
-      cur.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
+      animerTrajectoireCurseur(cur, prevX, prevY, x, y, durMs, dist > 130 && !rapide && vitesseStudio !== 0 && !durOverride);
       cur.classList.add('pret');
     }
     if (!rapide && vitesseStudio !== 0) {
-      await pause(cliquer ? Math.min(220, Math.round(durMs * 0.85)) : Math.min(110, Math.round(durMs * 0.4)));
+      const waitMs = durOverride > 0 ? durMs : (cliquer ? Math.min(220, Math.round(durMs * 0.85)) : Math.min(110, Math.round(durMs * 0.4)));
+      await pause(waitMs);
     }
     if (cliquer) {
       const sess = sessionId ? infoSession(sessionId) : null;
@@ -1648,7 +1769,9 @@ function synchroniserCurseursActifs(enCours) {
     }
   }
   if (!parSession.size || !voirCurseur || !ANIME || ongletActuel !== 'studio' || vueMultiActive) return;
+  const cleSceneActive = enJeu ? cleCurseur(derniereAction.sessionId || '') : '';
   for (const { sid, a } of parSession.values()) {
+    if (enJeu && (!sid || cleCurseur(sid) === cleSceneActive)) continue;
     const ch = extraireCheminCible(a.cible);
     const mode = modeCurseurPourOutil(a.outil);
     let cibleEl = null;
@@ -2084,8 +2207,14 @@ async function afficherFichierEditeur(e, animer) {
     }
     const delPause = Math.max(25, Math.round((vitesseStudio === 2 ? 36 : 80) * queueFactor));
     await pause(delPause);
-    retirees.forEach(l => l.classList.add('efface'));
-    await pause(Math.max(45, Math.round((vitesseStudio === 2 ? 65 : 140) * queueFactor)));
+    const effaceDur = Math.max(90, Math.round((vitesseStudio === 2 ? 120 : 210) * queueFactor));
+    const stagger = retirees.length > 1 ? Math.min(18, Math.round(110 / retirees.length)) : 0;
+    retirees.forEach((l, i) => {
+      l.style.setProperty('--efface-dur', effaceDur + 'ms');
+      l.style.setProperty('--efface-delay', (i * stagger) + 'ms');
+      l.classList.add('efface');
+    });
+    await pause(effaceDur + (retirees.length - 1) * stagger + 20);
     retirees.forEach(l => l.remove());
   }
   // Frame-rate independent typing speed (chars/ms), identical on 60Hz, 144Hz, and 240Hz displays
@@ -2101,40 +2230,56 @@ async function afficherFichierEditeur(e, animer) {
   if (edProg && ajouts.length) { edProg.hidden = false; if (edProgFill) edProgFill.style.width = '5%'; }
   let doneLines = 0;
   try {
-    for (const { o, text, el } of ajouts) {
+    for (let idx = 0; idx < ajouts.length; idx++) {
+      const { o, text, el } = ajouts[idx];
       if (fichierAffiche !== e) { curseur.remove(); el.classList.remove('ligne-active'); return; }
-      if (performance.now() - animStart > duree + 220 || attente.length >= RATTRAPAGE) {
-        el.innerHTML = o.h !== undefined ? o.h : surligner(text, ext);
-        el.classList.remove('ligne-active');
-        doneLines++;
-        continue;
+      const htmlLigne = o.h !== undefined ? o.h : surligner(text, ext);
+      if (performance.now() - animStart > duree + 120 || attente.length >= RATTRAPAGE) {
+        const restant = ajouts.length - idx;
+        const parFrame = Math.max(3, Math.ceil(restant / 4));
+        for (let k = idx; k < ajouts.length; k += parFrame) {
+          if (fichierAffiche !== e) { curseur.remove(); return; }
+          const finLot = Math.min(ajouts.length, k + parFrame);
+          for (let j = k; j < finLot; j++) {
+            const it = ajouts[j];
+            it.el.innerHTML = it.o.h !== undefined ? it.o.h : surligner(it.text, ext);
+            it.el.classList.remove('ligne-active');
+            doneLines++;
+          }
+          const dernierEl = ajouts[finLot - 1].el;
+          pulseElement(dernierEl, 'ligne-ecrite', 480);
+          centrer(boite, dernierEl, false);
+          if (edProgFill && ajouts.length) edProgFill.style.width = `${Math.round((doneLines / ajouts.length) * 100)}%`;
+          if (finLot < ajouts.length) await new Promise(requestAnimationFrame);
+        }
+        break;
       }
       el.classList.add('ligne-active');
-      const txt = document.createTextNode(''); el.replaceChildren(txt, curseur); centrer(boite, el);
-      if (el !== derniereLigneSuivie && e.sessionId !== undefined) {
-        derniereLigneSuivie = el;
-        lastCaretTrack = performance.now();
-        deplacerCurseurVers(curseur, `${lblFrappe} :${o.n}`, false, true, e.sessionId || '', 0.5, true, true, 'edit');
-      }
-      if (text.length) {
+      const stepper = preparerFrappeColoree(el, htmlLigne, curseur);
+      centrer(boite, el);
+      let needTrack = el !== derniereLigneSuivie && e.sessionId !== undefined;
+      if (needTrack) derniereLigneSuivie = el;
+      if (stepper.total > 0) {
         let pos = 0;
         let lastFrame = performance.now();
-        while (pos < text.length) {
+        while (pos < stepper.total) {
           await new Promise(requestAnimationFrame);
           if (fichierAffiche !== e) { curseur.remove(); el.classList.remove('ligne-active'); return; }
           const now = performance.now();
-          const dt = Math.min(64, Math.max(4, now - lastFrame));
-          lastFrame = now;
-          pos = Math.min(text.length, pos + Math.max(1, Math.round(charsPerMs * dt)));
-          txt.data = text.slice(0, pos);
-          if (now - lastCaretTrack >= 95 && e.sessionId !== undefined) {
+          // Read cursor geometry at the start of rAF (before mutating DOM) to avoid forced synchronous layout
+          if ((needTrack || now - lastCaretTrack >= 95) && e.sessionId !== undefined) {
+            needTrack = false;
             lastCaretTrack = now;
             deplacerCurseurVers(curseur, `${lblFrappe} :${o.n}`, false, true, e.sessionId || '', 0.5, true, true, 'edit');
           }
-          if (now - animStart > duree + 180) { txt.data = text; break; }
+          const dt = Math.min(64, Math.max(4, now - lastFrame));
+          lastFrame = now;
+          pos = Math.min(stepper.total, pos + Math.max(1, Math.round(charsPerMs * dt)));
+          stepper.setPos(pos);
+          if (now - animStart > duree + 180) { stepper.setPos(stepper.total); break; }
         }
       }
-      el.innerHTML = o.h !== undefined ? o.h : surligner(text, ext);
+      stepper.finish();
       el.classList.remove('ligne-active');
       pulseElement(el, 'ligne-ecrite', 660);
       doneLines++;
@@ -2198,7 +2343,7 @@ function majListeChangements() {
     left.append(Object.assign(document.createElement('span'), { className: 'chg-item-nom', textContent: info.chemin }));
     const meta = Object.assign(document.createElement('div'), { className: 'chg-item-meta' });
     const stats = (info.plus || info.moins) ? `<span class="diff-plus">+${info.plus}</span><span class="diff-moins">−${info.moins}</span>` : '';
-    meta.innerHTML = `${info.sessionId ? badgeSessionHtml(info.sessionId) : ''}${stats}<span>${info.outil}</span>`;
+    meta.innerHTML = `${info.sessionId ? badgeSessionHtml(info.sessionId) : ''}${stats}<span>${echappeHtml(info.outil)}</span>`;
     left.append(meta);
     row.append(left);
     if (info.changeId) {
@@ -2375,7 +2520,10 @@ async function jouerCmd(e, vite) {
   if (e.sessionId) { const s = infoSession(e.sessionId); const sp = Object.assign(document.createElement('span'), { className: 'sess-tag', textContent: s.label }); sp.style.setProperty('--sess-c', s.couleur); entete.append(sp); }
   entete.append(invite, heure, badge);
   bloc.replaceChildren(entete, corps);
-  if (!blocExistant) term.append(bloc);
+  if (!blocExistant) {
+    term.append(bloc);
+    if (!vite && vitesseStudio !== 0) pulseElement(bloc, 'term-entree', 250);
+  }
   while (term.childElementCount > TERMINAL_MAX) term.firstChild.remove();
   term.scrollTop = term.scrollHeight;
   if (voirTerminal) {
@@ -2414,21 +2562,28 @@ async function animerLectureEditeur(ligneDebut, vite, sessionId, lbl) {
     return;
   }
   const lues = [...code.querySelectorAll('.l.ligne-lue')];
-  const cibleLines = lues.length ? lues : (ligneDebut ? [ligneDebut] : [...code.children].slice(0, 12));
+  const cibleLines = lues.length ? lues : (ligneDebut ? [ligneDebut] : [...code.children].slice(0, 14));
   if (!cibleLines.length) {
     await deplacerCurseurVers($('#ed-titre'), lbl, false, vite, sessionId, 0.25, true, false, 'read');
     return;
   }
   const first = cibleLines[0];
-  const last = cibleLines[Math.min(cibleLines.length - 1, 22)];
-  const mid = cibleLines[Math.min(cibleLines.length - 1, Math.floor(Math.min(cibleLines.length, 23) / 2))];
-  const steps = first === last ? [first] : (mid && mid !== first && mid !== last ? [first, mid, last] : [first, last]);
-  for (const el of steps) {
-    el.classList.add('ligne-scan-lu');
-    await deplacerCurseurVers(el, lbl, false, false, sessionId, 0.24, true, false, 'read');
+  const last = cibleLines[Math.min(cibleLines.length - 1, 26)];
+  if (first === last) {
+    first.classList.add('ligne-scan-lu');
+    await deplacerCurseurVers(first, lbl, false, false, sessionId, 0.24, true, false, 'read');
     await pause(vitesseStudio === 2 ? 45 : 85);
-    el.classList.remove('ligne-scan-lu');
-    if (attente.length >= RATTRAPAGE) break;
+    first.classList.remove('ligne-scan-lu');
+    return;
+  }
+  await deplacerCurseurVers(first, lbl, false, false, sessionId, 0.22, true, false, 'read');
+  if (attente.length >= RATTRAPAGE || !first.isConnected || !last.isConnected) return;
+  const scanDur = Math.round(Math.min(580, Math.max(240, cibleLines.length * 22)) * (vitesseStudio === 2 ? 0.55 : 1));
+  const sweep = animerFaisceauLecture(code, first, last, scanDur);
+  try {
+    await deplacerCurseurVers(last, lbl, false, false, sessionId, 0.22, true, false, 'read', scanDur);
+  } finally {
+    if (sweep) sweep.stop();
   }
 }
 async function jouerScene() {
@@ -3158,22 +3313,25 @@ async function deplacerCurseurTuile(refs, st, el, label, opts = {}) {
   cur.dataset.cx = String(Math.round(x));
   cur.dataset.cy = String(Math.round(y));
   const dist = Math.hypot(x - prevX, y - prevY);
-  const durMs = (opts.vite && dist < 44)
-    ? 85
-    : Math.round(Math.max(105, Math.min(250, 95 + dist * 0.34)) * (vitesseStudio === 2 ? 0.65 : 1));
+  const durMs = opts.durOverride > 0
+    ? Math.round(opts.durOverride)
+    : (opts.vite && dist < 44)
+      ? 85
+      : Math.round(Math.max(105, Math.min(250, 95 + dist * 0.34)) * (vitesseStudio === 2 ? 0.65 : 1));
   cur.classList.toggle('flip-x', x > tr.width - 175);
+  cur.classList.toggle('flip-y', y > tr.height - 56);
   if (!hasPrev) {
     cur.style.transition = 'none';
     cur.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
     cur.classList.add('pret');
     requestAnimationFrame(() => { if (cur.isConnected) cur.style.removeProperty('transition'); });
   } else {
-    cur.style.setProperty('--cur-dur', durMs + 'ms');
-    cur.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
+    animerTrajectoireCurseur(cur, prevX, prevY, x, y, durMs, dist > 110 && !opts.vite && vitesseStudio !== 0 && !opts.durOverride);
     cur.classList.add('pret');
   }
   if (!opts.vite && vitesseStudio !== 0) {
-    await pause(opts.cliquer ? Math.min(180, Math.round(durMs * 0.8)) : Math.min(95, Math.round(durMs * 0.4)));
+    const waitMs = opts.durOverride > 0 ? durMs : (opts.cliquer ? Math.min(180, Math.round(durMs * 0.8)) : Math.min(95, Math.round(durMs * 0.4)));
+    await pause(waitMs);
   }
   if (opts.cliquer) {
     cur.classList.add('clic');
@@ -3235,8 +3393,14 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
     await deplacerCurseurTuile(refs, st, retirees[0], `${lbl} -${retirees.length}`, { mode: 'edit', vite: false, ratioX: 0.24, garderTape: true });
     if (st.codeRenderToken !== token) return;
     await pause(Math.max(25, Math.round(65 * qFactor * speedMult)));
-    retirees.forEach(l => l.classList.add('efface'));
-    await pause(Math.max(40, Math.round(120 * qFactor * speedMult)));
+    const effaceDur = Math.max(85, Math.round(180 * qFactor * speedMult));
+    const stagger = retirees.length > 1 ? Math.min(16, Math.round(90 / retirees.length)) : 0;
+    retirees.forEach((l, i) => {
+      l.style.setProperty('--efface-dur', effaceDur + 'ms');
+      l.style.setProperty('--efface-delay', (i * stagger) + 'ms');
+      l.classList.add('efface');
+    });
+    await pause(effaceDur + (retirees.length - 1) * stagger + 20);
     retirees.forEach(l => l.remove());
   }
 
@@ -3250,40 +3414,51 @@ async function animerCodeTuileMulti(refs, st, info, vite) {
   code.classList.add('en-frappe');
   if (refs.cursor) refs.cursor.classList.add('tape');
   try {
-    for (const { o, text, el } of ajouts) {
+    for (let idx = 0; idx < ajouts.length; idx++) {
+      const { o, text, el } = ajouts[idx];
       if (st.codeRenderToken !== token || !vueMultiActive) { caret.remove(); el.classList.remove('ligne-active'); return; }
-      if (performance.now() - animStart > duree + 160 || st.animQueue.length >= 4) {
-        el.innerHTML = o.h !== undefined ? o.h : surligner(text, ext);
-        el.classList.remove('ligne-active');
-        continue;
+      const htmlLigne = o.h !== undefined ? o.h : surligner(text, ext);
+      if (performance.now() - animStart > duree + 120 || st.animQueue.length >= 4) {
+        const restant = ajouts.length - idx;
+        const parFrame = Math.max(3, Math.ceil(restant / 3));
+        for (let k = idx; k < ajouts.length; k += parFrame) {
+          if (st.codeRenderToken !== token || !vueMultiActive) { caret.remove(); return; }
+          const finLot = Math.min(ajouts.length, k + parFrame);
+          for (let j = k; j < finLot; j++) {
+            const it = ajouts[j];
+            it.el.innerHTML = it.o.h !== undefined ? it.o.h : surligner(it.text, ext);
+            it.el.classList.remove('ligne-active');
+          }
+          const dernierEl = ajouts[finLot - 1].el;
+          pulseElement(dernierEl, 'ligne-ecrite', 460);
+          centrer(code, dernierEl, false);
+          if (finLot < ajouts.length) await new Promise(requestAnimationFrame);
+        }
+        break;
       }
       el.classList.add('ligne-active');
-      const tn = document.createTextNode('');
-      el.replaceChildren(tn, caret);
+      const stepper = preparerFrappeColoree(el, htmlLigne, caret);
       centrer(code, el, false);
-      const now0 = performance.now();
-      if (now0 - lastTrack >= 80) {
-        lastTrack = now0;
-        deplacerCurseurTuile(refs, st, caret, `${lbl} :${o.n || ''}`, { mode: 'edit', vite: true, ratioX: 0.5, garderTape: true });
-      }
-      if (text.length) {
+      let needTrack = true;
+      if (stepper.total > 0) {
         let pos = 0, lastFrame = performance.now();
-        while (pos < text.length) {
+        while (pos < stepper.total) {
           await new Promise(requestAnimationFrame);
           if (st.codeRenderToken !== token || !vueMultiActive) { caret.remove(); el.classList.remove('ligne-active'); return; }
           const now = performance.now();
-          const dt = Math.min(64, Math.max(4, now - lastFrame));
-          lastFrame = now;
-          pos = Math.min(text.length, pos + Math.max(1, Math.round(charsPerMs * dt)));
-          tn.data = text.slice(0, pos);
-          if (now - lastTrack >= 110) {
+          if (needTrack || now - lastTrack >= 110) {
+            needTrack = false;
             lastTrack = now;
             deplacerCurseurTuile(refs, st, caret, `${lbl} :${o.n || ''}`, { mode: 'edit', vite: true, ratioX: 0.5, garderTape: true });
           }
-          if (now - animStart > duree + 140) { tn.data = text; break; }
+          const dt = Math.min(64, Math.max(4, now - lastFrame));
+          lastFrame = now;
+          pos = Math.min(stepper.total, pos + Math.max(1, Math.round(charsPerMs * dt)));
+          stepper.setPos(pos);
+          if (now - animStart > duree + 140) { stepper.setPos(stepper.total); break; }
         }
       }
-      el.innerHTML = o.h !== undefined ? o.h : surligner(text, ext);
+      stepper.finish();
       el.classList.remove('ligne-active');
       pulseElement(el, 'ligne-ecrite', 620);
     }
@@ -3340,15 +3515,23 @@ async function jouerSceneTuileMulti(st) {
           const lignes = lues.length ? lues : [...refs.code.querySelectorAll('.l')].slice(0, 14);
           if (lignes.length && !vite) {
             const first = lignes[0];
-            const last = lignes[Math.min(lignes.length - 1, 18)];
-            const mid = lignes[Math.min(lignes.length - 1, Math.floor(Math.min(lignes.length, 19) / 2))];
-            const steps = first === last ? [first] : (mid && mid !== first && mid !== last ? [first, mid, last] : [first, last]);
-            for (const el of steps) {
-              el.classList.add('ligne-scan-lu');
-              await deplacerCurseurTuile(refs, st, el, lbl, { mode: modeLu, vite: false, ratioX: 0.22 });
+            const last = lignes[Math.min(lignes.length - 1, 20)];
+            if (first === last) {
+              first.classList.add('ligne-scan-lu');
+              await deplacerCurseurTuile(refs, st, first, lbl, { mode: modeLu, vite: false, ratioX: 0.22 });
               await pause(vitesseStudio === 2 ? 40 : 75);
-              el.classList.remove('ligne-scan-lu');
-              if (st.animQueue.length >= 4 || !vueMultiActive) break;
+              first.classList.remove('ligne-scan-lu');
+            } else {
+              await deplacerCurseurTuile(refs, st, first, lbl, { mode: modeLu, vite: false, ratioX: 0.22 });
+              if (st.animQueue.length < 4 && vueMultiActive && first.isConnected && last.isConnected) {
+                const scanDur = Math.round(Math.min(480, Math.max(210, lignes.length * 20)) * (vitesseStudio === 2 ? 0.55 : 1));
+                const sweep = animerFaisceauLecture(refs.code, first, last, scanDur);
+                try {
+                  await deplacerCurseurTuile(refs, st, last, lbl, { mode: modeLu, vite: false, ratioX: 0.22, durOverride: scanDur });
+                } finally {
+                  if (sweep) sweep.stop();
+                }
+              }
             }
           }
         } else {
@@ -4040,7 +4223,7 @@ function afficherMcp(m) {
         const b = Object.assign(document.createElement('button'), { type: 'button', className: 'sess-pill' + ((s.active || liveTool) ? ' actif' : ''), title: `${s.client || 'MCP'} · ${s.calls} call(s)` });
         b.style.setProperty('--sess-c', meta.couleur);
         b.setAttribute('aria-pressed', String(sessionFiltre === s.id));
-        b.innerHTML = `<span class="sess-dot"></span><span>${meta.label}</span>${liveTool ? `<span class="sess-pill-act">· ${liveTool}</span>` : `<small class="doux">(${s.calls})</small>`}`;
+        b.innerHTML = `<span class="sess-dot"></span><span>${echappeHtml(meta.label)}</span>${liveTool ? `<span class="sess-pill-act">· ${echappeHtml(liveTool)}</span>` : `<small class="doux">(${Number(s.calls) || 0})</small>`}`;
         b.addEventListener('click', () => { sessionFiltre = sessionFiltre === s.id ? '' : s.id; resetVueStudio(); sonder(); sonderScene(); });
         return b;
       }));
@@ -4118,7 +4301,7 @@ function afficherMcp(m) {
     }
   }
 
-  const etats = { readOnly: m.lectureSeule, disableShell: !m.shell, skipJail: m.horsDossier };
+  const etats = { readOnly: m.lectureSeule, disableShell: !m.shell, skipJail: m.horsDossier, allowPrivateNetwork: !!m.reseauLocal };
   for (const c of document.querySelectorAll('input[data-mcp]')) {
     if (document.activeElement !== c) c.checked = c.dataset.inverse ? !etats[c.dataset.mcp] : etats[c.dataset.mcp];
   }
@@ -4129,6 +4312,7 @@ function afficherMcp(m) {
     $('#ligne-hors').hidden = !!m.sandbox;
     $('#ligne-hors').classList.toggle('actif', !!m.horsDossier);
   }
+  if ($('#ligne-reseau')) $('#ligne-reseau').classList.toggle('actif', !!m.reseauLocal);
   if ($('#taches-compte')) $('#taches-compte').textContent = String((m.taches || []).length);
   if ($('#sessions-compte')) $('#sessions-compte').textContent = String(sessList.length);
   if ($('#changements-compte')) $('#changements-compte').textContent = String((m.changements || []).filter(c => !c.annule).length);
@@ -4258,6 +4442,7 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
       isSandbox,
       isSelected: actif && activePort === actifPort,
       tunnelOk: isSandbox ? true : (p.tunnelOk !== false),
+      tunnelRepairing: isSandbox ? false : !!p.tunnelRepairing,
       lienApercu: p.lienApercu || `/${p.slug}/mcp/•••`,
       overrideCount: Number(p.overrideCount || 0),
       overrideBadges: Array.isArray(p.overrideBadges) ? p.overrideBadges : [],
@@ -4277,9 +4462,10 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
       isSandbox: !!i.sandbox,
       isSelected: i.port === actifPort,
       tunnelOk: true,
+      tunnelRepairing: false,
       lienApercu: '',
-      overrideCount: 0,
-      overrideBadges: [],
+      overrideCount: Number(i.overrideCount || 0),
+      overrideBadges: Array.isArray(i.overrideBadges) ? i.overrideBadges : [],
     });
   }
   // Active projects first, then stopped projects
@@ -4344,7 +4530,7 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
   });
 
   const transSig = [...projTransitions.entries()].map(([k, v]) => `${k}=${v}`).join(',');
-  const sig = visibles.map(e => `${e.key}:${e.slug}:${e.dossier}:${e.port}:${e.actif ? 1 : 0}:${e.isSandbox ? 1 : 0}:${e.isSelected ? 1 : 0}:${e.tunnelOk ? 1 : 0}:${e.autostart ? 1 : 0}:${e.lienApercu}:${e.overrideCount}:${(e.overrideBadges || []).join(',')}`).join('|') + '|' + (sandboxCanStart ? 1 : 0) + '|' + q + '|' + projEtatFiltre + '|' + langue + '|' + transSig;
+  const sig = visibles.map(e => `${e.key}:${e.slug}:${e.dossier}:${e.port}:${e.actif ? 1 : 0}:${e.isSandbox ? 1 : 0}:${e.isSelected ? 1 : 0}:${e.tunnelOk ? 1 : 0}:${e.tunnelRepairing ? 1 : 0}:${e.autostart ? 1 : 0}:${e.lienApercu}:${e.overrideCount}:${(e.overrideBadges || []).join(',')}`).join('|') + '|' + (sandboxCanStart ? 1 : 0) + '|' + q + '|' + projEtatFiltre + '|' + langue + '|' + transSig;
   if (cont.dataset.sig === sig) return;
   cont.dataset.sig = sig;
   if (!visibles.length) {
@@ -4416,7 +4602,9 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
     if (insts.length > 1 && p.isSelected) {
       tags.append(Object.assign(document.createElement('span'), { className: 'badge-mode badge-viewing', textContent: '● ' + t('ui.proj.viewing') }));
     }
-    if (p.actif && !p.tunnelOk) {
+    if (p.actif && !p.tunnelOk && p.tunnelRepairing) {
+      tags.append(Object.assign(document.createElement('span'), { className: 'tunnel-repairing-badge', textContent: '↻ ' + t('ui.proj.state_repairing') }));
+    } else if (p.actif && !p.tunnelOk) {
       tags.append(Object.assign(document.createElement('span'), { className: 'tunnel-down-badge', textContent: '⚠ ' + t('ui.perm.tunnel_down') }));
     }
     if (p.overrideCount > 0) {
@@ -4429,7 +4617,19 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
       ovBtn.addEventListener('click', () => ouvrirReglagesProjet(p.dossier));
       tags.append(ovBtn);
       for (const b of (p.overrideBadges || [])) {
-        const lbl = b === 'ro' ? '🔒 RO' : b === 'shell' ? '🐚 shell' : b === 'trust:undoable' ? '↺ undoable' : b === 'trust:full' ? '⚡ full' : b === 'trust:standard' ? 'standard' : b === 'tasks' ? '⚙ tasks' : b === 'mcp' ? '🔌 mcp' : '';
+        const lbl = b === 'ro' ? '🔒 RO'
+          : b === 'shell' ? '🐚 shell'
+          : b === 'lan' ? '🌐 LAN'
+          : b === 'no-jail' ? '🔓 no-jail'
+          : b === 'trust:undoable' ? '↺ undoable'
+          : b === 'trust:full' ? '⚡ full'
+          : b === 'trust:standard' ? 'standard'
+          : b === 'tasks' ? '⚙ tasks'
+          : b === 'mcp' ? '🔌 mcp'
+          : b === 'lsp' ? '🧠 lsp'
+          : b === 'sandbox' ? '🛡 sandbox'
+          : b === 'worktree' ? '🌿 worktree'
+          : '';
         if (lbl) tags.append(Object.assign(document.createElement('span'), { className: 'badge-mode badge-proj-ov', textContent: lbl }));
       }
     }
@@ -4471,7 +4671,7 @@ function majCartePermanentes(perms, insts = [], actifPort = 0) {
       });
 
       mainActs.append(bCopy, bStudio);
-      if (p.isPerm && !p.tunnelOk) {
+      if (p.isPerm && !p.tunnelOk && !p.tunnelRepairing) {
         const bRepair = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.perm.repair_tunnel') });
         bRepair.addEventListener('click', () => avecChargement(bRepair, async () => {
           setCardTransition(p.key, 'repairing');
@@ -4886,12 +5086,17 @@ function construireSautsReglages() {
   const cont = $('#reglages-sauts');
   if (!cont) return;
   const cibles = [];
-  const app = $('#carte-apparence');
-  if (app) cibles.push({ el: app, label: app.querySelector('h2')?.textContent || '' });
+  if (!reglagesProjet) {
+    const app = $('#carte-apparence');
+    if (app) cibles.push({ el: app, label: app.querySelector('h2')?.textContent || '' });
+  }
   for (const g of $('#formulaire').querySelectorAll('details.groupe-reglages')) {
     cibles.push({ el: g, label: g.dataset.groupe || g.querySelector('h2')?.textContent || '' });
   }
-  for (const id of ['carte-taches-hote', 'carte-mises-a-jour', 'carte-credits']) {
+  const extraIds = reglagesProjet
+    ? ['carte-mcp-externes', 'carte-lsp-serveurs', 'carte-taches-hote']
+    : ['carte-mcp-externes', 'carte-lsp-serveurs', 'carte-taches-hote', 'carte-mises-a-jour', 'carte-credits'];
+  for (const id of extraIds) {
     const el = $('#' + id);
     if (el) cibles.push({ el, label: el.querySelector('h2')?.textContent || '' });
   }
@@ -4922,7 +5127,7 @@ function filtrerReglages() {
     if ((q || onlyOv) && dansGroupe > 0) g.open = true;
   }
   const globalOnlyIds = new Set(['carte-apparence', 'carte-confort', 'carte-mises-a-jour', 'carte-credits']);
-  for (const id of ['carte-apparence', 'carte-confort', 'carte-mcp-externes', 'carte-taches-hote', 'carte-mises-a-jour', 'carte-credits']) {
+  for (const id of ['carte-apparence', 'carte-confort', 'carte-mcp-externes', 'carte-lsp-serveurs', 'carte-taches-hote', 'carte-mises-a-jour', 'carte-credits']) {
     const el = $('#' + id);
     if (!el) continue;
     if (reglagesProjet && globalOnlyIds.has(id)) {
@@ -4933,6 +5138,12 @@ function filtrerReglages() {
       const hasProjMcp = mcpServersListe.some(s => !s.inherited);
       el.hidden = !hasProjMcp;
       if (hasProjMcp) visibles++;
+      continue;
+    }
+    if (onlyOv && id === 'carte-lsp-serveurs') {
+      const hasProjLsp = lspServersListe.some(s => !s.inherited);
+      el.hidden = !hasProjLsp;
+      if (hasProjLsp) visibles++;
       continue;
     }
     if (onlyOv && id === 'carte-taches-hote') {
@@ -5225,6 +5436,129 @@ function afficherTachesHote() {
     box.append(row, outPre);
     return box;
   }));
+}
+
+function afficherServeursLsp() {
+  const confEl = $('#liste-lsp-configures');
+  const detEl = $('#liste-lsp-detectes');
+  if ($('#lsp-srv-compte')) $('#lsp-srv-compte').textContent = String(lspServersListe.length);
+
+  if (confEl) {
+    if (!lspServersListe.length) {
+      confEl.replaceChildren(Object.assign(document.createElement('p'), { className: 'doux', textContent: t('ui.settings.lsp_empty') }));
+    } else {
+      confEl.replaceChildren(...lspServersListe.map(srv => {
+        const card = Object.assign(document.createElement('div'), {
+          className: 'mcp-srv-card' + (!srv.enabled ? ' disabled' : '') + (reglagesProjet && !srv.inherited ? ' est-surcharge' : '')
+        });
+        const top = Object.assign(document.createElement('div'), { className: 'mcp-srv-top' });
+        const ident = Object.assign(document.createElement('div'), { className: 'mcp-srv-ident' });
+        ident.append(Object.assign(document.createElement('strong'), { textContent: srv.name }));
+        if (Array.isArray(srv.extensions) && srv.extensions.length) {
+          ident.append(Object.assign(document.createElement('span'), { className: 'badge-mode', textContent: srv.extensions.join(' ') }));
+        }
+        if (reglagesProjet) {
+          const origKey = srv.inherited ? 'ui.settings.task_inherited' : (srv.overridden ? 'ui.settings.task_overridden' : 'ui.settings.task_project');
+          ident.append(Object.assign(document.createElement('span'), {
+            className: srv.inherited ? 'badge-herite' : 'badge-surcharge',
+            textContent: t(origKey)
+          }));
+        }
+
+        const acts = Object.assign(document.createElement('div'), { className: 'mcp-srv-acts' });
+        const lblEn = Object.assign(document.createElement('label'), { className: 'perm-auto-lbl' });
+        const cbEn = Object.assign(document.createElement('input'), { type: 'checkbox', checked: !!srv.enabled });
+        cbEn.addEventListener('change', async () => {
+          const payload = { nom: 'basculer-lsp', name: srv.name, enabled: cbEn.checked };
+          if (reglagesProjet) payload.project = reglagesProjet;
+          const r = await api('action', payload).catch(e => ({ ok: false, message: e.message }));
+          toast(r.message, !r.ok);
+          if (r.ok) { await chargerConfig(); sonder(); }
+        });
+        lblEn.append(cbEn, Object.assign(document.createElement('span'), { textContent: t('ui.settings.mcp_enabled') }));
+
+        const outPre = Object.assign(document.createElement('pre'), { className: 'mcp-test-out', hidden: true });
+        const bTest = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.settings.mcp_test') });
+        bTest.addEventListener('click', () => avecChargement(bTest, async () => {
+          const payload = { nom: 'tester-lsp', name: srv.name };
+          if (reglagesProjet) payload.project = reglagesProjet;
+          const r = await api('action', payload).catch(e => ({ ok: false, error: e.message }));
+          const msg = r.ok && r.server
+            ? t('ui.settings.lsp_test_ok', { name: srv.name, command: r.server.command || srv.command, pid: r.server.pid ?? '-' })
+            : (r.error || r.message || 'ERR');
+          outPre.textContent = msg;
+          outPre.hidden = false;
+          toast(msg, !r.ok);
+        }));
+        acts.append(lblEn, bTest);
+
+        if (!reglagesProjet || !srv.inherited) {
+          const isRevert = !!reglagesProjet && !!srv.overridden;
+          const bDel = Object.assign(document.createElement('button'), {
+            type: 'button',
+            className: isRevert ? 'mini-btn' : 'mini-btn mini-ico btn-suppr-ico',
+            textContent: isRevert ? t('ui.settings.mcp_revert') : '✕',
+            title: isRevert ? t('ui.settings.mcp_revert') : t('ui.settings.mcp_remove'),
+            'aria-label': isRevert ? t('ui.settings.mcp_revert') : t('ui.settings.mcp_remove')
+          });
+          bDel.addEventListener('click', () => {
+            const msgKey = isRevert ? 'ui.settings.lsp_revert_confirm' : 'ui.settings.lsp_remove_confirm';
+            confirmerAction(t(msgKey, { name: srv.name }), () => avecChargement(bDel, async () => {
+              const payload = { nom: 'supprimer-lsp', name: srv.name };
+              if (reglagesProjet) payload.project = reglagesProjet;
+              const r = await api('action', payload).catch(e => ({ ok: false, message: e.message }));
+              toast(r.message, !r.ok);
+              if (r.ok) { await chargerConfig(); sonder(); }
+            }));
+          });
+          acts.append(bDel);
+        }
+
+        top.append(ident, acts);
+        const cmdTxt = [srv.command, ...(srv.args || [])].filter(Boolean).join(' ');
+        const cmdEl = Object.assign(document.createElement('code'), { className: 'mcp-srv-cmd', textContent: cmdTxt });
+        card.append(top, cmdEl, outPre);
+        return card;
+      }));
+    }
+  }
+
+  if (detEl) {
+    if (!detectedLspListe.length) {
+      detEl.replaceChildren(Object.assign(document.createElement('p'), { className: 'doux', textContent: t('ui.settings.lsp_detected_empty') }));
+    } else {
+      detEl.replaceChildren(...detectedLspListe.map(d => {
+        const card = Object.assign(document.createElement('div'), { className: 'mcp-srv-card mcp-disc-card' });
+        const top = Object.assign(document.createElement('div'), { className: 'mcp-srv-top' });
+        const ident = Object.assign(document.createElement('div'), { className: 'mcp-srv-ident' });
+        ident.append(
+          Object.assign(document.createElement('strong'), { textContent: d.name }),
+          Object.assign(document.createElement('span'), { className: 'badge-mode', textContent: (d.extensions || []).join(' ') })
+        );
+        const acts = Object.assign(document.createElement('div'), { className: 'mcp-srv-acts' });
+        if (d.alreadyConfigured) {
+          acts.append(Object.assign(document.createElement('span'), { className: 'badge-herite', textContent: t('ui.settings.mcp_imported_badge') }));
+        } else {
+          const bImp = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn principal', textContent: t('ui.settings.lsp_import_btn') });
+          bImp.addEventListener('click', () => avecChargement(bImp, async () => {
+            const payload = { nom: 'importer-lsp', name: d.name };
+            if (reglagesProjet) payload.project = reglagesProjet;
+            const r = await api('action', payload).catch(e => ({ ok: false, message: e.message }));
+            toast(r.message, !r.ok);
+            if (r.ok) { await chargerConfig(); sonder(); }
+          }));
+          acts.append(bImp);
+        }
+        top.append(ident, acts);
+        const cmdEl = Object.assign(document.createElement('code'), {
+          className: 'mcp-srv-cmd',
+          textContent: [d.command, ...(d.args || [])].filter(Boolean).join(' ')
+        });
+        card.append(top, cmdEl);
+        return card;
+      }));
+    }
+  }
 }
 
 function formaterTestMcp(r) {
@@ -5668,7 +6002,10 @@ function majBarrePorteeReglages(cfg) {
   if ($('#btn-reset-all-projet')) {
     $('#btn-reset-all-projet').hidden = !isProj || Number(cfg.overrideCount || 0) === 0;
   }
-  if ($('#reglages-project-tools')) $('#reglages-project-tools').hidden = !isProj;
+  if ($('#reglages-project-tools')) $('#reglages-project-tools').hidden = false;
+  if ($('#reglages-clone')) $('#reglages-clone').hidden = !isProj;
+  const inheritBtn = document.querySelector('[data-preset="inherit"]');
+  if (inheritBtn) inheritBtn.hidden = !isProj;
   const cloneSel = $('#select-clone-projet');
   if (cloneSel) {
     cloneSel.replaceChildren();
@@ -5703,13 +6040,19 @@ function majBarrePorteeReglages(cfg) {
     });
     for (const b of document.querySelectorAll('[data-preset]')) {
       b.addEventListener('click', () => {
-        if (!reglagesProjet) return;
         const preset = b.dataset.preset;
-        avecChargement(b, async () => {
-          const r = await api('reglages', { _project: reglagesProjet, _preset: preset }).catch(e => ({ ok: false, erreurs: [e.message] }));
+        if (preset === 'inherit' && !reglagesProjet) return;
+        const runPreset = () => avecChargement(b, async () => {
+          const body = reglagesProjet ? { _project: reglagesProjet, _preset: preset } : { _preset: preset };
+          const r = await api('reglages', body).catch(e => ({ ok: false, erreurs: [e.message] }));
           if (r.ok) { etatSauve('✓ ' + r.message); await chargerConfig(); sonder(); }
           else toast((r.erreurs || [r.message]).join(' — '), true);
         });
+        if (preset === 'unrestricted') {
+          confirmerAction(t('ui.settings.preset_unrestricted_confirm'), runPreset);
+          return;
+        }
+        runPreset();
       });
     }
     $('#btn-clone-projet')?.addEventListener('click', () => {
@@ -5842,6 +6185,8 @@ async function chargerConfig() {
   hostTasksListe = Array.isArray(cfg.hostTasks) ? cfg.hostTasks : [];
   mcpServersListe = Array.isArray(cfg.mcpServers) ? cfg.mcpServers : [];
   discoveredMcpListe = Array.isArray(cfg.discoveredMcpServers) ? cfg.discoveredMcpServers : [];
+  lspServersListe = Array.isArray(cfg.lspServers) ? cfg.lspServers : [];
+  detectedLspListe = Array.isArray(cfg.detectedLspServers) ? cfg.detectedLspServers : [];
 
   for (const b of document.querySelectorAll('[data-lang-choice]')) {
     b.setAttribute('aria-pressed', String(b.dataset.langChoice === langue));
@@ -5868,11 +6213,13 @@ async function chargerConfig() {
   majBarrePorteeReglages(cfg);
   construireFormulaire(cfg.champs);
   afficherServeursMcp();
+  afficherServeursLsp();
   afficherTachesHote();
   if (cfg.update) majAffichageUpdate(cfg.update);
   appliquerTextes();
   majBarrePorteeReglages(cfg);
   afficherServeursMcp();
+  afficherServeursLsp();
 }
 (async () => {
   try {
@@ -6070,6 +6417,33 @@ async function chargerConfig() {
         toast(r.message, !r.ok);
         if (r.ok) {
           if ($('#mcp-in-json')) $('#mcp-in-json').value = '';
+          await chargerConfig();
+          sonder();
+        }
+      });
+    });
+
+    $('#btn-lsp-save')?.addEventListener('click', () => {
+      const b = $('#btn-lsp-save');
+      const payload = {
+        nom: 'enregistrer-lsp',
+        name: ($('#lsp-in-name')?.value || '').trim(),
+        command: ($('#lsp-in-cmd')?.value || '').trim(),
+        args: ($('#lsp-in-args')?.value || '').trim(),
+        extensions: ($('#lsp-in-ext')?.value || '').trim(),
+        languageIds: ($('#lsp-in-lang')?.value || '').trim(),
+        cwd: ($('#lsp-in-cwd')?.value || '').trim(),
+        timeoutMs: Number($('#lsp-in-timeout')?.value) || 12000,
+        enabled: true
+      };
+      if (reglagesProjet) payload.project = reglagesProjet;
+      avecChargement(b, async () => {
+        const r = await api('action', payload).catch(e => ({ ok: false, message: e.message }));
+        toast(r.message, !r.ok);
+        if (r.ok) {
+          for (const id of ['#lsp-in-name', '#lsp-in-cmd', '#lsp-in-args', '#lsp-in-ext', '#lsp-in-lang', '#lsp-in-cwd']) {
+            if ($(id)) $(id).value = '';
+          }
           await chargerConfig();
           sonder();
         }

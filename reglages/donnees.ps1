@@ -60,10 +60,18 @@ $Champs = @(
      Aide = 'cfg.trust_mode.help' }
   @{ Fichier = 'easy'; Cle = 'allowOauth'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.allow_oauth.label'; Type = 'oui-non'; Requis = $true; Defaut = $false
      Aide = 'cfg.allow_oauth.help' }
+  @{ Fichier = 'easy'; Cle = 'allowPrivateNetwork'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.allow_private_net.label'; Type = 'oui-non'; Requis = $true; Defaut = $false
+     Aide = 'cfg.allow_private_net.help' }
+  @{ Fichier = 'easy'; Cle = 'skipJail'; Groupe = 'cfg.group.easy'; Libelle = 'cfg.skip_jail.label'; Type = 'oui-non'; Requis = $true; Defaut = $false
+     Aide = 'cfg.skip_jail.help' }
   @{ Fichier = 'easy'; Cle = 'rules.autoDiscoverSkills'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.auto_skills.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
      Aide = 'cfg.auto_skills.help' }
   @{ Fichier = 'easy'; Cle = 'rules.blockUnsafeGit'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.unsafe_git.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
      Aide = 'cfg.unsafe_git.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.allowSecretFiles'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.allow_secret_files.label'; Type = 'oui-non'; Requis = $true; Defaut = $false
+     Aide = 'cfg.allow_secret_files.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.allowUnsafeHostGit'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.allow_unsafe_host_git.label'; Type = 'oui-non'; Requis = $true; Defaut = $false
+     Aide = 'cfg.allow_unsafe_host_git.help' }
   @{ Fichier = 'easy'; Cle = 'rules.skillDirs'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.skill_dirs.label'; Type = 'liste'; Requis = $false
      Aide = 'cfg.skill_dirs.help' }
   @{ Fichier = 'easy'; Cle = 'rules.autoDiscoverMcp'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.auto_mcp.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
@@ -94,6 +102,14 @@ $Champs = @(
      Aide = 'cfg.tray_icon.help' }
   @{ Fichier = 'bac'; Cle = 'dossierTravail'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.work_dir.label'; Type = 'dossier'; Requis = $true
      Aide = 'cfg.work_dir.help' }
+  @{ Fichier = 'bac'; Cle = 'moteur'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.sandbox_engine.label'; Type = 'choix'; Requis = $true; Defaut = 'docker'
+     Choix = [ordered]@{ docker = 'cfg.sandbox_engine.docker'; 'wsl-bwrap' = 'cfg.sandbox_engine.wsl_bwrap' }
+     Aide = 'cfg.sandbox_engine.help' }
+  @{ Fichier = 'bac'; Cle = 'wslDistro'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.sandbox_wsl_distro.label'; Type = 'texte'; Requis = $true; Defaut = 'rebound-sandbox'; Motif = '^[a-zA-Z0-9][a-zA-Z0-9_.-]*$'
+     Aide = 'cfg.sandbox_wsl_distro.help' }
+  @{ Fichier = 'bac'; Cle = 'wslReseau'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.sandbox_wsl_net.label'; Type = 'choix'; Requis = $true; Defaut = 'none'
+     Choix = [ordered]@{ none = 'cfg.sandbox_wsl_net.none'; shared = 'cfg.sandbox_wsl_net.shared' }
+     Aide = 'cfg.sandbox_wsl_net.help' }
   @{ Fichier = 'bac'; Cle = 'outils'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.tools_dir.label'; Type = 'dossier'; Requis = $false
      Aide = 'cfg.tools_dir.help' }
   @{ Fichier = 'bac'; Cle = 'drive.distant'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.rclone_remote.label'; Type = 'texte'; Requis = $false
@@ -116,6 +132,10 @@ $Champs = @(
      Aide = 'cfg.guard_container.help' }
   @{ Fichier = 'bac'; Cle = 'volumeCaches'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.caches_volume.label'; Type = 'texte'; Requis = $true; Defaut = 'bas-caches'; Motif = '^[a-zA-Z0-9][a-zA-Z0-9_.-]*$'
      Aide = 'cfg.caches_volume.help' }
+  @{ Fichier = 'bac'; Cle = 'autoriserReseauLocal'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.sandbox_allow_lan.label'; Type = 'oui-non'; Requis = $true; Defaut = $false
+     Aide = 'cfg.sandbox_allow_lan.help' }
+  @{ Fichier = 'bac'; Cle = 'worktreeParSeance'; Groupe = 'cfg.group.sandbox'; Libelle = 'cfg.sandbox_worktree.label'; Type = 'oui-non'; Requis = $true; Defaut = $false
+     Aide = 'cfg.sandbox_worktree.help' }
 )
 
 function Read-ReglagesFichier([string]$Cle) {

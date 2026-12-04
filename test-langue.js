@@ -95,7 +95,7 @@ for (const rel of pub) {
       for (const m of line.matchAll(/Get-Texte\s+['"]([^'"]+)['"]/g)) checkKey(rel, n, m[1]);
       if (rel === 'reglages/donnees.ps1') {
         for (const m of line.matchAll(/\b(?:Groupe|Libelle|Aide)\s*=\s*['"]([^'"]+)['"]/g)) checkKey(rel, n, m[1]);
-        for (const m of line.matchAll(/['"](cfg\.(?:tunnel|trust_mode|funnel_port)\.[a-z0-9_]+)['"]/g)) checkKey(rel, n, m[1]);
+        for (const m of line.matchAll(/['"](cfg\.(?:tunnel|trust_mode|funnel_port|sandbox_engine|sandbox_wsl_net)\.[a-z0-9_]+)['"]/g)) checkKey(rel, n, m[1]);
       }
     }
   });

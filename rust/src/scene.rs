@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -11,6 +11,7 @@ use ignore::WalkBuilder;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::config::write_atomic;
 use crate::history::hist_dir;
 use crate::security::{is_secret_rel_path, rel_of};
 
@@ -34,6 +35,7 @@ pub struct SceneLog {
     pub events: VecDeque<Value>,
     pub persist_path: Option<PathBuf>,
     save_scheduled: Arc<AtomicBool>,
+    pending_save: Arc<Mutex<Option<(PathBuf, u64, Vec<Value>)>>>,
 }
 
 impl Default for SceneLog {
@@ -43,6 +45,7 @@ impl Default for SceneLog {
             events: VecDeque::new(),
             persist_path: None,
             save_scheduled: Arc::new(AtomicBool::new(false)),
+            pending_save: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -68,18 +71,12 @@ fn strip_event_text(ev: &mut Value) {
 }
 
 fn write_scene_snapshot(path: &Path, seq: u64, events: &[Value]) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let payload = json!({
         "seq": seq,
         "events": events,
     });
     if let Ok(bytes) = serde_json::to_vec(&payload) {
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, bytes).is_ok() {
-            let _ = fs::rename(&tmp, path);
-        }
+        let _ = write_atomic(path, &bytes, false);
     }
 }
 
@@ -91,6 +88,7 @@ impl SceneLog {
             events: VecDeque::new(),
             persist_path: Some(path.clone()),
             save_scheduled: Arc::new(AtomicBool::new(false)),
+            pending_save: Arc::new(Mutex::new(None)),
         };
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
@@ -137,27 +135,37 @@ impl SceneLog {
         }
     }
 
-    /// Persist `scene.json` asynchronously (debounced) so rapid MCP tool calls never block on disk I/O.
+    /// Persist `scene.json` asynchronously (debounced) so rapid MCP tool calls never block on disk I/O
+    /// and trailing events arriving during the debounce window are always flushed.
     pub fn schedule_save(&self) {
         let Some(path) = self.persist_path.clone() else { return };
-        if self.save_scheduled.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let seq = self.seq;
-        let events: Vec<Value> = self.events.iter().cloned().collect();
-        let flag = self.save_scheduled.clone();
+        let snapshot = (path, self.seq, self.events.iter().cloned().collect::<Vec<_>>());
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            *self.pending_save.lock().unwrap() = Some(snapshot);
+            if self.save_scheduled.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let flag = self.save_scheduled.clone();
+            let pending = self.pending_save.clone();
             handle.spawn(async move {
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                flag.store(false, Ordering::Release);
-                let _ = tokio::task::spawn_blocking(move || {
-                    write_scene_snapshot(&path, seq, &events);
-                })
-                .await;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    let item = pending.lock().unwrap().take();
+                    if let Some((p, seq, events)) = item {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            write_scene_snapshot(&p, seq, &events);
+                        })
+                        .await;
+                    }
+                    flag.store(false, Ordering::Release);
+                    if pending.lock().unwrap().is_some() && !flag.swap(true, Ordering::AcqRel) {
+                        continue;
+                    }
+                    break;
+                }
             });
         } else {
-            flag.store(false, Ordering::Release);
-            write_scene_snapshot(&path, seq, &events);
+            write_scene_snapshot(&snapshot.0, snapshot.1, &snapshot.2);
         }
     }
 
@@ -868,7 +876,13 @@ pub fn list_project_files(root: &Path, budget: Duration) -> (Vec<PathBuf>, bool)
             let name = e.file_name().to_string_lossy();
             !matches!(
                 name.as_ref(),
-                ".git" | "node_modules" | ".venv" | "venv" | "__pycache__" | "target"
+                ".git"
+                    | "node_modules"
+                    | ".venv"
+                    | "venv"
+                    | "__pycache__"
+                    | "target"
+                    | ".rebound-worktrees"
             )
         })
         .build();
@@ -982,6 +996,29 @@ mod tests {
         assert_eq!(wd["ok"], false);
         assert_eq!(wd["raison"], "dir");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn schedule_save_flushes_trailing_events_within_debounce_window() {
+        let dir = std::env::temp_dir().join(format!("rebound-scene-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("scene.json");
+        let mut log = SceneLog {
+            persist_path: Some(path.clone()),
+            ..Default::default()
+        };
+        for i in 1..=5 {
+            let mut ev = Map::new();
+            ev.insert("type".into(), json!("lu"));
+            ev.insert("chemin".into(), json!(format!("f{i}.txt")));
+            log.push(ev);
+        }
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["seq"], 5);
+        assert_eq!(saved["events"].as_array().unwrap().len(), 5);
         let _ = fs::remove_dir_all(&dir);
     }
 }

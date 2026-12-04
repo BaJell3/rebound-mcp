@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::fs;
-use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
@@ -8,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use futures_util::future::join_all;
+use futures_util::StreamExt;
 use globset::Glob;
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
@@ -17,8 +17,7 @@ use tokio::process::Command as TokioCommand;
 use url::Url;
 
 use crate::config::{
-    current_mcp_servers_for_project, current_rules, current_rules_for_project, display_path,
-    easy_mcp_home,
+    current_mcp_servers_for_project, current_rules_for_project, display_path, easy_mcp_home,
 };
 use crate::harness::{
     apply_hunks_to_text, parse_unified_diff, resolve_task_args, IdempotencyStore, PlanStep,
@@ -27,17 +26,19 @@ use crate::harness::{
 use crate::history::{dedup_paths, load_changes, record_change, snapshot_path, undo_change};
 use crate::jobs::{
     format_job_status, interact_with_job, run_command_with_budget, run_program_with_budget,
-    spawn_background_job, JobManager,
+    spawn_background_job, JobManager, SandboxSpec,
 };
+use crate::lsp::LspHub;
 use crate::mcp::SessionHub;
 use crate::mcp_hub::{effective_tool_policy, is_tool_allowed_by_config, ExternalMcpHub};
-use crate::sandbox::docker_bin;
 use crate::scene::{read_scene_text, SceneLog};
 use crate::security::{
-    assert_command_allowed, assert_host_git_safe, assert_not_git_internal, assert_read_allowed,
-    assert_write_allowed, is_path_blocked_by_rules, is_private_ip, is_secret_rel_path,
-    read_rule_warning, rel_of, repo_hooks, resolve_in_project, resolve_read,
+    assert_command_allowed, assert_host_git_safe, assert_host_git_safe_managed_worktree,
+    assert_not_git_internal, assert_read_allowed, assert_write_allowed, is_path_blocked_by_rules,
+    is_private_ip, is_secret_rel_path, read_rule_warning, rel_of, repo_hooks, resolve_in_project,
+    resolve_read,
 };
+use crate::worktree::WorktreeManager;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -101,7 +102,13 @@ impl AccessStore {
         req
     }
 
-    pub fn decide(&mut self, id: &str, decision: &str, note: &str) -> Option<AccessRequest> {
+    pub fn decide(
+        &mut self,
+        id: &str,
+        decision: &str,
+        note: &str,
+        project_root: &Path,
+    ) -> Option<AccessRequest> {
         let req = self.requests.iter_mut().find(|r| r.id == id)?;
         let status = match decision {
             "session" => "approved_session",
@@ -113,7 +120,7 @@ impl AccessStore {
         let cloned = req.clone();
         if status == "approved_session" || status == "approved_always" {
             if cloned.kind == "task" && !cloned.program.is_empty() {
-                let existing_cfg = current_rules()
+                let existing_cfg = current_rules_for_project(project_root)
                     .tasks
                     .iter()
                     .find(|t| t.name == cloned.target)
@@ -182,8 +189,9 @@ pub struct ToolContext {
     pub read_only: Arc<RwLock<bool>>,
     pub disable_shell: Arc<RwLock<bool>>,
     pub skip_jail: Arc<RwLock<bool>>,
+    pub allow_private_network: Arc<RwLock<bool>>,
     pub trust_mode_override: Option<String>,
-    pub sandbox: Option<String>,
+    pub sandbox: Option<SandboxSpec>,
     pub sandbox_dir: String,
     pub jobs: Arc<Mutex<JobManager>>,
     pub scene: Arc<Mutex<SceneLog>>,
@@ -192,12 +200,18 @@ pub struct ToolContext {
     pub idempotency: Arc<Mutex<IdempotencyStore>>,
     pub plans: Arc<Mutex<PlanStore>>,
     pub mcp_hub: Arc<ExternalMcpHub>,
+    pub lsp: Arc<LspHub>,
+    pub worktrees: Arc<Mutex<WorktreeManager>>,
     pub write_lock: Arc<Mutex<()>>,
     pub git_lock: Arc<Mutex<()>>,
-    pub budget_ms: u64,
+    pub budget_ms: Arc<RwLock<u64>>,
 }
 
 impl ToolContext {
+    pub fn current_budget_ms(&self) -> u64 {
+        *self.budget_ms.read().unwrap()
+    }
+
     pub fn active_trust_mode(&self) -> String {
         if let Some(ref ov) = self.trust_mode_override {
             return crate::config::normalize_trust_mode(ov);
@@ -230,6 +244,20 @@ impl ToolContext {
         }
         Arc::new(merged)
     }
+
+    /// Resolves `(base_project_root, effective_work_root, effective_sandbox_dir)` for a session.
+    /// When per-session worktree isolation is enabled on a Git repo with HEAD, each session gets
+    /// its own worktree under `<base>/.rebound-worktrees/<slug>` and matching `/travail/...` cwd.
+    pub fn session_roots(&self, session_id: &str) -> (PathBuf, PathBuf, String) {
+        let base = self.project_root.read().unwrap().clone();
+        if let Ok(mut wt) = self.worktrees.lock() {
+            if let Ok(Some(entry)) = wt.ensure_session(&base, session_id) {
+                let sb_dir = crate::worktree::sandbox_dir_for(&self.sandbox_dir, &entry.slug);
+                return (base, entry.worktree_path, sb_dir);
+            }
+        }
+        (base.clone(), base, self.sandbox_dir.clone())
+    }
 }
 
 const READ_ONLY_TOOLS: &[&str] = &[
@@ -254,6 +282,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "check_access_request",
     "get_recent_calls",
     "plan_manage",
+    "code_intel",
     "ext_search",
 ];
 
@@ -308,7 +337,7 @@ const IDEMPOTENT_TOOLS: &[&str] = &[
     "ext_call",
 ];
 
-pub fn tool_definitions(skip_jail: bool, sandbox: bool, trust_mode: &str) -> Vec<Value> {
+pub fn tool_definitions(skip_jail: bool, sandbox: bool, allow_private_network: bool, trust_mode: &str) -> Vec<Value> {
     let tm = crate::config::normalize_trust_mode(trust_mode);
     let def = |name: &str, description: &str, input_schema: Value, read_only_hint: bool, destructive_hint: bool| {
         tool_def_with_trust(name, description, input_schema, read_only_hint, destructive_hint, sandbox, &tm)
@@ -350,6 +379,8 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, trust_mode: &str) -> Vec
             json!({"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"regex":{"type":"boolean"},"ignore_case":{"type":"boolean"}},"required":["query"]}), true, false),
         def("get_file_info", "Get size, type, and timestamps for a file or folder.",
             json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}), true, false),
+        def("code_intel", "Semantic code intelligence via persistent Language Server Protocol (LSP) servers. Actions: status, diagnostics, definition, references, hover, symbols, workspace_symbols, restart. Positions (line, character) are 1-based.",
+            json!({"type":"object","properties":{"action":{"type":"string","enum":["status","diagnostics","definition","references","hover","symbols","workspace_symbols","restart"]},"path":{"type":"string"},"language":{"type":"string"},"line":{"type":"number"},"character":{"type":"number"},"column":{"type":"number"},"query":{"type":"string"},"include_declaration":{"type":"boolean"},"limit":{"type":"number"}},"required":["action"]}), true, false),
         def("execute_command", "Run a shell command in the project folder (or isolated Linux sandbox when sandbox mode is active). Commands exceeding the call budget continue as background jobs.",
             json!({"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"number"}},"required":["command"]}), false, true),
         def("start_job", "Start a long-running background command with interactive stdin support. Returns a job id.",
@@ -370,7 +401,7 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, trust_mode: &str) -> Vec
             json!({"type":"object","properties":{"message":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"repo":{"type":"string"},"idempotency_key":{"type":"string"}},"required":["message"]}), false, false),
         def("git_push", "Push the current branch to its configured remote.",
             json!({"type":"object","properties":{"repo":{"type":"string"}}}), false, false),
-        def("fetch_url", "Fetch a public HTTP/HTTPS URL (SSRF-protected).",
+        def("fetch_url", "Fetch an HTTP/HTTPS URL (SSRF-protected by default; local/LAN IPs allowed when allowPrivateNetwork is enabled).",
             json!({"type":"object","properties":{"url":{"type":"string"},"method":{"type":"string"},"headers":{"type":"object"},"body":{"type":"string"}},"required":["url"]}), true, false),
         def("get_current_project", "Return the current project folder and git repositories inside it.",
             json!({"type":"object","properties":{}}), true, false),
@@ -402,7 +433,7 @@ pub fn tool_definitions(skip_jail: bool, sandbox: bool, trust_mode: &str) -> Vec
             if !skip_jail && name == "set_project" {
                 return false;
             }
-            if sandbox && name == "fetch_url" {
+            if sandbox && !allow_private_network && name == "fetch_url" {
                 return false;
             }
             true
@@ -457,6 +488,22 @@ pub fn tools_list_hash(tools: &[Value]) -> String {
 }
 
 pub fn extract_target(name: &str, args: &Value) -> String {
+    if name == "code_intel" {
+        let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let target = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .or_else(|| args.get("query").and_then(|v| v.as_str()))
+            .or_else(|| args.get("language").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        if !act.is_empty() {
+            return if target.is_empty() {
+                act.to_string()
+            } else {
+                format!("{act} {target}")
+            };
+        }
+    }
     if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
         return p.to_string();
     }
@@ -607,7 +654,7 @@ fn record_scene_call(
     if !SCENE_READ_TOOLS.contains(&name) {
         return;
     }
-    let root = ctx.project_root.read().unwrap().clone();
+    let (_, root, _) = ctx.session_roots(session_id);
     let include_content = ok && (name == "read_file" || name == "read_files");
     let paths: Vec<String> = if let Some(arr) = args.get("paths").and_then(|v| v.as_array()) {
         arr.iter()
@@ -735,9 +782,11 @@ async fn run_batch(
         }
         if is_read_only_tool(tool) {
             let start = i;
-            while i < calls.len()
-                && is_read_only_tool(calls[i].get("tool").and_then(|v| v.as_str()).unwrap_or(""))
-            {
+            while i < calls.len() {
+                let next_tool = calls[i].get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                if !is_read_only_tool(next_tool) || next_tool == "batch" || next_tool == "batch_read" {
+                    break;
+                }
                 i += 1;
             }
             let futs = (start..i).map(|k| {
@@ -796,7 +845,7 @@ fn with_write_history<F>(
 where
     F: FnOnce() -> Result<()>,
 {
-    let root = ctx.project_root.read().unwrap().clone();
+    let (_, root, _) = ctx.session_roots(session_id);
     let uniques = dedup_paths(paths);
     let mut steps = Vec::with_capacity(uniques.len());
     let mut before = Vec::with_capacity(uniques.len());
@@ -972,7 +1021,15 @@ fn is_ignored_dir_name(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     matches!(
         low.as_str(),
-        ".git" | "node_modules" | ".venv" | "venv" | "target" | ".obsidian" | "__pycache__" | ".claude-archives"
+        ".git"
+            | "node_modules"
+            | ".venv"
+            | "venv"
+            | "target"
+            | ".obsidian"
+            | "__pycache__"
+            | ".claude-archives"
+            | ".rebound-worktrees"
     ) || low.starts_with(".venv")
 }
 
@@ -1113,8 +1170,8 @@ async fn execute_single_tool(
     deadline: Instant,
     session_id: &str,
 ) -> Result<String> {
-    let root = ctx.project_root.read().unwrap().clone();
-    let rules = current_rules_for_project(&root);
+    let (base_root, root, effective_sandbox_dir) = ctx.session_roots(session_id);
+    let rules = current_rules_for_project(&base_root);
 
     match name {
         "read_file" => {
@@ -1411,6 +1468,15 @@ async fn execute_single_tool(
             let file_patches = parse_unified_diff(patch_raw)?;
 
             #[derive(Debug)]
+            struct ValidatedPatch<'a> {
+                fp: &'a crate::harness::FilePatch,
+                is_delete: bool,
+                is_create: bool,
+                shown: String,
+                abs: PathBuf,
+            }
+
+            #[derive(Debug)]
             enum PlannedOp {
                 Write { shown: String, abs: PathBuf, content: String },
                 Delete { shown: String, abs: PathBuf },
@@ -1418,9 +1484,9 @@ async fn execute_single_tool(
 
             let mut target_paths = Vec::new();
             let mut hook_notes = Vec::new();
-            let mut planned = Vec::new();
+            let mut validated = Vec::new();
 
-            // Validate every target upfront before mutating anything on disk
+            // Phase 1 (async): validate paths/rules and run preToolHooks before acquiring write_lock
             for fp in &file_patches {
                 let is_delete = fp.new_path == "/dev/null";
                 let is_create = fp.old_path == "/dev/null";
@@ -1444,40 +1510,51 @@ async fn execute_single_tool(
                     hook_notes.push(h);
                 }
                 target_paths.push(abs.clone());
-                if is_delete {
-                    if !abs.exists() {
-                        bail!("Patch cannot delete missing file: {target_rel}");
-                    }
-                    if abs == root {
-                        bail!("Cannot delete the project folder itself");
-                    }
-                    planned.push(PlannedOp::Delete {
-                        shown: target_rel.clone(),
-                        abs,
-                    });
-                } else {
-                    let original = if is_create {
-                        if abs.exists() {
-                            bail!("Patch cannot create file that already exists: {target_rel}");
-                        }
-                        String::new()
-                    } else {
-                        fs::read_to_string(&abs)
-                            .with_context(|| format!("Cannot read {target_rel} for patch"))?
-                    };
-                    let updated = apply_hunks_to_text(&original, &fp.hunks, target_rel)?;
-                    planned.push(PlannedOp::Write {
-                        shown: target_rel.clone(),
-                        abs,
-                        content: updated,
-                    });
-                }
+                validated.push(ValidatedPatch {
+                    fp,
+                    is_delete,
+                    is_create,
+                    shown: target_rel.clone(),
+                    abs,
+                });
             }
 
-            let summary = format!("apply_patch ({} file(s))", planned.len());
-            let id = {
+            // Phase 2 (atomic under write_lock): read files, apply hunks in memory, and write atomically
+            let (id, planned) = {
                 let _guard = ctx.write_lock.lock().unwrap();
-                with_write_history(ctx, "apply_patch", &target_paths, &summary, session_id, || {
+                let mut planned = Vec::with_capacity(validated.len());
+                for vp in &validated {
+                    if vp.is_delete {
+                        if !vp.abs.exists() && vp.abs.symlink_metadata().is_err() {
+                            bail!("Patch cannot delete missing file: {}", vp.shown);
+                        }
+                        if vp.abs == root {
+                            bail!("Cannot delete the project folder itself");
+                        }
+                        planned.push(PlannedOp::Delete {
+                            shown: vp.shown.clone(),
+                            abs: vp.abs.clone(),
+                        });
+                    } else {
+                        let original = if vp.is_create {
+                            if vp.abs.exists() {
+                                bail!("Patch cannot create file that already exists: {}", vp.shown);
+                            }
+                            String::new()
+                        } else {
+                            fs::read_to_string(&vp.abs)
+                                .with_context(|| format!("Cannot read {} for patch", vp.shown))?
+                        };
+                        let updated = apply_hunks_to_text(&original, &vp.fp.hunks, &vp.shown)?;
+                        planned.push(PlannedOp::Write {
+                            shown: vp.shown.clone(),
+                            abs: vp.abs.clone(),
+                            content: updated,
+                        });
+                    }
+                }
+                let summary = format!("apply_patch ({} file(s))", planned.len());
+                let id = with_write_history(ctx, "apply_patch", &target_paths, &summary, session_id, || {
                     for op in &planned {
                         match op {
                             PlannedOp::Write { abs, content, .. } => {
@@ -1487,7 +1564,9 @@ async fn execute_single_tool(
                                 fs::write(abs, content)?;
                             }
                             PlannedOp::Delete { abs, .. } => {
-                                if abs.is_dir() {
+                                if abs.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+                                    fs::remove_file(abs).or_else(|_| fs::remove_dir(abs))?;
+                                } else if abs.is_dir() {
                                     fs::remove_dir_all(abs)?;
                                 } else {
                                     fs::remove_file(abs)?;
@@ -1496,7 +1575,8 @@ async fn execute_single_tool(
                         }
                     }
                     Ok(())
-                })?
+                })?;
+                (id, planned)
             };
 
             let lines: Vec<String> = planned
@@ -1570,14 +1650,18 @@ async fn execute_single_tool(
             assert_write_allowed_with_overrides(ctx, &rules, &rel, &abs, p)?;
             let hook_note = run_pre_tool_hook(&rules.pre_tool_hook, "Write", json!({ "file_path": path_for_hook(&abs) }), &root, session_id).await?;
             let _guard = ctx.write_lock.lock().unwrap();
-            if !abs.exists() {
+            let sym_meta = abs.symlink_metadata();
+            if !abs.exists() && sym_meta.is_err() {
                 bail!("Path does not exist: {p}");
             }
             if abs == root {
                 bail!("Cannot delete the project folder itself");
             }
-            let id = with_write_history(ctx, "delete_path", &[abs.clone()], &format!("delete {p}"), session_id, || {
-                if abs.is_dir() {
+            let is_symlink = sym_meta.is_ok_and(|m| m.file_type().is_symlink());
+            let id = with_write_history(ctx, "delete_path", std::slice::from_ref(&abs), &format!("delete {p}"), session_id, || {
+                if is_symlink {
+                    fs::remove_file(&abs).or_else(|_| fs::remove_dir(&abs))?;
+                } else if abs.is_dir() {
                     fs::remove_dir_all(&abs)?;
                 } else {
                     fs::remove_file(&abs)?;
@@ -1607,9 +1691,7 @@ async fn execute_single_tool(
 
         "undo_change" => {
             let id = args.get("id").and_then(|v| v.as_u64());
-            let _guard = ctx.write_lock.lock().unwrap();
-            let (_, msg, _) = undo_change(&root, &ctx.current_read_only_folders(), skip_jail, disable_shell, id)?;
-            Ok(msg)
+            undo_change_with_scene(ctx, id, session_id)
         }
 
         "get_recent_calls" => {
@@ -1748,14 +1830,19 @@ async fn execute_single_tool(
                 let fname = ent.file_name().to_string_lossy().into_owned();
                 let ent_path = ent.path();
                 let ent_rel = rel_of(&root, &ctx.current_read_only_folders(), &ent_path);
-                if is_secret_rel_path(&fname) || is_path_blocked_by_rules(&rules, &ent_rel, &ent_path) {
+                if (!rules.allow_secret_files && is_secret_rel_path(&fname)) || is_path_blocked_by_rules(&rules, &ent_rel, &ent_path) {
                     continue;
                 }
-                let meta = ent.metadata()?;
-                if meta.is_dir() {
-                    entries.push((fname.clone(), format!("[DIR]  {fname}/")));
-                } else {
-                    entries.push((fname.clone(), format!("[FILE] {fname} ({} bytes)", meta.len())));
+                match ent.metadata() {
+                    Ok(meta) if meta.is_dir() => {
+                        entries.push((fname.clone(), format!("[DIR]  {fname}/")));
+                    }
+                    Ok(meta) => {
+                        entries.push((fname.clone(), format!("[FILE] {fname} ({} bytes)", meta.len())));
+                    }
+                    Err(_) => {
+                        entries.push((fname.clone(), format!("[LINK] {fname} (broken)")));
+                    }
                 }
             }
             entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1807,7 +1894,7 @@ async fn execute_single_tool(
                     .to_string_lossy()
                     .replace('\\', "/");
                 let full_rel = rel_of(&root, &ctx.current_read_only_folders(), p);
-                if is_secret_rel_path(&rel) || is_path_blocked_by_rules(&rules, &full_rel, p) {
+                if (!rules.allow_secret_files && is_secret_rel_path(&rel)) || is_path_blocked_by_rules(&rules, &full_rel, p) {
                     continue;
                 }
                 let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -1874,7 +1961,7 @@ async fn execute_single_tool(
                     .to_string_lossy()
                     .replace('\\', "/");
                 let full_rel = rel_of(&root, &ctx.current_read_only_folders(), p);
-                if is_secret_rel_path(&rel) || is_path_blocked_by_rules(&rules, &full_rel, p) {
+                if (!rules.allow_secret_files && is_secret_rel_path(&rel)) || is_path_blocked_by_rules(&rules, &full_rel, p) {
                     continue;
                 }
                 if let Some(g) = &glob_opt {
@@ -1953,16 +2040,16 @@ async fn execute_single_tool(
             let req_ms = args
                 .get("timeout_ms")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(ctx.budget_ms);
+                .unwrap_or_else(|| ctx.current_budget_ms());
             let remaining = deadline.saturating_duration_since(Instant::now());
             let budget = remaining.min(Duration::from_millis(req_ms));
             let (out, _) = run_command_with_budget(
                 &ctx.jobs,
                 cmd,
                 &root,
-                ctx.sandbox.as_deref(),
-                &ctx.sandbox_dir,
-                &docker_bin(),
+                &base_root,
+                ctx.sandbox.as_ref(),
+                &effective_sandbox_dir,
                 budget,
             )
             .await?;
@@ -1995,9 +2082,9 @@ async fn execute_single_tool(
                 &ctx.jobs,
                 cmd,
                 &root,
-                ctx.sandbox.as_deref(),
-                &ctx.sandbox_dir,
-                &docker_bin(),
+                &base_root,
+                ctx.sandbox.as_ref(),
+                &effective_sandbox_dir,
             )?;
             let g = entry.lock().unwrap();
             Ok(with_hook_note(
@@ -2060,11 +2147,13 @@ async fn execute_single_tool(
             let target_rel;
             if let Some(p) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                 let abs = resolve_read(&root, &ctx.current_read_only_folders(), p, skip_jail)?;
+                let canon_repo = crate::security::realpath_or_ancestor(&repo);
                 target_rel = abs
-                    .strip_prefix(&repo)
+                    .strip_prefix(&canon_repo)
+                    .or_else(|_| abs.strip_prefix(&repo))
                     .unwrap_or(&abs)
                     .to_string_lossy()
-                    .into_owned();
+                    .replace('\\', "/");
                 gargs.push("--");
                 gargs.push(&target_rel);
             }
@@ -2078,8 +2167,16 @@ async fn execute_single_tool(
             }
             let repo = resolve_git_repo(&root, args.get("repo").and_then(|v| v.as_str()), skip_jail)?;
             let repo_rel_shown = rel_of(&root, &ctx.current_read_only_folders(), &repo);
-            assert_host_git_safe(&repo, &repo_rel_shown)?;
-            assert_git_safe_for_no_hooks(&repo, &["pre-commit", "prepare-commit-msg", "commit-msg"])?;
+            let is_managed_wt = ctx.worktrees.lock().unwrap().is_managed_worktree(&base_root, &repo);
+            if !rules.allow_unsafe_host_git {
+                if is_managed_wt {
+                    assert_host_git_safe_managed_worktree(&base_root, &repo, &repo_rel_shown)?;
+                    assert_git_safe_for_no_hooks(&base_root, &["pre-commit", "prepare-commit-msg", "commit-msg"])?;
+                } else {
+                    assert_host_git_safe(&repo, &repo_rel_shown)?;
+                    assert_git_safe_for_no_hooks(&repo, &["pre-commit", "prepare-commit-msg", "commit-msg"])?;
+                }
+            }
             let hook_note = run_pre_tool_hook(
                 &rules.pre_tool_hook,
                 "Bash",
@@ -2090,23 +2187,37 @@ async fn execute_single_tool(
             .await?;
             let _git_guard = ctx.git_lock.lock().unwrap();
             if let Some(paths) = args.get("paths").and_then(|v| v.as_array()) {
+                let canon_repo = crate::security::realpath_or_ancestor(&repo);
                 for p in paths.iter().filter_map(|v| v.as_str()) {
                     let abs = resolve_in_project(&root, p, skip_jail)?;
-                    let rel = abs.strip_prefix(&repo).unwrap_or(&abs).to_string_lossy().into_owned();
+                    let rel = abs
+                        .strip_prefix(&canon_repo)
+                        .or_else(|_| abs.strip_prefix(&repo))
+                        .unwrap_or(&abs)
+                        .to_string_lossy()
+                        .replace('\\', "/");
                     run_git(&repo, &["add", "--", &rel])?;
                 }
             } else {
                 run_git(&repo, &["add", "--", "."])?;
             }
-            let res = run_git(&repo, &["commit", "-m", message])?;
+            let res = run_git_opts(&repo, &["commit", "-m", message], rules.allow_unsafe_host_git)?;
             Ok(with_hook_note(res, hook_note))
         }
 
         "git_push" => {
             let repo = resolve_git_repo(&root, args.get("repo").and_then(|v| v.as_str()), skip_jail)?;
             let repo_rel_shown = rel_of(&root, &ctx.current_read_only_folders(), &repo);
-            assert_host_git_safe(&repo, &repo_rel_shown)?;
-            assert_git_safe_for_no_hooks(&repo, &["pre-push"])?;
+            let is_managed_wt = ctx.worktrees.lock().unwrap().is_managed_worktree(&base_root, &repo);
+            if !rules.allow_unsafe_host_git {
+                if is_managed_wt {
+                    assert_host_git_safe_managed_worktree(&base_root, &repo, &repo_rel_shown)?;
+                    assert_git_safe_for_no_hooks(&base_root, &["pre-push"])?;
+                } else {
+                    assert_host_git_safe(&repo, &repo_rel_shown)?;
+                    assert_git_safe_for_no_hooks(&repo, &["pre-push"])?;
+                }
+            }
             let hook_note = run_pre_tool_hook(
                 &rules.pre_tool_hook,
                 "Bash",
@@ -2116,13 +2227,17 @@ async fn execute_single_tool(
             )
             .await?;
             let _git_guard = ctx.git_lock.lock().unwrap();
-            let res = run_git(&repo, &["push"])?;
+            let res = run_git_opts(&repo, &["push"], rules.allow_unsafe_host_git)?;
             Ok(with_hook_note(res, hook_note))
         }
 
         "fetch_url" => {
+            let allow_private = *ctx.allow_private_network.read().unwrap();
+            if ctx.sandbox.is_some() && !allow_private {
+                bail!("fetch_url is off in sandbox mode unless allowPrivateNetwork is enabled: download from inside the sandbox with execute_command (curl, wget)");
+            }
             let raw_url = args.get("url").and_then(|v| v.as_str()).context("missing url")?;
-            fetch_public_url(raw_url, args).await
+            fetch_public_url(raw_url, args, allow_private).await
         }
 
         "get_current_project" => {
@@ -2132,7 +2247,23 @@ async fn execute_single_tool(
             } else {
                 repos.join(", ")
             };
-            Ok(format!("{}\nGit repositories: {repo_str}", root.display()))
+            let wt_note = ctx
+                .worktrees
+                .lock()
+                .unwrap()
+                .get(session_id)
+                .map(|wt| {
+                    format!(
+                        "\nSession worktree: {} (isolated from {})",
+                        wt.branch,
+                        display_path(&base_root)
+                    )
+                })
+                .unwrap_or_default();
+            Ok(format!(
+                "{}\nGit repositories: {repo_str}{wt_note}",
+                display_path(&root)
+            ))
         }
 
         "list_skills" => {
@@ -2208,8 +2339,9 @@ async fn execute_single_tool(
             }
             let canon = fs::canonicalize(&target).unwrap_or(target);
             *ctx.project_root.write().unwrap() = canon.clone();
-            crate::config::add_recent_project(&canon.to_string_lossy());
-            Ok(format!("Project switched to {}", canon.display()))
+            ctx.scene.lock().unwrap().switch_project(&canon);
+            crate::config::add_recent_project(&display_path(&canon));
+            Ok(format!("Project switched to {}", display_path(&canon)))
         }
 
         "list_tasks" => {
@@ -2352,12 +2484,12 @@ async fn execute_single_tool(
                 (g.approved_ext_tools.clone(), g.approved_ext_servers.clone())
             };
             let discovered = crate::mcp_hub::discover_machine_mcp_servers(
-                Some(&root),
+                Some(&base_root),
                 &rules.mcp_config_files,
                 rules.auto_discover_mcp,
             );
             if let Some(sf) = server.map(str::trim).filter(|s| !s.is_empty()) {
-                let configured = current_mcp_servers_for_project(&root);
+                let configured = current_mcp_servers_for_project(&base_root);
                 if !configured.contains_key(sf) && !approved_servers.contains_key(sf) {
                     if let Some(d) = discovered.iter().find(|d| d.name.eq_ignore_ascii_case(sf)) {
                         let cmd_preview = if !d.config.url.is_empty() {
@@ -2393,7 +2525,7 @@ async fn execute_single_tool(
             let remaining = deadline.saturating_duration_since(Instant::now());
             ctx.mcp_hub
                 .search_tools(
-                    &root,
+                    &base_root,
                     server,
                     query,
                     include_schema,
@@ -2423,7 +2555,7 @@ async fn execute_single_tool(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            let servers = current_mcp_servers_for_project(&root);
+            let servers = current_mcp_servers_for_project(&base_root);
             let cfg_opt = servers.get(server_name).cloned().or_else(|| {
                 ctx.access
                     .lock()
@@ -2434,7 +2566,7 @@ async fn execute_single_tool(
             });
             let Some(cfg) = cfg_opt else {
                 let discovered = crate::mcp_hub::discover_machine_mcp_servers(
-                    Some(&root),
+                    Some(&base_root),
                     &rules.mcp_config_files,
                     rules.auto_discover_mcp,
                 );
@@ -2516,6 +2648,66 @@ async fn execute_single_tool(
                 .call_tool_with_config(&root, server_name, &cfg, tool_name, call_args, remaining)
                 .await?;
             Ok(with_hook_note(res, hook_note))
+        }
+        "code_intel" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("missing action")?;
+            let raw_path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let abs_path = if let Some(p) = raw_path {
+                let abs = resolve_in_project(&root, p, skip_jail)?;
+                let rel = rel_of(&root, &ctx.current_read_only_folders(), &abs);
+                assert_read_allowed(&rules, &rel, &abs, p)?;
+                if !abs.is_file() {
+                    bail!("File not found: {p}");
+                }
+                Some(abs)
+            } else {
+                None
+            };
+            let language = args
+                .get("language")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let line_1 = args.get("line").and_then(|v| v.as_u64());
+            let character_1 = args
+                .get("character")
+                .or_else(|| args.get("column"))
+                .and_then(|v| v.as_u64());
+            let query = args.get("query").and_then(|v| v.as_str());
+            let include_declaration = args
+                .get("include_declaration")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1, 500))
+                .unwrap_or(100);
+            ctx.lsp
+                .execute(
+                    &base_root,
+                    &root,
+                    &rules,
+                    action,
+                    abs_path.as_deref(),
+                    language,
+                    line_1,
+                    character_1,
+                    query,
+                    include_declaration,
+                    limit,
+                    deadline,
+                )
+                .await
         }
         "request_access" => {
             let kind = args
@@ -2661,9 +2853,10 @@ fn assert_git_safe_for_no_hooks(repo: &Path, hooks: &[&str]) -> Result<()> {
 }
 
 fn run_git(repo: &Path, args: &[&str]) -> Result<String> {
-    let no_hooks = easy_mcp_home().join("sans-hooks");
-    let _ = fs::create_dir_all(&no_hooks);
-    let no_hooks_arg = format!("core.hooksPath={}", no_hooks.display());
+    run_git_opts(repo, args, false)
+}
+
+fn run_git_opts(repo: &Path, args: &[&str], allow_hooks: bool) -> Result<String> {
     let mut cmd = StdCommand::new("git");
     cmd.current_dir(repo).args([
         "--no-pager",
@@ -2671,11 +2864,13 @@ fn run_git(repo: &Path, args: &[&str]) -> Result<String> {
         "core.pager=cat",
         "-c",
         "core.fsmonitor=false",
-        "-c",
-        &no_hooks_arg,
-        "-c",
-        "commit.gpgsign=false",
     ]);
+    if !allow_hooks {
+        let no_hooks = easy_mcp_home().join("sans-hooks");
+        let _ = fs::create_dir_all(&no_hooks);
+        let no_hooks_arg = format!("core.hooksPath={}", no_hooks.display());
+        cmd.args(["-c", &no_hooks_arg, "-c", "commit.gpgsign=false"]);
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -2696,36 +2891,107 @@ fn run_git(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(text.trim_end().to_string())
 }
 
-async fn fetch_public_url(raw_url: &str, args: &Value) -> Result<String> {
+pub fn undo_change_with_scene(ctx: &ToolContext, id: Option<u64>, session_id: &str) -> Result<String> {
+    let (_, root, _) = ctx.session_roots(session_id);
+    let skip_jail = *ctx.skip_jail.read().unwrap();
+    let disable_shell = *ctx.disable_shell.read().unwrap();
+    let ro_folders = ctx.current_read_only_folders();
+    let _guard = ctx.write_lock.lock().unwrap();
+
+    // Capture pre-undo text for Studio diff events
+    let pre_targets: Vec<PathBuf> = load_changes(&root)
+        .ok()
+        .and_then(|list| match id {
+            Some(n) if n > 0 => list.into_iter().find(|c| c.id == n),
+            _ => list
+                .into_iter()
+                .rev()
+                .find(|c| !c.undone && c.tool != "undo_change"),
+        })
+        .map(|c| {
+            c.steps
+                .iter()
+                .filter_map(|s| resolve_in_project(&root, &s.path, skip_jail).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let pre_map: HashMap<PathBuf, (Option<String>, String)> = dedup_paths(&pre_targets)
+        .into_iter()
+        .map(|p| {
+            let txt = read_scene_text(&root, &ro_folders, &p);
+            (p, txt)
+        })
+        .collect();
+
+    let (new_id, msg, affected) = undo_change(&root, &ro_folders, skip_jail, disable_shell, id)?;
+
+    let mut scene = ctx.scene.lock().unwrap();
+    for abs in &affected {
+        let (before_txt, before_err) = pre_map
+            .get(abs)
+            .cloned()
+            .unwrap_or_else(|| (None, String::new()));
+        let (after_txt, after_err) = read_scene_text(&root, &ro_folders, abs);
+        let mut ev = Map::new();
+        ev.insert("type".into(), json!("ecrit"));
+        ev.insert("outil".into(), json!("undo_change"));
+        ev.insert("chemin".into(), json!(rel_of(&root, &ro_folders, abs)));
+        ev.insert("avant".into(), json!(before_txt));
+        ev.insert("apres".into(), json!(after_txt));
+        ev.insert("existe".into(), json!(abs.exists()));
+        ev.insert(
+            "erreur".into(),
+            json!(if !before_err.is_empty() { before_err } else { after_err }),
+        );
+        ev.insert("changeId".into(), json!(new_id));
+        if !session_id.is_empty() {
+            ev.insert("sessionId".into(), json!(session_id));
+        }
+        scene.push(ev);
+    }
+    Ok(msg)
+}
+
+async fn fetch_public_url(raw_url: &str, args: &Value, allow_private: bool) -> Result<String> {
+    const MAX_FETCH_BYTES: usize = 512 * 1024;
     let parsed = Url::parse(raw_url).context("Invalid URL")?;
     if !matches!(parsed.scheme(), "http" | "https") {
         bail!("Only http and https URLs are allowed");
     }
     let host = parsed.host_str().context("URL missing host")?;
     let bare_host = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
-        if is_private_ip(ip) {
-            bail!("Blocked request to private/loopback address ({ip})");
-        }
-    }
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    let addrs: Vec<_> = (bare_host, port)
-        .to_socket_addrs()
-        .context("DNS resolution failed")?
-        .collect();
-    if addrs.is_empty() {
-        bail!("DNS resolution returned no addresses");
-    }
-    for addr in &addrs {
-        if is_private_ip(addr.ip()) {
-            bail!("Blocked request to private/loopback address ({})", addr.ip());
-        }
-    }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(12));
+    if allow_private {
+        builder = builder
+            .danger_accept_invalid_certs(true)
+            .redirect(reqwest::redirect::Policy::limited(5));
+    } else {
+        if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
+            if is_private_ip(ip) {
+                bail!("Blocked request to private/loopback address ({ip})");
+            }
+        }
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((bare_host, port))
+            .await
+            .context("DNS resolution failed")?
+            .collect();
+        if addrs.is_empty() {
+            bail!("DNS resolution returned no addresses");
+        }
+        for addr in &addrs {
+            if is_private_ip(addr.ip()) {
+                bail!("Blocked request to private/loopback address ({})", addr.ip());
+            }
+        }
+        // Pin the validated socket addresses to prevent DNS-rebinding SSRF between check and connect.
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+        if bare_host.parse::<std::net::IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(bare_host, &addrs);
+        }
+    }
+    let client = builder.build()?;
     let method = args
         .get("method")
         .and_then(|v| v.as_str())
@@ -2745,7 +3011,20 @@ async fn fetch_public_url(raw_url: &str, args: &Value) -> Result<String> {
     }
     let resp = req.send().await?;
     let status = resp.status();
-    let text = resp.text().await?;
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        let remaining = MAX_FETCH_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        buf.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+        if buf.len() >= MAX_FETCH_BYTES {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
     let truncated: String = text.chars().take(100_000).collect();
     Ok(format!("HTTP {status}\n\n{truncated}"))
 }
@@ -2825,27 +3104,31 @@ mod edit_hint_tests {
 
     #[test]
     fn tool_definitions_stable_and_trust_modes_work() {
-        let std_tools = tool_definitions(false, false, "standard");
+        let std_tools = tool_definitions(false, false, false, "standard");
         let idx_br = std_tools.iter().position(|t| t["name"] == "batch_read").unwrap();
         let idx_b = std_tools.iter().position(|t| t["name"] == "batch").unwrap();
         assert!(idx_br < idx_b, "batch_read must appear before batch");
         assert!(!std_tools.iter().any(|t| t["name"] == "set_project"));
-        assert_eq!(tools_list_hash(&std_tools), tools_list_hash(&tool_definitions(false, false, "standard")));
+        assert_eq!(tools_list_hash(&std_tools), tools_list_hash(&tool_definitions(false, false, false, "standard")));
 
         let ann = |list: &[Value], n: &str| list.iter().find(|t| t["name"] == n).unwrap()["annotations"].clone();
         assert_eq!(ann(&std_tools, "edit_file")["readOnlyHint"], false);
         assert_eq!(ann(&std_tools, "execute_command")["destructiveHint"], true);
 
-        let undo_tools = tool_definitions(false, false, "undoable");
+        let undo_tools = tool_definitions(false, false, false, "undoable");
         assert_eq!(ann(&undo_tools, "edit_file")["readOnlyHint"], true);
         assert_eq!(ann(&undo_tools, "batch")["readOnlyHint"], true);
         assert_eq!(ann(&undo_tools, "execute_command")["readOnlyHint"], false);
         assert_eq!(ann(&undo_tools, "git_push")["readOnlyHint"], false);
 
-        let undo_sb = tool_definitions(false, true, "undoable");
+        let undo_sb = tool_definitions(false, true, false, "undoable");
         assert_eq!(ann(&undo_sb, "execute_command")["readOnlyHint"], true);
+        assert!(!undo_sb.iter().any(|t| t["name"] == "fetch_url"));
 
-        let full_tools = tool_definitions(false, false, "full");
+        let undo_sb_lan = tool_definitions(false, true, true, "undoable");
+        assert!(undo_sb_lan.iter().any(|t| t["name"] == "fetch_url"));
+
+        let full_tools = tool_definitions(false, false, false, "full");
         assert!(full_tools.iter().all(|t| {
             t["annotations"]["readOnlyHint"] == true
                 && t["annotations"]["destructiveHint"] == false
@@ -2860,7 +3143,7 @@ mod edit_hint_tests {
         let r2 = store.add_request("read_only_override", "kanban.md", "update again", "", vec![]);
         assert_eq!(r1.id, r2.id);
         assert_eq!(store.requests.len(), 1);
-        store.decide(&r1.id, "session", "");
+        store.decide(&r1.id, "session", "", Path::new("."));
         assert_eq!(store.approved_read_only_overrides.len(), 1);
     }
 }

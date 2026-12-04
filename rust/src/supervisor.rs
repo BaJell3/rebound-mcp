@@ -45,6 +45,10 @@ pub struct BoxState {
     pub dossier: String,
     #[serde(default)]
     pub synchro: bool,
+    #[serde(default)]
+    pub moteur: String,
+    #[serde(rename = "wslDistro", default)]
+    pub wsl_distro: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

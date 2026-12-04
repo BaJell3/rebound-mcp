@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{bail, Result};
+use globset::GlobBuilder;
 use regex::{Regex, RegexBuilder};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -322,6 +323,25 @@ pub fn host_allowed(host: &str, port: u16, public_url: &str) -> bool {
     false
 }
 
+fn matches_glob_pattern(pattern: &str, rel_n: &str, abs_n: &str) -> bool {
+    let norm_pat = pattern.replace('\\', "/");
+    let Ok(glob) = GlobBuilder::new(&norm_pat).case_insensitive(true).build() else {
+        return false;
+    };
+    let matcher = glob.compile_matcher();
+    if matcher.is_match(rel_n) || matcher.is_match(abs_n) {
+        return true;
+    }
+    if !norm_pat.contains('/') {
+        if let Some(fname) = rel_n.rsplit('/').next() {
+            if matcher.is_match(fname) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn matches_rule_pattern(pattern: &str, rel: &str, abs: &str, allow_substring: bool) -> bool {
     let p = pattern.trim();
     if p.is_empty() {
@@ -329,12 +349,21 @@ pub fn matches_rule_pattern(pattern: &str, rel: &str, abs: &str, allow_substring
     }
     let rel_n = rel.replace('\\', "/");
     let abs_n = abs.replace('\\', "/");
-    let has_meta = p
+    let has_regex_special = p
         .chars()
-        .any(|c| matches!(c, '*' | '+' | '?' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | '\\'));
+        .any(|c| matches!(c, '+' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | '\\'));
+    let looks_like_glob = p.contains("**")
+        || (p.contains('*') && !has_regex_special && !p.contains(".*"));
+    if looks_like_glob && matches_glob_pattern(p, &rel_n, &abs_n) {
+        return true;
+    }
+    let has_meta = has_regex_special || p.contains('*') || p.contains('?');
     if has_meta {
         if let Ok(re) = RegexBuilder::new(p).case_insensitive(true).build() {
             return re.is_match(&rel_n) || re.is_match(&abs_n);
+        }
+        if matches_glob_pattern(p, &rel_n, &abs_n) {
+            return true;
         }
     }
     let pl = p.replace('\\', "/").to_ascii_lowercase();
@@ -358,7 +387,7 @@ pub fn is_path_blocked_by_rules(rules: &RulesConfig, rel: &str, abs: &Path) -> b
 }
 
 pub fn assert_read_allowed(rules: &RulesConfig, rel: &str, abs: &Path, shown: &str) -> Result<()> {
-    if is_secret_rel_path(rel) {
+    if !rules.allow_secret_files && is_secret_rel_path(rel) {
         bail!("Secret file is never lent: {shown}");
     }
     if is_path_blocked_by_rules(rules, rel, abs) {
@@ -444,6 +473,23 @@ fn git_config_text(repo: &Path) -> Result<String> {
     Ok(txt)
 }
 
+fn git_danger_re() -> &'static Regex {
+    static DANGER_RE: OnceLock<Regex> = OnceLock::new();
+    DANGER_RE.get_or_init(|| {
+        Regex::new(r"(?im)^\s*(?:\[\s*(?:filter|include|includeif|pager|alias)\b|(?:[a-z0-9]*command|gitproxy|program|cmd|external|askpass|editor|pager|textconv|helper|proxy|uploadpack|receivepack|worktree)\s*=)").unwrap()
+    })
+}
+
+fn check_git_config_text(cfg: &str) -> Result<()> {
+    if let Some(m) = git_danger_re().find(cfg) {
+        bail!(
+            ".git/config contains \"{}\", which could launch a program: git refused on host (needs user review)",
+            m.as_str().trim()
+        );
+    }
+    Ok(())
+}
+
 pub fn assert_host_git_safe(repo: &Path, shown: &str) -> Result<()> {
     let dotgit = repo.join(".git");
     if !dotgit.exists() {
@@ -452,16 +498,46 @@ pub fn assert_host_git_safe(repo: &Path, shown: &str) -> Result<()> {
     if !dotgit.is_dir() {
         bail!(".git is a file (linked worktree): git refused on host");
     }
-    static DANGER_RE: OnceLock<Regex> = OnceLock::new();
-    let danger_re = DANGER_RE.get_or_init(|| {
-        Regex::new(r"(?im)^\s*(?:\[\s*(?:filter|include|includeif|pager|alias)\b|(?:[a-z0-9]*command|gitproxy|program|cmd|external|askpass|editor|pager|textconv|helper|proxy|uploadpack|receivepack|worktree)\s*=)").unwrap()
-    });
     let cfg = git_config_text(repo)?;
-    if let Some(m) = danger_re.find(&cfg) {
-        bail!(
-            ".git/config contains \"{}\", which could launch a program: git refused on host (needs user review)",
-            m.as_str().trim()
-        );
+    check_git_config_text(&cfg)
+}
+
+/// Host git safety check for a server-managed session worktree: validates the main repo's
+/// `.git/config` + `config.worktree`, ensures the worktree `.git` file points inside
+/// `<main_repo>/.git/worktrees/`, and validates the worktree's own `config.worktree` if present.
+pub fn assert_host_git_safe_managed_worktree(
+    main_repo: &Path,
+    wt_repo: &Path,
+    shown: &str,
+) -> Result<()> {
+    assert_host_git_safe(main_repo, shown)?;
+    let wt_dotgit = wt_repo.join(".git");
+    if !wt_dotgit.is_file() {
+        bail!("Managed session worktree is missing .git pointer in {shown}");
+    }
+    let raw = fs::read_to_string(&wt_dotgit)?;
+    let target = raw
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("gitdir:"))
+        .map(str::trim)
+        .unwrap_or("");
+    if target.is_empty() {
+        bail!("Invalid worktree .git pointer in {shown}");
+    }
+    let resolved = {
+        let p = PathBuf::from(target);
+        let joined = if p.is_absolute() { p } else { wt_repo.join(p) };
+        realpath_or_ancestor(&joined)
+    };
+    let expected_parent = realpath_or_ancestor(&main_repo.join(".git").join("worktrees"));
+    if !resolved.starts_with(&expected_parent) {
+        bail!("Managed worktree .git pointer escapes repository admin dir: {shown}");
+    }
+    let wt_cfg = resolved.join("config.worktree");
+    if wt_cfg.is_file() {
+        if let Ok(txt) = fs::read_to_string(&wt_cfg) {
+            check_git_config_text(&txt)?;
+        }
     }
     Ok(())
 }
@@ -500,13 +576,16 @@ mod rules_tests {
     #[test]
     fn rule_patterns_and_unsafe_git() {
         let mut r = RulesConfig::default();
-        r.blocked_paths = vec!["private-dir".into(), r"\.obsidian".into()];
+        r.blocked_paths = vec!["private-dir".into(), r"\.obsidian".into(), "secrets/**".into(), "*.secret".into()];
         r.read_only_files = vec!["KANBAN.md".into(), "recu-verif.json".into()];
         r.warn_on_read = vec!["KANBAN.md".into()];
         r.blocked_commands = vec![r"\brm\s+-rf\s+/".into()];
 
         assert!(assert_read_allowed(&r, "private-dir/a.txt", Path::new("D:/p/private-dir/a.txt"), "private-dir/a.txt").is_err());
         assert!(assert_read_allowed(&r, ".obsidian/app.json", Path::new("D:/p/.obsidian/app.json"), ".obsidian/app.json").is_err());
+        assert!(assert_read_allowed(&r, "secrets/nested/api.txt", Path::new("D:/p/secrets/nested/api.txt"), "secrets/nested/api.txt").is_err());
+        assert!(assert_read_allowed(&r, "sub/token.secret", Path::new("D:/p/sub/token.secret"), "sub/token.secret").is_err());
+        assert!(assert_read_allowed(&r, "src/main.rs", Path::new("D:/p/src/main.rs"), "src/main.rs").is_ok());
         assert!(assert_write_allowed(&r, "KANBAN.md", Path::new("D:/p/KANBAN.md"), "KANBAN.md").is_err());
         assert!(assert_write_allowed(&r, ".git/recu-verif.json", Path::new("D:/p/.git/recu-verif.json"), ".git/recu-verif.json").is_err());
         assert!(!read_rule_warning(&r, "KANBAN.md", Path::new("D:/p/KANBAN.md")).is_empty());
@@ -516,5 +595,9 @@ mod rules_tests {
         assert!(assert_command_allowed(&r, "git add -A").is_err());
         assert!(assert_command_allowed(&r, "git add -- a.txt").is_ok());
         assert!(assert_command_allowed(&r, "rm -rf /tmp").is_err());
+
+        assert!(assert_read_allowed(&r, ".env", Path::new("D:/p/.env"), ".env").is_err());
+        r.allow_secret_files = true;
+        assert!(assert_read_allowed(&r, ".env", Path::new("D:/p/.env"), ".env").is_ok());
     }
 }

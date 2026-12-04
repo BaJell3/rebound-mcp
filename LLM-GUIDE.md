@@ -1,6 +1,6 @@
 # LLM Guide — Installing, Configuring, and Operating `rebound-mcp`
 
-This guide is written for AI agents (Claude Code, Codex, Gemini CLI, Cursor, or any connected web AI) when a user—referred to below as **the owner**—delegates installing, configuring, troubleshooting, or working through **`rebound-mcp`** (v3.9.1, hardened MIT fork of `mrkaylabs/easy-mcp`). See [llms.txt](llms.txt) for a compact index.
+This guide is written for AI agents (Claude Code, Codex, Gemini CLI, Cursor, or any connected web AI) when a user—referred to below as **the owner**—delegates installing, configuring, troubleshooting, or working through **`rebound-mcp`** (v3.10.0, hardened MIT fork of `mrkaylabs/easy-mcp`). See [llms.txt](llms.txt) for a compact index.
 
 Follow setup steps in order. Verify every **Done when** check by reading real command output, never by assumption.
 
@@ -232,7 +232,7 @@ When a user delegates work inside a project exposed through `rebound-mcp`, follo
 - **Always pass `idempotency_key`** (unique per logical operation, e.g., `"refactor-auth-1"`) on `write_file`, `write_files`, `edit_file`, `apply_patch`, `move_path`, `delete_path`, `git_commit`, `run_task`, and `ext_call`. Replaying with the same key and arguments returns the cached result without duplicating side effects.
 - **After a client-side timeout:** inspect actual server state with `get_recent_calls`, `list_changes`, `git_status`, or `list_jobs` before retrying.
 
-### 4. Agent Harness Tools (v3.9.1)
+### 4. Agent Harness Tools (v3.10.0)
 - **Persistent plans:** track multi-step work across reconnects with `plan_manage` (`get`, `set`, `update`, `clear`).
 - **Shell-free host tasks:** call `list_tasks` and `run_task` with typed `params` instead of asking to enable the host shell.
 - **Interactive background jobs (shell/sandbox active):** use `start_job`, `interact_job` (`input` / `close_stdin: true`), and `stop_job`.

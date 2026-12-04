@@ -206,7 +206,8 @@ pub async fn check_for_update(client: &reqwest::Client, force: bool) -> UpdateIn
 
 fn parse_expected_sha256(body: &str, asset_name: &str) -> Option<String> {
     let target = asset_name.to_ascii_lowercase();
-    let mut first_hash: Option<String> = None;
+    let mut bare_hashes: Vec<String> = Vec::new();
+    let mut saw_named_entries = false;
     for line in body.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -217,16 +218,22 @@ fn parse_expected_sha256(body: &str, asset_name: &str) -> Option<String> {
         let clean_hash = hash_tok.trim_start_matches('*');
         if clean_hash.len() == 64 && clean_hash.chars().all(|c| c.is_ascii_hexdigit()) {
             let h = clean_hash.to_ascii_lowercase();
-            if first_hash.is_none() {
-                first_hash = Some(h.clone());
-            }
-            let rest = trimmed[hash_tok.len()..].to_ascii_lowercase();
-            if rest.is_empty() || rest.contains(&target) {
-                return Some(h);
+            let rest = trimmed[hash_tok.len()..].trim().trim_start_matches('*').to_ascii_lowercase();
+            if rest.is_empty() {
+                bare_hashes.push(h);
+            } else {
+                saw_named_entries = true;
+                let file_only = rest.rsplit(['/', '\\']).next().unwrap_or(&rest);
+                if file_only == target || rest == target {
+                    return Some(h);
+                }
             }
         }
     }
-    first_hash
+    if !saw_named_entries && bare_hashes.len() == 1 {
+        return bare_hashes.into_iter().next();
+    }
+    None
 }
 
 fn find_binary_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -264,7 +271,13 @@ pub async fn install_update(client: &reqwest::Client, info: &UpdateInfo) -> Resu
     }
     fs::create_dir_all(&stage_dir)?;
 
-    let dl_path = stage_dir.join(&info.asset_name);
+    let safe_asset_name = Path::new(&info.asset_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .context("Invalid release asset name")?
+        .to_string();
+    let dl_path = stage_dir.join(&safe_asset_name);
     let resp = client
         .get(&info.asset_url)
         .header("User-Agent", format!("rebound-mcp/{APP_VERSION}"))
@@ -273,6 +286,7 @@ pub async fn install_update(client: &reqwest::Client, info: &UpdateInfo) -> Resu
         .await
         .context("Download failed")?;
     if !resp.status().is_success() {
+        let _ = fs::remove_dir_all(&stage_dir);
         bail!("Release asset download failed (HTTP {})", resp.status().as_u16());
     }
     let bytes = resp.bytes().await.context("Failed to read release asset bytes")?;
@@ -286,37 +300,57 @@ pub async fn install_update(client: &reqwest::Client, info: &UpdateInfo) -> Resu
             .send()
             .await
             .context("Failed to fetch SHA-256 checksum")?;
-        if c_resp.status().is_success() {
-            let c_text = c_resp.text().await.unwrap_or_default();
-            if let Some(expected) = parse_expected_sha256(&c_text, &info.asset_name) {
-                let actual = hex::encode(Sha256::digest(&bytes));
-                if !safe_equal(&actual, &expected) {
-                    let _ = fs::remove_dir_all(&stage_dir);
-                    bail!("SHA-256 checksum mismatch for {}", info.asset_name);
-                }
-            }
+        if !c_resp.status().is_success() {
+            let _ = fs::remove_dir_all(&stage_dir);
+            bail!("SHA-256 checksum download failed (HTTP {})", c_resp.status().as_u16());
+        }
+        let c_text = c_resp.text().await.context("Failed to read SHA-256 checksum body")?;
+        let Some(expected) = parse_expected_sha256(&c_text, &safe_asset_name) else {
+            let _ = fs::remove_dir_all(&stage_dir);
+            bail!("SHA-256 checksum entry missing for {safe_asset_name}");
+        };
+        let actual = hex::encode(Sha256::digest(&bytes));
+        if !safe_equal(&actual, &expected) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            bail!("SHA-256 checksum mismatch for {safe_asset_name}");
         }
     }
 
-    let new_bin = if info.asset_name.to_ascii_lowercase().ends_with(".zip") {
+    let low_name = safe_asset_name.to_ascii_lowercase();
+    let new_bin = if low_name.ends_with(".zip") || low_name.ends_with(".tar.gz") {
         let extract_dir = stage_dir.join("extracted");
         fs::create_dir_all(&extract_dir)?;
         #[cfg(target_os = "windows")]
         {
-            let status = std::process::Command::new("pwsh")
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    &format!(
-                        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-                        dl_path.display().to_string().replace('\'', "''"),
-                        extract_dir.display().to_string().replace('\'', "''")
-                    ),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            use std::os::windows::process::CommandExt;
+            let status = if low_name.ends_with(".tar.gz") {
+                std::process::Command::new("tar")
+                    .args(["-xzf"])
+                    .arg(&dl_path)
+                    .arg("-C")
+                    .arg(&extract_dir)
+                    .creation_flags(0x0800_0000)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+            } else {
+                std::process::Command::new("pwsh")
+                    .args([
+                        "-NoProfile",
+                        "-Command",
+                        &format!(
+                            "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                            dl_path.display().to_string().replace('\'', "''"),
+                            extract_dir.display().to_string().replace('\'', "''")
+                        ),
+                    ])
+                    .creation_flags(0x0800_0000)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+            };
             if !status.map(|s| s.success()).unwrap_or(false) {
                 let _ = fs::remove_dir_all(&stage_dir);
                 bail!("Failed to extract release archive");
@@ -324,12 +358,21 @@ pub async fn install_update(client: &reqwest::Client, info: &UpdateInfo) -> Resu
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let status = std::process::Command::new("unzip")
-                .args(["-o", "-q"])
-                .arg(&dl_path)
-                .arg("-d")
-                .arg(&extract_dir)
-                .status();
+            let status = if low_name.ends_with(".tar.gz") {
+                std::process::Command::new("tar")
+                    .args(["-xzf"])
+                    .arg(&dl_path)
+                    .arg("-C")
+                    .arg(&extract_dir)
+                    .status()
+            } else {
+                std::process::Command::new("unzip")
+                    .args(["-o", "-q"])
+                    .arg(&dl_path)
+                    .arg("-d")
+                    .arg(&extract_dir)
+                    .status()
+            };
             if !status.map(|s| s.success()).unwrap_or(false) {
                 let _ = fs::remove_dir_all(&stage_dir);
                 bail!("Failed to extract release archive");
@@ -342,8 +385,17 @@ pub async fn install_update(client: &reqwest::Client, info: &UpdateInfo) -> Resu
 
     let staged_target = exe_dir.join(format!(".rebound-update-{}.tmp", std::process::id()));
     fs::copy(&new_bin, &staged_target).context("Cannot copy update next to executable")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staged_target, fs::Permissions::from_mode(0o755))?;
+    }
 
-    let backup = current_exe.with_extension("exe.old");
+    let exe_name = current_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("rebound-mcp");
+    let backup = current_exe.with_file_name(format!("{exe_name}.old"));
     if backup.exists() {
         let _ = fs::remove_file(&backup);
     }
@@ -361,21 +413,33 @@ pub async fn install_update(client: &reqwest::Client, info: &UpdateInfo) -> Resu
     let _ = fs::remove_dir_all(&stage_dir);
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let _ = std::process::Command::new(&current_exe)
+    let mut relaunch = std::process::Command::new(&current_exe);
+    relaunch
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        relaunch.creation_flags(0x0800_0000);
+    }
+    let _ = relaunch.spawn();
 
     Ok(info.latest_version.clone())
 }
 
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
-        let old = exe.with_extension("exe.old");
-        if old.is_file() {
-            let _ = fs::remove_file(old);
+        if let Some(name) = exe.file_name().and_then(|n| n.to_str()) {
+            let old = exe.with_file_name(format!("{name}.old"));
+            if old.is_file() {
+                let _ = fs::remove_file(old);
+            }
+        }
+        let legacy_old = exe.with_extension("exe.old");
+        if legacy_old.is_file() {
+            let _ = fs::remove_file(legacy_old);
         }
     }
 }
@@ -398,6 +462,11 @@ mod tests {
         let sum = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  rebound-mcp-win-x64.exe\n";
         assert_eq!(
             parse_expected_sha256(sum, "rebound-mcp-win-x64.exe").as_deref(),
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
+        assert_eq!(parse_expected_sha256(sum, "other-asset.exe"), None);
+        assert_eq!(
+            parse_expected_sha256("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n", "any.exe").as_deref(),
             Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         );
     }

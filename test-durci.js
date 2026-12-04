@@ -165,6 +165,56 @@ const call = async (name, args) => { const r = await rpc('tools/call', { name, a
   ok('skills: prompts/list exposes skills', Array.isArray(prList?.result?.prompts) && prList.result.prompts.some(p => p.name === 'my-skill'));
   const prGet = await rpc4('prompts/get', { name: '/global-only', arguments: { args: 'p1' } });
   ok('skills: prompts/get returns skill text', (prGet?.result?.messages?.[0]?.content?.text || '').includes('Extra skill body.'));
+  // 11. per-project config parity in server.js (inheritance, overrides, /api/settings per-project, /api/set-project reload)
+  const projB = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-durci-b-'));
+  fs.writeFileSync(path.join(projB, 'private-b.txt'), 'proj-b-private\n');
+  fs.writeFileSync(path.join(proj, '.easy-mcp', 'config.json'), JSON.stringify({
+    readOnly: false,
+    budgetAppelMs: 15000,
+    rules: { extraInstructions: 'Global instruction' },
+    projects: {
+      [projB]: {
+        readOnly: true,
+        budgetAppelMs: 21000,
+        rules: { blockedPaths: ['private-b.txt'], extraInstructions: 'Project B instruction' }
+      }
+    }
+  }));
+  const PORT5 = PORT + 24;
+  const srv5 = spawn(process.execPath, [SERVER, proj, '--port', String(PORT5)], {
+    env: { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', HOME: proj, USERPROFILE: proj },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  let log5 = '';
+  srv5.stdout.on('data', d => (log5 += d));
+  srv5.stderr.on('data', d => (log5 += d));
+  const adm5Path = path.join(proj, '.easy-mcp', `admin-${PORT5}.json`);
+  for (let i = 0; i < 40 && !fs.existsSync(adm5Path); i++) await new Promise(r => setTimeout(r, 100));
+  const B5 = `http://127.0.0.1:${PORT5}`;
+  const adm5 = JSON.parse(fs.readFileSync(adm5Path, 'utf8'));
+  const admHdr5 = { 'X-Easy-Mcp-Admin': adm5.admin, 'Content-Type': 'application/json' };
+  const rpc5 = async (method, params) => {
+    const r = await fetch(`${B5}/mcp/${TOKEN}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) });
+    const t = await r.text(); const m = t.match(/\{[\s\S]*\}/); return m ? JSON.parse(m[0]) : t;
+  };
+  await fetch(`${B5}/api/settings`, { method: 'POST', headers: admHdr5, body: JSON.stringify({ allowPrivateNetwork: true }) });
+  const cfg5After = JSON.parse(fs.readFileSync(path.join(proj, '.easy-mcp', 'config.json'), 'utf8'));
+  await fetch(`${B5}/api/set-project`, { method: 'POST', headers: admHdr5, body: JSON.stringify({ path: projB }) });
+  const set5B = await fetch(`${B5}/api/settings`, { headers: admHdr5 }).then(r => r.json());
+  const init5B = await rpc5('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+  const call5B = JSON.stringify(await rpc5('tools/call', { name: 'read_file', arguments: { path: 'private-b.txt' } }));
+  const cond5 = cfg5After.allowPrivateNetwork !== true &&
+      set5B.readOnly === true &&
+      set5B.allowPrivateNetwork === false &&
+      set5B.budgetAppelMs === 21000 &&
+      (init5B?.result?.instructions || '').includes('Project B instruction') &&
+      /blocked by rules/i.test(call5B);
+  ok(
+    'project-config (Node): /api/settings persists per-project and /api/set-project reloads project overrides' + (cond5 ? '' : ' -> ' + JSON.stringify({ globalApn: cfg5After.allowPrivateNetwork, set5B, hasInstr: (init5B?.result?.instructions || '').includes('Project B instruction'), call5B })),
+    cond5
+  );
+  srv5.kill();
+  fs.rmSync(projB, { recursive: true, force: true });
   srv4.kill();
   srv3.kill();
   console.log(res.join('\n'));

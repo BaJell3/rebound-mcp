@@ -30,7 +30,9 @@ foreach ($cas in @(
   @{ k = 'bac:cpus'; v = '999'; n = 'too many CPUs' }, @{ k = 'bac:memoire'; v = '6 GB'; n = 'invalid memory format' },
   @{ k = 'bac:dossierTravail'; v = "$tmp\missing"; n = 'missing folder' }, @{ k = 'easy:registre'; v = "$tmp\not-registry.json"; n = 'file is not a registry' },
   @{ k = 'bac:port'; v = '80'; n = 'reserved port' }, @{ k = 'bac:drive.distant'; v = 'no colon'; n = 'invalid rclone remote' },
-  @{ k = 'bac:image'; v = ''; n = 'required field empty' }, @{ k = 'easy:tunnel'; v = 'ftp'; n = 'unknown choice' })) {
+  @{ k = 'bac:image'; v = ''; n = 'required field empty' }, @{ k = 'easy:tunnel'; v = 'ftp'; n = 'unknown choice' },
+  @{ k = 'bac:moteur'; v = 'hyperv'; n = 'unknown sandbox engine' }, @{ k = 'bac:wslReseau'; v = 'lan'; n = 'unknown wsl network mode' },
+  @{ k = 'bac:wslDistro'; v = 'bad distro!'; n = 'invalid wsl distro name' })) {
   $s = [ordered]@{} + $bon; $s[$cas.k] = $cas.v
   $e = Save-Reglages $s
   Ok "rejected: $($cas.n)" ($e.Count -eq 1)

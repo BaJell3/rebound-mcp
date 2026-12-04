@@ -308,11 +308,8 @@ pub fn resolve_task_args(
                 }
                 let abs = resolve_in_project(project_root, raw_p, skip_jail)?;
                 assert_not_git_internal(project_root, &abs, disable_shell)?;
-                let rel = abs
-                    .strip_prefix(project_root)
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| raw_p.replace('\\', "/"));
-                if is_secret_rel_path(&rel) {
+                let rel = crate::security::rel_of(project_root, &HashMap::new(), &abs);
+                if !rules.allow_secret_files && is_secret_rel_path(&rel) {
                     bail!("Parameter '{pname}' points to a protected secret path");
                 }
                 if is_path_blocked_by_rules(rules, &rel, &abs) {
@@ -381,22 +378,40 @@ fn strip_diff_path(raw: &str) -> String {
     trimmed.to_string()
 }
 
-fn parse_hunk_header(line: &str) -> Result<usize> {
+fn parse_hunk_range(part: &str, prefix: char, line: &str) -> Result<(usize, usize)> {
+    let body = part
+        .strip_prefix(prefix)
+        .ok_or_else(|| anyhow::anyhow!("Invalid hunk header range: {line}"))?;
+    let mut sp = body.split(',');
+    let start_str = sp.next().unwrap_or("1");
+    let start = start_str
+        .parse::<usize>()
+        .with_context(|| format!("Invalid hunk start line in '{line}'"))?;
+    let count = match sp.next() {
+        Some(c) => c
+            .parse::<usize>()
+            .with_context(|| format!("Invalid hunk line count in '{line}'"))?,
+        None => usize::from(start > 0),
+    };
+    Ok((start, count))
+}
+
+fn parse_hunk_header(line: &str) -> Result<(usize, usize, usize)> {
     // @@ -old_start[,old_count] +new_start[,new_count] @@ ...
     let rest = line
         .strip_prefix("@@ ")
         .and_then(|s| s.split(" @@").next())
         .ok_or_else(|| anyhow::anyhow!("Invalid hunk header: {line}"))?;
-    let old_part = rest
-        .split_whitespace()
+    let mut parts = rest.split_whitespace();
+    let old_part = parts
         .next()
-        .and_then(|s| s.strip_prefix('-'))
         .ok_or_else(|| anyhow::anyhow!("Invalid hunk header range: {line}"))?;
-    let start_str = old_part.split(',').next().unwrap_or("1");
-    let start = start_str
-        .parse::<usize>()
-        .with_context(|| format!("Invalid hunk start line in '{line}'"))?;
-    Ok(start)
+    let (old_start, old_count) = parse_hunk_range(old_part, '-', line)?;
+    let new_count = match parts.next() {
+        Some(np) => parse_hunk_range(np, '+', line)?.1,
+        None => old_count,
+    };
+    Ok((old_start, old_count, new_count))
 }
 
 pub fn parse_unified_diff(patch: &str) -> Result<Vec<FilePatch>> {
@@ -423,14 +438,20 @@ pub fn parse_unified_diff(patch: &str) -> Result<Vec<FilePatch>> {
                     break;
                 }
                 if l.starts_with("@@ ") {
-                    let old_start = parse_hunk_header(l)?;
+                    let (old_start, old_count, new_count) = parse_hunk_header(l)?;
                     i += 1;
                     let mut hlines = Vec::new();
+                    let mut old_seen = 0usize;
+                    let mut new_seen = 0usize;
                     while i < lines.len() {
                         let hl = lines[i];
+                        let counts_done = old_seen >= old_count && new_seen >= new_count;
+                        let is_file_header = hl.starts_with("--- ")
+                            && (counts_done
+                                || (i + 1 < lines.len() && lines[i + 1].starts_with("+++ ")));
                         if hl.starts_with("@@ ")
                             || hl.starts_with("diff --git ")
-                            || hl.starts_with("--- ")
+                            || is_file_header
                         {
                             break;
                         }
@@ -440,13 +461,19 @@ pub fn parse_unified_diff(patch: &str) -> Result<Vec<FilePatch>> {
                         }
                         if let Some(rest) = hl.strip_prefix('+') {
                             hlines.push(('+', rest.to_string()));
+                            new_seen += 1;
                         } else if let Some(rest) = hl.strip_prefix('-') {
                             hlines.push(('-', rest.to_string()));
+                            old_seen += 1;
                         } else if let Some(rest) = hl.strip_prefix(' ') {
                             hlines.push((' ', rest.to_string()));
+                            old_seen += 1;
+                            new_seen += 1;
                         } else if hl.is_empty() {
                             // Some LLMs omit the leading space on blank context lines
                             hlines.push((' ', String::new()));
+                            old_seen += 1;
+                            new_seen += 1;
                         } else {
                             break;
                         }
@@ -640,6 +667,23 @@ mod tests {
         assert_eq!(edited, "alpha\r\nBETA\r\ngamma\r\n");
         let created = apply_hunks_to_text("", &patches[1].hunks, "new.txt").unwrap();
         assert_eq!(created, "line1\nline2\n");
+    }
+
+    #[test]
+    fn unified_diff_removes_lines_starting_with_double_dash() {
+        let diff = "\
+--- a/script.lua
++++ b/script.lua
+@@ -1,3 +1,3 @@
+ local a = 1
+--- old lua comment
++-- new lua comment
+ return a
+";
+        let patches = parse_unified_diff(diff).unwrap();
+        assert_eq!(patches.len(), 1);
+        let edited = apply_hunks_to_text("local a = 1\n-- old lua comment\nreturn a\n", &patches[0].hunks, "script.lua").unwrap();
+        assert_eq!(edited, "local a = 1\n-- new lua comment\nreturn a\n");
     }
 
     #[test]

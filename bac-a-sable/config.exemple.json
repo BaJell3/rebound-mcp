@@ -1,4 +1,7 @@
 {
+  "moteur": "docker",
+  "wslDistro": "rebound-sandbox",
+  "wslReseau": "none",
   "dossierTravail": "%USERPROFILE%\\BacASable\\travail",
   "image": "node:22-bookworm",
   "cpus": 4,
@@ -7,6 +10,8 @@
   "conteneurTravail": "bas-travail",
   "conteneurGarde": "bas-garde",
   "volumeCaches": "bas-caches",
+  "autoriserReseauLocal": false,
+  "worktreeParSeance": false,
   "outils": "%USERPROFILE%\\BacASable\\outils",
   "drive": {
     "distant": "",

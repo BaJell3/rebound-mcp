@@ -70,6 +70,7 @@ function safeEqual(a, b) {
 let DISABLE_SHELL = !args.includes('--enable-shell') && process.env.EASY_MCP_ENABLE_SHELL !== '1';
 let READ_ONLY = args.includes('--read-only') || process.env.EASY_MCP_READ_ONLY === '1';
 let SKIP_JAIL = args.includes('--dangerously-skip-jail') || process.env.EASY_MCP_SKIP_JAIL === '1';
+let ALLOW_PRIVATE_NET = args.includes('--allow-private-net') || process.env.EASY_MCP_ALLOW_PRIVATE_NET === '1';
 let projectRoot = path.resolve(process.env.EASY_MCP_PROJECT || args.find(a => !a.startsWith('--')) || process.cwd());
 let publicUrl = (process.env.EASY_MCP_PUBLIC_URL || '').replace(/\/+$/, '');
 // durci: OAuth off by default — upstream /oauth/authorize hands a code to any
@@ -80,15 +81,37 @@ const OAUTH_ENABLED = args.includes('--allow-oauth')
   || (process.env.EASY_MCP_OAUTH !== '0' && (() => {
     try { return JSON.parse(fs.readFileSync(path.join(os.homedir(), '.easy-mcp', 'config.json'), 'utf8')).allowOauth === true; } catch { return false; }
   })());
-// Sandbox mode: every command runs inside this Docker container
-// (`docker exec`), never on the host. The project folder is mounted there at
-// SANDBOX_DIR. Env only: a positional value would be taken for the project.
+// Sandbox mode: every command runs inside a Docker container (`docker exec`)
+// or a lightweight WSL2 + bubblewrap sandbox (`wsl-bwrap`, no Docker Desktop).
+// The project folder is mounted there at SANDBOX_DIR. Env only: a positional value would be taken for the project.
+const SANDBOX_ENGINE = (process.env.EASY_MCP_SANDBOX_ENGINE || 'docker').trim().toLowerCase();
+if (!['docker', 'wsl-bwrap'].includes(SANDBOX_ENGINE)) { console.error('Invalid EASY_MCP_SANDBOX_ENGINE (expected docker or wsl-bwrap)'); process.exit(1); }
 const SANDBOX = (process.env.EASY_MCP_SANDBOX || '').trim();
-if (SANDBOX && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(SANDBOX)) { console.error('Invalid EASY_MCP_SANDBOX container name'); process.exit(1); }
+if (SANDBOX && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(SANDBOX)) { console.error('Invalid EASY_MCP_SANDBOX container/distro name'); process.exit(1); }
+const SANDBOX_WSL_NET = (process.env.EASY_MCP_SANDBOX_WSL_NET || 'none').trim().toLowerCase();
+const SANDBOX_TOOLS_DIR = (process.env.EASY_MCP_SANDBOX_TOOLS_DIR || '').trim();
 const SANDBOX_DIR = process.env.EASY_MCP_SANDBOX_DIR || '/travail';
 const DOCKER = process.env.EASY_MCP_DOCKER
   || (process.platform === 'win32' && fs.existsSync('C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe')
     ? 'C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe' : 'docker');
+const WSL_BIN = process.env.EASY_MCP_WSL || 'wsl.exe';
+function winToWslPath(p) {
+  const s = String(p || '').replace(/^\\\\\?\\/, '');
+  const m = s.match(/^([A-Za-z]):[\\/]?(.*)$/);
+  if (!m) return s.replace(/\\/g, '/');
+  const rest = m[2].replace(/\\/g, '/').replace(/^\/+/, '');
+  return rest ? `/mnt/${m[1].toLowerCase()}/${rest}` : `/mnt/${m[1].toLowerCase()}`;
+}
+const BWRAP_LAUNCHER = 'set -eu; WORKDIR="$1"; CWD="$2"; TOOLS="$3"; UNSHARE_NET="$4"; CMD="$5"; '
+  + 'set -- --die-with-parent --new-session --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try; '
+  + 'if [ "$UNSHARE_NET" = "1" ]; then set -- "$@" --unshare-net; fi; '
+  + 'for d in /usr /bin /sbin /lib /lib64 /etc; do '
+  + 'if [ -L "$d" ]; then set -- "$@" --symlink "$(readlink "$d")" "$d"; '
+  + 'elif [ -d "$d" ]; then set -- "$@" --ro-bind "$d" "$d"; fi; done; '
+  + 'set -- "$@" --proc /proc --dev /dev --tmpfs /tmp --tmpfs /run --tmpfs /home/sandbox --dir /travail --bind "$WORKDIR" /travail; '
+  + 'if [ -n "$TOOLS" ] && [ -d "$TOOLS" ]; then set -- "$@" --dir /outils --ro-bind "$TOOLS" /outils; fi; '
+  + 'exec bwrap "$@" --clearenv --setenv PATH /outils/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin '
+  + '--setenv HOME /home/sandbox --setenv TMPDIR /tmp --setenv DEBIAN_FRONTEND noninteractive --chdir "$CWD" -- sh -c "$CMD"';
 
 // ---------------------------------------------------------------------------
 // Tunnel manager — Cloudflare quick tunnel (default) or Tailscale Funnel
@@ -97,24 +120,137 @@ const DOCKER = process.env.EASY_MCP_DOCKER
 const easyMcpHome = path.join(os.homedir(), '.easy-mcp');
 const configFile = path.join(easyMcpHome, 'config.json');
 function loadConfig() { try { return JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch { return {}; } }
-function saveConfig(patch) {
+function writeConfigAtomically(obj) {
   try {
     fs.mkdirSync(easyMcpHome, { recursive: true });
-    fs.writeFileSync(configFile, JSON.stringify({ ...loadConfig(), ...patch }, null, 2) + '\n');
+    const tmp = `${configFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n');
+    fs.renameSync(tmp, configFile);
   } catch (e) { console.error(`Setting not saved (${configFile}): ${e.message}`); }
 }
-// Dashboard toggles persisted across launches; CLI flags or env vars take precedence.
-{ const c = loadConfig();
-  if (!args.includes('--enable-shell') && !process.env.EASY_MCP_ENABLE_SHELL && typeof c.disableShell === 'boolean') DISABLE_SHELL = c.disableShell;
-  if (!args.includes('--read-only') && !process.env.EASY_MCP_READ_ONLY && typeof c.readOnly === 'boolean') READ_ONLY = c.readOnly; }
-if (SANDBOX) DISABLE_SHELL = false; // commands are confined to the container
-// Gemini web drops any tool call unanswered after 20 s (DEADLINE_EXCEEDED, 2026-11-27): every reply leaves before this budget
-// (batch stops and lists what was not run, execute_command detaches to a background job, searches stop early). Config key: budgetAppelMs.
-const BUDGET_MS = Number(process.env.EASY_MCP_BUDGET_MS || loadConfig().budgetAppelMs) || 15000;
+function saveConfig(patch) {
+  writeConfigAtomically({ ...loadConfig(), ...patch });
+}
+function normalizeProjectKey(p) {
+  if (!p) return '';
+  let resolved = path.resolve(String(p));
+  try { resolved = fs.realpathSync(resolved); } catch {}
+  let s = resolved.replace(/\\/g, '/');
+  if (s.length > 1 && !s.endsWith(':/')) s = s.replace(/\/+$/, '');
+  return process.platform === 'win32' ? s.toLowerCase() : s;
+}
+function canonicalProjectDisplay(p) {
+  let resolved = path.resolve(String(p));
+  try { resolved = fs.realpathSync(resolved); } catch {}
+  return resolved.length > 3 ? resolved.replace(/[\\/]+$/, '') : resolved;
+}
+function findProjectOverrideKey(cfg, projPath) {
+  const projs = cfg && cfg.projects && typeof cfg.projects === 'object' ? cfg.projects : null;
+  if (!projs) return null;
+  const target = normalizeProjectKey(projPath);
+  if (!target) return null;
+  for (const k of Object.keys(projs)) {
+    if (normalizeProjectKey(k) === target) return k;
+  }
+  return null;
+}
+function mergeProjectConfig(globalCfg, projOv) {
+  const out = { ...(globalCfg || {}) };
+  delete out.projects;
+  for (const [k, v] of Object.entries(projOv || {})) {
+    if (k === 'projects') continue;
+    if (k === 'rules' && v && typeof v === 'object' && !Array.isArray(v)) {
+      const mergedRules = { ...(out.rules && typeof out.rules === 'object' ? out.rules : {}) };
+      for (const [rk, rv] of Object.entries(v)) {
+        if (rk === 'tasks' && Array.isArray(rv)) {
+          const combined = Array.isArray(mergedRules.tasks) ? [...mergedRules.tasks] : [];
+          for (const pt of rv) {
+            const name = pt && typeof pt.name === 'string' ? pt.name : null;
+            if (name) {
+              for (let i = combined.length - 1; i >= 0; i--) {
+                if (combined[i] && combined[i].name === name) combined.splice(i, 1);
+              }
+            }
+            combined.push(pt);
+          }
+          mergedRules.tasks = combined;
+          continue;
+        }
+        mergedRules[rk] = rv;
+      }
+      out.rules = mergedRules;
+      continue;
+    }
+    if ((k === 'mcpServers' || k === 'lspServers' || k === 'sandbox') && v && typeof v === 'object' && !Array.isArray(v)) {
+      const merged = { ...(out[k] && typeof out[k] === 'object' ? out[k] : {}) };
+      for (const [sk, sv] of Object.entries(v)) {
+        if (merged[sk] && typeof merged[sk] === 'object' && !Array.isArray(merged[sk]) && sv && typeof sv === 'object' && !Array.isArray(sv)) {
+          merged[sk] = { ...merged[sk], ...sv };
+        } else {
+          merged[sk] = sv;
+        }
+      }
+      out[k] = merged;
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+function effectiveConfigForProject(projPath = projectRoot) {
+  const globalCfg = loadConfig();
+  const key = findProjectOverrideKey(globalCfg, projPath);
+  if (!key) {
+    const out = { ...globalCfg };
+    delete out.projects;
+    return out;
+  }
+  const ov = globalCfg.projects && typeof globalCfg.projects[key] === 'object' ? globalCfg.projects[key] : {};
+  return mergeProjectConfig(globalCfg, ov);
+}
+function updateProjectOverrides(projPath, updater) {
+  const cfg = loadConfig();
+  const existingKey = findProjectOverrideKey(cfg, projPath);
+  const key = existingKey || canonicalProjectDisplay(projPath);
+  const projects = cfg.projects && typeof cfg.projects === 'object' && !Array.isArray(cfg.projects) ? { ...cfg.projects } : {};
+  const projMap = projects[key] && typeof projects[key] === 'object' && !Array.isArray(projects[key]) ? { ...projects[key] } : {};
+  updater(projMap);
+  for (const nested of ['rules', 'mcpServers', 'lspServers', 'sandbox']) {
+    if (projMap[nested] && typeof projMap[nested] === 'object' && !Object.keys(projMap[nested]).length) {
+      delete projMap[nested];
+    }
+  }
+  if (Object.keys(projMap).length) projects[key] = projMap;
+  else delete projects[key];
+  if (Object.keys(projects).length) cfg.projects = projects;
+  else delete cfg.projects;
+  writeConfigAtomically(cfg);
+}
+const CLI_ENABLE_SHELL = args.includes('--enable-shell');
+const CLI_READ_ONLY = args.includes('--read-only');
+const CLI_SKIP_JAIL = args.includes('--dangerously-skip-jail');
+const CLI_ALLOW_PRIVATE_NET = args.includes('--allow-private-net');
+let BUDGET_MS = 15000;
+function reloadEffectiveProjectSettings(projPath = projectRoot) {
+  const c = effectiveConfigForProject(projPath);
+  DISABLE_SHELL = !(CLI_ENABLE_SHELL || process.env.EASY_MCP_ENABLE_SHELL === '1');
+  READ_ONLY = CLI_READ_ONLY || process.env.EASY_MCP_READ_ONLY === '1';
+  SKIP_JAIL = CLI_SKIP_JAIL || process.env.EASY_MCP_SKIP_JAIL === '1';
+  ALLOW_PRIVATE_NET = CLI_ALLOW_PRIVATE_NET || process.env.EASY_MCP_ALLOW_PRIVATE_NET === '1';
+  if (!CLI_ENABLE_SHELL && !process.env.EASY_MCP_ENABLE_SHELL && typeof c.disableShell === 'boolean') DISABLE_SHELL = c.disableShell;
+  if (!CLI_READ_ONLY && !process.env.EASY_MCP_READ_ONLY && typeof c.readOnly === 'boolean') READ_ONLY = c.readOnly;
+  if (!CLI_SKIP_JAIL && !process.env.EASY_MCP_SKIP_JAIL && typeof c.skipJail === 'boolean') SKIP_JAIL = c.skipJail;
+  if (!CLI_ALLOW_PRIVATE_NET && !process.env.EASY_MCP_ALLOW_PRIVATE_NET && typeof c.allowPrivateNetwork === 'boolean') ALLOW_PRIVATE_NET = c.allowPrivateNetwork;
+  if (SANDBOX) DISABLE_SHELL = false; // commands are confined to the container
+  const rawBudget = Number(process.env.EASY_MCP_BUDGET_MS || c.budgetAppelMs) || 15000;
+  BUDGET_MS = Math.min(60000, Math.max(3000, rawBudget));
+}
+reloadEffectiveProjectSettings(projectRoot);
 // Instructions sent on connect (MCP "instructions" field): web clients have no hooks or access outside the folder,
 // so they only learn about the author's tools here. Registry is re-read on each connection.
-const REGISTRE = process.env.EASY_MCP_REGISTRE || loadConfig().registre || '';
 function serverInstructions() {
+  const effCfg = effectiveConfigForProject(projectRoot);
+  const registre = process.env.EASY_MCP_REGISTRE || effCfg.registre || '';
   const lines = ["Before any task, read AGENTS.md at the root of the shared folder if it exists, then the files it points to.",
     "Your tool calls per response are limited: ALWAYS use batch_read for multiple read-only calls (up to 50 in parallel, zero confirmation prompts), read_files for multiple files, and search_files / find_files instead of opening files one by one.",
     "NEVER use batch for pure reads (use batch_read instead). For writes, ALWAYS group multiple file creations with write_files, multiple edits in one file with edit_file edits[], or mixed write sequences into a single batch so the user gets at most ONE confirmation prompt per turn.",
@@ -128,21 +264,21 @@ function serverInstructions() {
   const projectSkills = discoverSkills().filter(s => s.source === 'project').map(s => '/' + s.name);
   if (projectSkills.length) lines.push(`Project skills: ${projectSkills.join(', ')}.`);
   // Drive sync maintained by Gemini itself (its Google Drive access): re-read on every connection, empty = no instruction.
-  const drive = (process.env.EASY_MCP_DRIVE ?? loadConfig().driveGemini ?? 'IA-Projets').trim();
+  const drive = (process.env.EASY_MCP_DRIVE ?? effCfg.driveGemini ?? 'IA-Projets').trim();
   if (drive) lines.push(`Google Drive: keep the folder "${drive}/${path.basename(projectRoot)}" up to date at the root of this account's Drive using your Drive access (create it if missing). At the end of each task, copy the project state notes there (NEXT_SESSION.md, DECISIONS.md, modified notes) so they remain available when this PC is off. If you cannot write to Drive, tell the user.`);
-  if (!REGISTRE && !loadRules().extraInstructions && !loadRules().instructionsFile) return lines.join('\n');
-  if (REGISTRE) {
+  const rules = loadRules();
+  if (!registre && !rules.extraInstructions && !rules.instructionsFile) return lines.join('\n');
+  if (registre) {
     try {
-      const outils = JSON.parse(fs.readFileSync(REGISTRE, 'utf8')).outils || [];
+      const outils = JSON.parse(fs.readFileSync(registre, 'utf8')).outils || [];
       lines.push('', "Author's tools and notebooks (use them when applicable, without waiting to be asked):");
       for (const o of outils.filter(o => o.type === 'carnet' || o.mots || (o.projets || []).length))
         lines.push(`- ${o.nom}: ${o.sert_a}. When: ${o.quand}. Call: ${o.appel}.`);
     } catch (err) {
-      console.error(`Tool registry unreadable (${REGISTRE}): ${err.message}`);
+      console.error(`Tool registry unreadable (${registre}): ${err.message}`);
       lines.push('', `Tool registry unreadable (${err.message}): tell the user.`);
     }
   }
-  const rules = loadRules();
   if (rules.instructionsFile) {
     try {
       const p = expandEnvVars(rules.instructionsFile);
@@ -155,7 +291,7 @@ function serverInstructions() {
   if (rules.extraInstructions) lines.push('', rules.extraInstructions);
   return lines.join('\n');
 }
-let tunnelMode = process.env.EASY_MCP_TUNNEL || loadConfig().tunnel || 'cloudflare';
+let tunnelMode = process.env.EASY_MCP_TUNNEL || effectiveConfigForProject(projectRoot).tunnel || 'cloudflare';
 if (!['cloudflare', 'funnel', 'none'].includes(tunnelMode)) tunnelMode = 'cloudflare';
 let tunnelProc = null;
 let tunnelError = '';
@@ -223,7 +359,7 @@ async function startTunnel(mode) {
   tunnelError = '';
   if (mode === 'none') { tunnelMode = 'none'; return; }
   if (mode === 'funnel') {
-    const prefFunnel = String(process.env.EASY_MCP_FUNNEL_PORT || loadConfig().portFunnel || 'auto').trim();
+    const prefFunnel = String(process.env.EASY_MCP_FUNNEL_PORT || effectiveConfigForProject(projectRoot).portFunnel || 'auto').trim();
     const funnelPort = ['443', '8443', '10000'].includes(prefFunnel) ? Number(prefFunnel) : 443;
     const funnelArgs = ['funnel', '--bg', ...(funnelPort !== 443 ? [`--https=${funnelPort}`] : []), String(PORT)];
     // hardened: keep output -- report if Funnel is not enabled on tailnet or tailscale is missing from PATH instead of failing silently.
@@ -265,10 +401,11 @@ async function startTunnel(mode) {
   tunnelProc.on('exit', () => { tunnelProc = null; if (!publicUrl) tunnelError = 'Cloudflare tunnel failed to start (no internet route?)'; });
 }
 
-async function setTunnel(mode) {
+async function setTunnel(mode, scope = 'project') {
   if (!['cloudflare', 'funnel', 'none'].includes(mode)) throw new Error('Unknown tunnel mode: ' + mode);
   stopTunnel();
-  saveConfig({ tunnel: mode });
+  if (scope === 'global') saveConfig({ tunnel: mode });
+  else updateProjectOverrides(projectRoot, m => { m.tunnel = mode; });
   await startTunnel(mode);
 }
 const startedAt = Date.now();
@@ -374,12 +511,12 @@ function getLecture() {
     } catch (e) { console.error(`Read-only folders unreadable: ${e.message}`); return {}; }
   }
   let mtime = 0;
-  try { mtime = fs.statSync(CONFIG_FILE).mtimeMs; } catch {}
-  if (mtime === _lectureCache.mtime) return _lectureCache.map;
+  try { mtime = fs.statSync(configFile).mtimeMs; } catch {}
+  if (mtime === _lectureCache.mtime && _lectureCache.project === projectRoot) return _lectureCache.map;
   let l = {};
-  try { l = loadConfig().lecture || {}; } catch (e) { console.error(`Read-only folders unreadable: ${e.message}`); }
+  try { l = effectiveConfigForProject(projectRoot).lecture || {}; } catch (e) { console.error(`Read-only folders unreadable: ${e.message}`); }
   const map = Object.fromEntries(Object.entries(l).filter(([n, d]) => /^[\w.-]+$/.test(n) && typeof d === 'string' && fs.existsSync(d)).map(([n, d]) => [n, path.resolve(d)]));
-  _lectureCache = { mtime, map };
+  _lectureCache = { mtime, project: projectRoot, map };
   return map;
 }
 const SECRET_NAME = /^\.env(?!\.(example|sample|template)(\.|$))|^\.netrc$|^\.npmrc$|^\.pypirc$|^id_(rsa|ed25519|ecdsa)|\.(pem|key|p12|pfx|kdbx)$|secret|credential|(^|[._-])tokens?(\.(json|txt)|$)|password|cookie/i;
@@ -401,6 +538,8 @@ function normalizeRules(raw) {
     warnOnRead: arr('warnOnRead'),
     blockedCommands: arr('blockedCommands'),
     blockUnsafeGit: r.blockUnsafeGit !== false,
+    allowSecretFiles: r.allowSecretFiles === true,
+    allowUnsafeHostGit: r.allowUnsafeHostGit === true,
     autoDiscoverSkills: r.autoDiscoverSkills !== false,
     skillDirs: arr('skillDirs'),
     extraInstructions: typeof r.extraInstructions === 'string' ? r.extraInstructions.trim() : '',
@@ -415,21 +554,37 @@ function loadRules() {
   }
   let mtime = 0;
   try { mtime = fs.statSync(configFile).mtimeMs; } catch {}
-  if (_rulesCache.val && mtime === _rulesCache.mtime) return _rulesCache.val;
+  if (_rulesCache.val && mtime === _rulesCache.mtime && _rulesCache.project === projectRoot) return _rulesCache.val;
   let raw = {};
-  try { raw = loadConfig().rules || {}; } catch (e) { console.error(`Rules unreadable: ${e.message}`); }
+  try { raw = effectiveConfigForProject(projectRoot).rules || {}; } catch (e) { console.error(`Rules unreadable: ${e.message}`); }
   const val = normalizeRules(raw);
-  _rulesCache = { mtime, val };
+  _rulesCache = { mtime, project: projectRoot, val };
   return val;
 }
-const REGEX_META = /[*+?^${}()|[\]\\]/;
+const REGEX_SPECIAL = /[+^${}()|[\]\\]/;
+function matchesGlobRule(pattern, relN, absN) {
+  const norm = pattern.replace(/\\/g, '/');
+  try {
+    const re = new RegExp(globToRegExp(norm).source, 'i');
+    if (re.test(relN) || re.test(absN)) return true;
+    if (!norm.includes('/')) {
+      const fname = relN.split('/').pop() || '';
+      if (re.test(fname)) return true;
+    }
+  } catch {}
+  return false;
+}
 function matchesRulePattern(pattern, rel, abs, allowSubstring = false) {
   const p = String(pattern || '').trim();
   if (!p) return false;
   const relN = String(rel || '').split(path.sep).join('/');
   const absN = String(abs || '').split(path.sep).join('/');
-  if (REGEX_META.test(p)) {
+  const hasRegexSpecial = REGEX_SPECIAL.test(p);
+  const looksLikeGlob = p.includes('**') || (p.includes('*') && !hasRegexSpecial && !p.includes('.*'));
+  if (looksLikeGlob && matchesGlobRule(p, relN, absN)) return true;
+  if (hasRegexSpecial || p.includes('*') || p.includes('?')) {
     try { const re = new RegExp(p, 'i'); return re.test(relN) || re.test(absN); } catch {}
+    if (matchesGlobRule(p, relN, absN)) return true;
   }
   const pl = p.replace(/\\/g, '/').toLowerCase();
   const rl = relN.toLowerCase(), al = absN.toLowerCase();
@@ -443,7 +598,7 @@ function isPathBlockedByRules(rules, abs) {
 function assertReadAllowed(abs, shown = relOf(abs)) {
   const rules = loadRules();
   const rel = relOf(abs);
-  if (isSecretRelPath(rel)) throw new Error(`Secret file is never lent: ${shown}`);
+  if (!rules.allowSecretFiles && isSecretRelPath(rel)) throw new Error(`Secret file is never lent: ${shown}`);
   if (rules.blockedPaths.some(pat => matchesRulePattern(pat, rel, abs, true))) {
     throw new Error(`Path blocked by rules: ${shown}`);
   }
@@ -744,7 +899,7 @@ function loadChanges() {
   catch (e) { if (e.code === 'ENOENT') return []; throw new Error(`History unreadable (${histJournal()}): ${e.message}`); }
 }
 function saveChanges(list) {
-  const histCap = Math.min(10000, Math.max(10, Number(loadConfig().historyMaxChanges) || HIST_MAX));
+  const histCap = Math.min(10000, Math.max(10, Number(effectiveConfigForProject(projectRoot).historyMaxChanges) || HIST_MAX));
   const dropped = list.length > histCap ? list.splice(0, list.length - histCap) : [];
   for (const c of dropped) for (const s of c.steps) if (s.copy) fs.rmSync(path.join(histDir(), s.copy), { recursive: true, force: true });
   fs.mkdirSync(histDir(), { recursive: true });
@@ -902,6 +1057,14 @@ function childEnv() {
   return env;
 }
 function shellCommand(command, tag) {
+  if (SANDBOX && SANDBOX_ENGINE === 'wsl-bwrap') {
+    const unshareNet = SANDBOX_WSL_NET === 'shared' ? '0' : '1';
+    const toolsWsl = SANDBOX_TOOLS_DIR ? winToWslPath(SANDBOX_TOOLS_DIR) : '';
+    return {
+      file: WSL_BIN,
+      args: ['-d', SANDBOX, '--', 'sh', '-c', BWRAP_LAUNCHER, 'sh', winToWslPath(projectRoot), SANDBOX_DIR, toolsWsl, unshareNet, command],
+    };
+  }
   // Sandbox: argv array, no host shell. `setsid` gives the command its own
   // process group, whose id is written to /tmp/easy-mcp/<tag> for killInSandbox.
   // -w: `docker exec` makes the command a group leader, so setsid forks and,
@@ -914,6 +1077,7 @@ function shellCommand(command, tag) {
 }
 function newTag() { return crypto.randomBytes(8).toString('hex'); }
 function killInSandbox(tag) {
+  if (SANDBOX_ENGINE === 'wsl-bwrap') return; // bwrap --die-with-parent terminates the sandbox tree when wsl.exe exits
   if (!/^[0-9a-f]{16}$/.test(tag)) return;
   const f = `/tmp/easy-mcp/${tag}`;
   execFile(DOCKER, ['exec', SANDBOX, 'sh', '-c',
@@ -981,7 +1145,7 @@ const SKIP_WALK = /^(\.venv.*|venv|\.obsidian|\.claude-archives)$/i;
 const LIST_MAX = 20000; // a repo listed with git ls-files takes ~0.2 s for 5,000 files (measured 2026-11-27)
 function walkReadable(base, deadline = Date.now() + BUDGET_MS) {
   const rules = loadRules();
-  const visible = f => !isSecretRelPath(relOf(f)) && !isPathBlockedByRules(rules, f);
+  const visible = f => (rules.allowSecretFiles || !isSecretRelPath(relOf(f))) && !isPathBlockedByRules(rules, f);
   if (!relOf(base).startsWith('@')) {
     const { files, cut } = listProjectFiles(base, deadline);
     return { files: files.filter(visible), cut };
@@ -1076,6 +1240,7 @@ function gitConfigText(dir) {
 function assertHostGitSafe(dir = projectRoot) {
   const dotgit = path.join(dir, '.git');
   if (!fs.existsSync(dotgit)) throw new Error(`No git repository in ${relOf(dir)}`);
+  if (loadRules().allowUnsafeHostGit) return;
   if (!fs.statSync(dotgit).isDirectory()) throw new Error('.git is a file (linked worktree): git refused on host');
   const m = gitConfigText(dir).match(GIT_CONFIG_DANGER);
   if (m) throw new Error(`.git/config contains "${m[0].trim()}", which could launch a program: git refused on host (needs user review)`);
@@ -1133,14 +1298,20 @@ async function runGit(gitArgs, timeoutMs = 30000, { host = false, dir = projectR
   return runGitRaw(gitArgs, timeoutMs, host || !SANDBOX, dir);
 }
 function runGitRaw(gitArgs, timeoutMs, onHost, dir = projectRoot) {
-  const safeArgs = ['--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${NO_HOOKS}`, '-c', 'commit.gpgsign=false', ...gitArgs];
+  const allowHooks = loadRules().allowUnsafeHostGit;
+  const safeArgs = allowHooks
+    ? ['--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false', ...gitArgs]
+    : ['--no-pager', '-c', 'core.pager=cat', '-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${NO_HOOKS}`, '-c', 'commit.gpgsign=false', ...gitArgs];
   const env = { ...process.env };
   if (!SKIP_JAIL) env.GIT_CEILING_DIRECTORIES = path.dirname(realpathOrAncestor(projectRoot));
   // Sandbox: the AI can write .git/config and .gitattributes from its shell, so
   // git must never run on the host (filters, hooks) — run it in the container.
   const sub = path.relative(projectRoot, dir).split(path.sep).join('/');
+  const sandboxCwd = sub ? `${SANDBOX_DIR}/${sub}` : SANDBOX_DIR;
   const [gitFile, gitArgv] = !onHost
-    ? [DOCKER, ['exec', '-w', sub ? `${SANDBOX_DIR}/${sub}` : SANDBOX_DIR, SANDBOX, 'git', '-c', 'safe.directory=*', ...safeArgs]]
+    ? (SANDBOX_ENGINE === 'wsl-bwrap'
+        ? [WSL_BIN, ['-d', SANDBOX, '--', 'bwrap', '--die-with-parent', '--unshare-net', '--ro-bind', '/', '/', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--bind', winToWslPath(projectRoot), SANDBOX_DIR, '--chdir', sandboxCwd, '--', 'git', '-c', 'safe.directory=*', ...safeArgs]]
+        : [DOCKER, ['exec', '-w', sandboxCwd, SANDBOX, 'git', '-c', 'safe.directory=*', ...safeArgs]])
     : ['git', safeArgs];
   return new Promise((resolve) => {
     execFile(gitFile, gitArgv, { cwd: dir, shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024, env }, (err, stdout, stderr) => {
@@ -1174,11 +1345,29 @@ function isPrivateHost(hostname) {
 
 function fetchUrl(url, hops = 0) {
   return new Promise((resolve, reject) => {
-    if (!/^https:\/\//.test(url)) return reject(new Error('Only https:// URLs are allowed'));
+    const isHttp = /^http:\/\//.test(url);
+    const isHttps = /^https:\/\//.test(url);
+    if (!ALLOW_PRIVATE_NET && !isHttps) return reject(new Error('Only https:// URLs are allowed'));
+    if (!isHttp && !isHttps) return reject(new Error('Only http:// and https:// URLs are allowed'));
     let host;
     try { host = new URL(url).hostname; } catch { return reject(new Error('Invalid URL')); }
-    if (isPrivateHost(host)) return reject(new Error('Blocked: private/loopback addresses are not allowed'));
     if (hops > 5) return reject(new Error('Too many redirects (limit 5)'));
+    const mod = isHttp ? http : https;
+    if (ALLOW_PRIVATE_NET) {
+      const opts = { headers: { 'User-Agent': 'easy-mcp' }, timeout: 20000, ...(isHttps ? { rejectUnauthorized: false } : {}) };
+      mod.get(url, opts, (res) => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+          res.resume();
+          return resolve(fetchUrl(new URL(res.headers.location, url).toString(), hops + 1));
+        }
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', d => { body += d; if (body.length > 300000) res.destroy(); });
+        res.on('end', () => resolve(body.slice(0, 300000)));
+      }).on('error', reject);
+      return;
+    }
+    if (isPrivateHost(host)) return reject(new Error('Blocked: private/loopback addresses are not allowed'));
     // A public name can still resolve to a private address — check DNS too.
     dns.promises.lookup(host, { all: true }).then(addrs => {
       if (addrs.some(a => isPrivateHost(a.address))) return reject(new Error('Blocked: host resolves to a private/loopback address'));
@@ -1221,7 +1410,7 @@ async function runBatch({ calls, stop_on_error }, ctx) {
   while (i < calls.length && !stopped) {
     if (i > 0 && deadline - Date.now() < BUDGET_MS / 5) { stopped = 'time'; break; }
     let j = i; // consecutive read-only calls run in parallel
-    while (j < calls.length && calls[j] && READ_ONLY_TOOLS.has(calls[j].tool)) j++;
+    while (j < calls.length && calls[j] && READ_ONLY_TOOLS.has(calls[j].tool) && !/^batch/.test(calls[j].tool)) j++;
     if (j === i) j = i + 1;
     const oks = await Promise.all(calls.slice(i, j).map((c, k) => one(c, i + k)));
     if (stop_on_error && oks.includes(false)) stopped = 'error';
@@ -1442,7 +1631,7 @@ const TOOLS = [
       const lines = [];
       for (const e of entries) {
         const full = path.join(abs, e.name);
-        if (isSecretRelPath(e.name) || isPathBlockedByRules(rules, full)) continue;
+        if ((!rules.allowSecretFiles && isSecretRelPath(e.name)) || isPathBlockedByRules(rules, full)) continue;
         if (e.isDirectory()) { lines.push(`[DIR]  ${e.name}/`); continue; }
         let size = 0; try { size = fs.statSync(full).size; } catch {}
         lines.push(`[FILE] ${e.name} (${size} bytes)`);
@@ -1570,8 +1759,10 @@ const TOOLS = [
       if (!String(message || '').trim()) throw new Error('message is required');
       const dir = repoDir(repo);
       assertHostGitSafe(dir);
-      const hooks = repoHooks(dir, ['pre-commit', 'prepare-commit-msg', 'commit-msg']);
-      if (hooks.length) throw new Error(`${relOf(dir)} has its own commit checks (${hooks.join(', ')}), which never run here: commit with execute_command (git commit …) so they run, or ask the user. Nothing was committed.`);
+      if (!loadRules().allowUnsafeHostGit) {
+        const hooks = repoHooks(dir, ['pre-commit', 'prepare-commit-msg', 'commit-msg']);
+        if (hooks.length) throw new Error(`${relOf(dir)} has its own commit checks (${hooks.join(', ')}), which never run here: commit with execute_command (git commit …) so they run, or ask the user. Nothing was committed.`);
+      }
       const hookNote = await runPreToolHook('Bash', { command: `git -C "${dir.split(path.sep).join('/')}" commit -m ${JSON.stringify(String(message))}` }, ctx);
       const rels = Array.isArray(paths) && paths.length ? paths.map(p => repoRel(dir, p, true)) : ['.'];
       const add = await runGit(['add', '--', ...rels], 60000, { host: true, dir });
@@ -1589,7 +1780,7 @@ const TOOLS = [
     run: async ({ repo }, ctx) => {
       const dir = repoDir(repo);
       assertHostGitSafe(dir);
-      if (repoHooks(dir, ['pre-push']).length) throw new Error(`${relOf(dir)} has a pre-push check, which never runs here: push with execute_command (git push) so it runs, or ask the user. Nothing was pushed.`);
+      if (!loadRules().allowUnsafeHostGit && repoHooks(dir, ['pre-push']).length) throw new Error(`${relOf(dir)} has a pre-push check, which never runs here: push with execute_command (git push) so it runs, or ask the user. Nothing was pushed.`);
       const hookNote = await runPreToolHook('Bash', { command: `git -C "${dir.split(path.sep).join('/')}" push` }, ctx);
       const r = await runGit(['push'], 120000, { host: true, dir });
       if (r.exitCode !== 0) throw new Error('git push failed: ' + r.output);
@@ -1645,6 +1836,7 @@ function setProject(p) {
   if (abs !== projectRoot) {
     saveSceneNow();
     projectRoot = abs;
+    reloadEffectiveProjectSettings(projectRoot);
     loadScene();
   }
   const i = recentProjects.indexOf(abs);
@@ -1672,7 +1864,7 @@ const CLI_TRUST_MODE = argValue('--trust-mode', '');
 function getTrustMode() {
   if (CLI_TRUST_MODE) return normalizeTrustMode(CLI_TRUST_MODE);
   if (process.env.EASY_MCP_TRUST_MODE) return normalizeTrustMode(process.env.EASY_MCP_TRUST_MODE);
-  return normalizeTrustMode(loadConfig().trustMode);
+  return normalizeTrustMode(effectiveConfigForProject(projectRoot).trustMode);
 }
 function toolAnnotations(name, trustMode) {
   const title = name.replace(/_/g, ' ');
@@ -1696,7 +1888,7 @@ function toolList() {
   const trustMode = getTrustMode();
   // The AI must not move its own jail: set_project is hidden while the folder
   // jail is on (the human switches projects in the dashboard instead).
-  return TOOLS.filter(t => (SKIP_JAIL || t.name !== 'set_project') && !(SANDBOX && t.name === 'fetch_url')).map(t => ({
+  return TOOLS.filter(t => (SKIP_JAIL || t.name !== 'set_project') && !(SANDBOX && !ALLOW_PRIVATE_NET && t.name === 'fetch_url')).map(t => ({
     name: t.name,
     description: SANDBOX && SANDBOX_TOOL_TEXT[t.name] ? SANDBOX_TOOL_TEXT[t.name] : t.description,
     inputSchema: t.inputSchema,
@@ -1766,7 +1958,7 @@ async function callTool(name, toolArgs, ctx = { deadline: Date.now() + BUDGET_MS
   const tool = TOOLS.find(t => t.name === name);
   if (!tool) throw new Error(`Unknown tool: ${name}`);
   if (name === 'set_project' && !SKIP_JAIL) throw new Error('set_project is disabled while the folder jail is on; switch projects in the rebound-mcp dashboard');
-  if (SANDBOX && name === 'fetch_url') throw new Error('fetch_url is off in sandbox mode: download from inside the sandbox with execute_command (curl, wget)');
+  if (SANDBOX && !ALLOW_PRIVATE_NET && name === 'fetch_url') throw new Error('fetch_url is off in sandbox mode unless allowPrivateNetwork is enabled: download from inside the sandbox with execute_command (curl, wget)');
   if (READ_ONLY && (tool.write || tool.shell)) throw new Error('Server is read-only');
   if (DISABLE_SHELL && tool.shell) throw new Error('Shell is off (the default). If you need to run tests or a build, ask the user to turn on Shell in the rebound-mcp dashboard.');
   const sessionId = (ctx && ctx.sessionId) || '';
@@ -2051,7 +2243,7 @@ function dashboardData(sessionFilter = '') {
   const activeFiltered = [...activeCalls.values()].filter(c => !sessionFilter || c.sessionId === sessionFilter);
   return {
     status: 'online',
-    version: '3.2.0',
+    version: '3.9.1',
     port: PORT,
     sandbox: !!SANDBOX,
     project: projectRoot,
@@ -2059,6 +2251,7 @@ function dashboardData(sessionFilter = '') {
     readOnly: READ_ONLY,
     disableShell: DISABLE_SHELL,
     skipJail: SKIP_JAIL,
+    allowPrivateNetwork: ALLOW_PRIVATE_NET,
     trustMode: getTrustMode(),
     toolsHash: toolsListHash(toolList()),
     toolsCount: TOOLS.length,
@@ -3295,9 +3488,9 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { success: false, status: result.status, error: result.error || null });
     }
     if (req.method === 'POST' && url.pathname === '/api/set-tunnel') {
-      const { mode } = JSON.parse(await readBody(req) || '{}');
+      const { mode, scope } = JSON.parse(await readBody(req) || '{}');
       try {
-        await setTunnel(mode);
+        await setTunnel(mode, scope);
         return sendJson(res, 200, { success: !tunnelError, tunnelMode, publicUrl: publicUrl || null, error: tunnelError || null });
       } catch (err) {
         return sendJson(res, 200, { success: false, tunnelMode, error: err.message });
@@ -3311,15 +3504,24 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { success: true, publicUrl });
     }
     if (req.method === 'GET' && url.pathname === '/api/settings') {
-      return sendJson(res, 200, { readOnly: READ_ONLY, disableShell: DISABLE_SHELL, skipJail: SKIP_JAIL });
+      return sendJson(res, 200, { readOnly: READ_ONLY, disableShell: DISABLE_SHELL, skipJail: SKIP_JAIL, allowPrivateNetwork: ALLOW_PRIVATE_NET, budgetAppelMs: BUDGET_MS });
     }
     if (req.method === 'POST' && url.pathname === '/api/settings') {
       const body = JSON.parse(await readBody(req) || '{}');
-      if (typeof body.readOnly === 'boolean') READ_ONLY = body.readOnly;
-      if (typeof body.disableShell === 'boolean') DISABLE_SHELL = body.disableShell;
-      if (typeof body.skipJail === 'boolean') SKIP_JAIL = body.skipJail;   // never persisted: leaving the folder jail applies to this session only
-      saveConfig({ readOnly: READ_ONLY, ...(SANDBOX ? {} : { disableShell: DISABLE_SHELL }) });
-      return sendJson(res, 200, { success: true, readOnly: READ_ONLY, disableShell: DISABLE_SHELL, skipJail: SKIP_JAIL });
+      const toPersist = {};
+      if (typeof body.readOnly === 'boolean') { READ_ONLY = body.readOnly; toPersist.readOnly = READ_ONLY; }
+      if (typeof body.disableShell === 'boolean') { DISABLE_SHELL = body.disableShell; if (!SANDBOX) toPersist.disableShell = DISABLE_SHELL; }
+      if (typeof body.skipJail === 'boolean') { SKIP_JAIL = body.skipJail; if (!SANDBOX) toPersist.skipJail = SKIP_JAIL; }
+      if (typeof body.allowPrivateNetwork === 'boolean') { ALLOW_PRIVATE_NET = body.allowPrivateNetwork; toPersist.allowPrivateNetwork = ALLOW_PRIVATE_NET; }
+      if (typeof body.budgetAppelMs === 'number' && Number.isFinite(body.budgetAppelMs)) {
+        BUDGET_MS = Math.min(60000, Math.max(3000, Math.round(body.budgetAppelMs)));
+        toPersist.budgetAppelMs = BUDGET_MS;
+      }
+      if (body.persist !== false && Object.keys(toPersist).length) {
+        if (body.scope === 'global') saveConfig(toPersist);
+        else updateProjectOverrides(projectRoot, m => Object.assign(m, toPersist));
+      }
+      return sendJson(res, 200, { success: true, readOnly: READ_ONLY, disableShell: DISABLE_SHELL, skipJail: SKIP_JAIL, allowPrivateNetwork: ALLOW_PRIVATE_NET, budgetAppelMs: BUDGET_MS });
     }
     if (req.method === 'POST' && url.pathname === '/api/undo') {
       const { id } = JSON.parse(await readBody(req) || '{}');
@@ -3494,9 +3696,13 @@ const MIME_APERCU = { '.html': 'text/html; charset=utf-8', '.htm': 'text/html; c
   '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
   '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.wasm': 'application/wasm', '.txt': 'text/plain; charset=utf-8', '.mp4': 'video/mp4', '.mp3': 'audio/mpeg' };
 function cheminApercu(rel) {
+  const rules = loadRules();
   let abs = jailIn(projectRoot, rel || '.');
-  if (estSecret(relOf(abs)) || relOf(abs).split('/').some(s => s.toLowerCase() === '.git')) throw new Error('denied');
-  if (fs.statSync(abs).isDirectory()) abs = path.join(abs, 'index.html');
+  if (estSecret(relOf(abs)) || isPathBlockedByRules(rules, abs) || relOf(abs).split('/').some(s => s.toLowerCase() === '.git')) throw new Error('denied');
+  if (fs.statSync(abs).isDirectory()) {
+    abs = path.join(abs, 'index.html');
+    if (estSecret(relOf(abs)) || isPathBlockedByRules(rules, abs)) throw new Error('denied');
+  }
   return abs;
 }
 const apercuServer = http.createServer((req, res) => {

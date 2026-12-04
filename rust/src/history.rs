@@ -236,19 +236,21 @@ pub fn undo_change(
         }
     }
 
-    let new_id = record_change(
-        project_root,
-        "undo_change",
-        &format!("undo #{} ({})", c.id, c.summary),
-        new_steps,
-        "",
-    )?;
-
-    let mut after = load_changes(project_root)?;
-    if let Some(orig) = after.iter_mut().find(|x| x.id == c.id) {
+    let mut list = load_changes(project_root)?;
+    let new_id = list.last().map(|x| x.id + 1).unwrap_or(1);
+    if let Some(orig) = list.iter_mut().find(|x| x.id == c.id) {
         orig.undone = true;
     }
-    save_changes(project_root, &mut after)?;
+    list.push(ChangeRecord {
+        id: new_id,
+        ts: Utc::now().to_rfc3339(),
+        tool: "undo_change".to_string(),
+        summary: format!("undo #{} ({})", c.id, c.summary),
+        steps: new_steps,
+        undone: false,
+        session_id: String::new(),
+    });
+    save_changes(project_root, &mut list)?;
 
     let msg = format!(
         "Change #{} undone ({}); this undo is change #{new_id}, itself undoable.",

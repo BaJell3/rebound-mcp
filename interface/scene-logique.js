@@ -101,8 +101,8 @@
     const type = choix.find(m => supporte(m)) || 'video/webm';
     const pixels = Math.max(1, (largeur || 1920) * (hauteur || 1080));
     const debit = ffmpeg
-      ? Math.min(6e6, Math.max(2.5e6, Math.round(pixels * 2.5)))
-      : Math.min(3.5e6, Math.max(1.5e6, Math.round(pixels * 1.4)));
+      ? Math.min(4e6, Math.max(2.5e6, Math.round(pixels * 1.6)))
+      : Math.min(2.2e6, Math.max(1e6, Math.round(pixels * 0.9)));
     return { type, ext: type.startsWith('video/mp4') ? 'mp4' : 'webm', debit };
   }
 

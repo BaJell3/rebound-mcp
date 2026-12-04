@@ -55,9 +55,17 @@ Run `easy-mcp ui` (or launch with no arguments) to open the **rebound-mcp** Stud
 
 ## Quick start
 
-Needs Node.js 18+ (or the compiled Rust binary).
+### Option 1 — Prebuilt native desktop app (recommended on Windows)
 
-Clone this repository (or download it as a ZIP), then:
+Download **`rebound-mcp-windows-x64.exe`** (and `SHA256SUMS.txt`) from the [latest GitHub Release](https://github.com/aznan-triks/rebound-mcp/releases/latest) and run it directly: it opens the full **rebound-mcp** Studio UI (Projects, Studio, Session, Settings, per-project overrides, LSP & external MCP hub, sandbox controller) with no Node.js or Rust install required.
+
+> Note: do **not** run `npx easy-mcp` — that npm package belongs to the upstream `mrkaylabs/easy-mcp` project (older UI and without rebound-mcp hardening).
+
+### Option 2 — Build from source or use the Node.js fallback
+
+Needs Node.js 18+ (or Rust to build the native Studio binary via `cd rust && cargo build --release`).
+
+Clone this repository (or download it as a ZIP), then run the Node.js headless/fallback server:
 
 ```
 node easy-mcp.js /path/to/your/project

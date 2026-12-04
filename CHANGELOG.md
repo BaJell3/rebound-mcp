@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.10.0] - 2026-12-04
+
+### Added
+
+**Plain words**:
+- Full end-to-end per-project settings: every project can override security toggles, rules, external MCP servers, LSP servers, host tasks, tunnel mode, call budget, worktree isolation, and Linux sandbox parameters while inheriting global defaults for everything else.
+- Added a dedicated **LSP servers (`code_intel`)** section in Settings (global & per-project) with PATH auto-detection, one-click customization, live test, and toggle/revert controls.
+- Added persistent semantic code intelligence (`code_intel` LSP tool: diagnostics, definitions, references, hover, symbols) with automatic `didChange` updates and `PATH` auto-detection.
+- Added per-session Git worktree isolation (`--worktree-isolation` / `worktreeParSeance` / `/api/worktrees`) so parallel AI sessions edit the same repo without stepping on each other.
+- Added a lightweight **WSL2 + bubblewrap (`wsl-bwrap`)** Linux sandbox engine that runs without Docker Desktop (`sandbox check-wsl` / `setup-wsl`, `--sandbox-wsl`).
+- Added optional local network (`allowPrivateNetwork`), secret file (`allowSecretFiles`), host Git (`allowUnsafeHostGit`), persistent `skipJail` unlocks, and an **Unrestricted** preset.
+
+**Technical**:
+- Extended `rust/src/config.rs`, `rust/src/server.rs`, `rust/src/tunnel.rs`, `rust/src/sandbox.rs`, `rust/src/tools.rs`, `rust/src/mcp.rs`, `rust/src/ui.rs`, `interface/`, and `server.js` so `POST /api/settings`, `POST /api/set-tunnel`, `POST /api/access-requests/decide` (`approved_always`), `POST /api/set-project`, Funnel `portFunnel`, sandbox overrides (`projects.<path>.sandbox`), live `budgetAppelMs`/`worktreeIsolation` sync, non-permanent `/api/mcp` override badges, and Node `server.js` parity all resolve and persist per-project cleanly.
+- Added `rust/src/lsp.rs` (`LspHub`, `code_intel`, UI CRUD/test actions `importer-lsp`/`enregistrer-lsp`/`basculer-lsp`/`supprimer-lsp`/`tester-lsp`), `rust/src/worktree.rs` (`WorktreeManager`), and `wsl-bwrap` execution/probes across `rust/src/jobs.rs`, `rust/src/sandbox.rs`, and `bac-a-sable/` (`installer-wsl.ps1`, `boite.ps1`, `allumer.ps1`, `eteindre.ps1`).
+- Added version-parity verification across `package.json`, `rust/Cargo.toml`, and `publish.json` in `test-couches.js`, plus expanded unit and E2E coverage in `rust/src/`, `test-rust.js`, and `test-durci.js`.
+
 ## [3.9.1] - 2026-12-03
 
 ### Added

@@ -1,4 +1,4 @@
-﻿# Starts the sandbox: pull Drive sync, Docker, guard + work container, isolation check, Easy MCP, Funnel.
+# Starts the sandbox: pull Drive sync, Docker or WSL2+bubblewrap, isolation check, Easy MCP, Funnel.
 # -Dossier: shared folder for this run (default: dossierTravail in config.json). Drive sync only applies
 # to the configured working folder (mirror deletes files: never run on an arbitrary project folder).
 param([switch]$SansPause, [string]$Dossier)
@@ -19,19 +19,41 @@ try {
   # Failure prints in red without blocking startup: the box still works, only those tools will be missing.
   try { & (Join-Path $Racine 'outils-projet.ps1') -Dossier $Cfg.dossierTravail -Cible $Cfg.outils }
   catch { Write-Host "  Project tools not prepared: $($_.Exception.Message)" -ForegroundColor Red }
-  Write-Etape '2/5 Docker'
-  Start-MoteurDocker
-  Write-Etape '3/5 Sandbox and network guard'
-  Start-Conteneurs
-  Write-Etape '4/5 Isolation proof'
-  Test-Isolement
+  $wslMode = Test-MoteurWsl
+  if ($wslMode) {
+    Write-Etape "2/5 WSL2 + bubblewrap ($($Cfg.wslDistro))"
+    Test-WslPret
+    Write-Etape '3/5 Workspace & tools check'
+    New-Item -ItemType Directory -Force $Cfg.dossierTravail, (Join-Path $Cfg.outils 'bin') | Out-Null
+    Write-Host "  Lightweight WSL2+bwrap mode (no Docker Desktop, network=$(Get-WslReseauEffectif))."
+    Write-Etape '4/5 Isolation proof (bubblewrap)'
+    Test-IsolementWsl
+  } else {
+    Write-Etape '2/5 Docker'
+    Start-MoteurDocker
+    Write-Etape '3/5 Sandbox and network guard'
+    Start-Conteneurs
+    Write-Etape '4/5 Isolation proof'
+    Test-Isolement
+  }
   Write-Etape '5/5 rebound-mcp + Funnel'
   if (-not (Test-Path $Tailscale)) { Stop-AvecErreur 'Tailscale not found.' }
   $env:Path = "$(Split-Path $Tailscale);$env:Path"
-  $env:EASY_MCP_SANDBOX = $Cfg.conteneurTravail
+  if ($wslMode) {
+    $env:EASY_MCP_SANDBOX_ENGINE = 'wsl-bwrap'
+    $env:EASY_MCP_SANDBOX = $Cfg.wslDistro
+    $env:EASY_MCP_SANDBOX_WSL_NET = (Get-WslReseauEffectif)
+    $env:EASY_MCP_SANDBOX_TOOLS_DIR = $Cfg.outils
+  } else {
+    $env:EASY_MCP_SANDBOX_ENGINE = 'docker'
+    $env:EASY_MCP_SANDBOX = $Cfg.conteneurTravail
+    Remove-Item Env:EASY_MCP_SANDBOX_WSL_NET, Env:EASY_MCP_SANDBOX_TOOLS_DIR -ErrorAction SilentlyContinue
+  }
+  if ($Cfg.autoriserReseauLocal -eq $true) { $env:EASY_MCP_ALLOW_PRIVATE_NET = '1' } else { Remove-Item Env:EASY_MCP_ALLOW_PRIVATE_NET -ErrorAction SilentlyContinue }
+  if ($Cfg.worktreeParSeance -eq $true) { $env:EASY_MCP_WORKTREE_ISOLATION = '1' } else { Remove-Item Env:EASY_MCP_WORKTREE_ISOLATION -ErrorAction SilentlyContinue }
   $node = (Get-Command node -ErrorAction Stop).Source
   $p = Start-Process $node -ArgumentList @((Join-Path (Split-Path $Racine) 'easy-mcp.js'), "`"$($Cfg.dossierTravail)`"", '--port', $Cfg.port, '--funnel', '--enable-shell', '--no-open') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $env:TEMP 'easy-mcp-bac.log') -RedirectStandardError (Join-Path $env:TEMP 'easy-mcp-bac.err')
-  Set-Etat @{ easyMcpPid = $p.Id; allumeLe = (Get-Date).ToString('s'); dossier = $Cfg.dossierTravail; synchro = $synchro }
+  Set-Etat @{ easyMcpPid = $p.Id; allumeLe = (Get-Date).ToString('s'); dossier = $Cfg.dossierTravail; synchro = $synchro; moteur = if ($wslMode) { 'wsl-bwrap' } else { 'docker' }; wslDistro = if ($wslMode) { $Cfg.wslDistro } else { '' } }
   $lien = $null
   for ($i = 0; $i -lt 30 -and -not $lien; $i++) {
     Start-Sleep 1

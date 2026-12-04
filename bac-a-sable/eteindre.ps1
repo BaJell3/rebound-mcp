@@ -21,24 +21,37 @@ $pids = @()
 if ($e -and $e.easyMcpPid) { $pids += $e.easyMcpPid }
 $pids += (Get-NetTCPConnection -LocalPort $Cfg.port -State Listen -ErrorAction SilentlyContinue).OwningProcess
 foreach ($id in ($pids | Select-Object -Unique)) { if ($id) { & taskkill /PID $id /T /F 2>&1 | Out-Null } }
-Write-Etape '3/5 Sandbox and guard'
-if ($Docker) { & $Docker info *> $null; if ($LASTEXITCODE -eq 0) { Remove-Conteneurs } }
+$runningWsl = if ($e -and $e.PSObject.Properties['moteur'] -and $e.moteur) { ([string]$e.moteur).ToLowerInvariant() -eq 'wsl-bwrap' } else { Test-MoteurWsl }
+$targetWsl = if ($e -and $e.PSObject.Properties['wslDistro'] -and $e.wslDistro) { [string]$e.wslDistro } else { [string]$Cfg.wslDistro }
+if ($runningWsl) {
+  Write-Etape "3/5 Terminate WSL2 sandbox distro ($targetWsl)"
+  & $WslExe --terminate $targetWsl 2>&1 | Out-Null
+  $GarderDocker = $true
+} else {
+  Write-Etape '3/5 Sandbox and guard'
+  if ($Docker) { & $Docker info *> $null; if ($LASTEXITCODE -eq 0) { Remove-Conteneurs } }
+}
 Write-Etape '4/5 Sync to Drive'
 if ($e -and $e.PSObject.Properties['synchro'] -and -not $e.synchro) { Write-Host "  Skipping sync: shared folder ($($e.dossier)) is not the configured working folder." }
 else { try { Sync-Drive 'push' } catch { Write-Host '  (sync skipped: see message above; your files remain in the working folder)' -ForegroundColor Yellow } }
-Write-Etape '5/5 Docker Desktop and WSL'
-# Keep Docker Desktop running if other containers (not sandbox containers, already removed) are running.
-if (-not $GarderDocker -and (Test-Path $Docker)) {
-  & $Docker info *> $null
-  if ($LASTEXITCODE -eq 0) {
-    $autres = @(& $Docker ps --format '{{.Names}}' 2>$null | Where-Object { $_ -and $_ -notin $Cfg.conteneurTravail, $Cfg.conteneurGarde })
-    if ($autres.Count) { $GarderDocker = $true; Write-Host "  Keeping Docker Desktop running: other containers are active ($($autres -join ', '))." -ForegroundColor Yellow }
+if ($runningWsl) {
+  Write-Etape '5/5 WSL2 cleanup (Docker untouched)'
+  Write-Host "  WSL2 distro '$targetWsl' terminated without touching Docker Desktop."
+} else {
+  Write-Etape '5/5 Docker Desktop and WSL'
+  # Keep Docker Desktop running if other containers (not sandbox containers, already removed) are running.
+  if (-not $GarderDocker -and (Test-Path $Docker)) {
+    & $Docker info *> $null
+    if ($LASTEXITCODE -eq 0) {
+      $autres = @(& $Docker ps --format '{{.Names}}' 2>$null | Where-Object { $_ -and $_ -notin $Cfg.conteneurTravail, $Cfg.conteneurGarde })
+      if ($autres.Count) { $GarderDocker = $true; Write-Host "  Keeping Docker Desktop running: other containers are active ($($autres -join ', '))." -ForegroundColor Yellow }
+    }
   }
-}
-if (-not $GarderDocker) {
-  Get-Process 'Docker Desktop', 'com.docker.backend', 'com.docker.build', 'docker-sandbox' -ErrorAction SilentlyContinue | Stop-Process -Force
-  Start-Sleep 2
-  & wsl.exe --shutdown 2>&1 | Out-Null
+  if (-not $GarderDocker) {
+    Get-Process 'Docker Desktop', 'com.docker.backend', 'com.docker.build', 'docker-sandbox' -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep 2
+    & wsl.exe --shutdown 2>&1 | Out-Null
+  }
 }
 Remove-Item $EtatFichier -ErrorAction SilentlyContinue
 

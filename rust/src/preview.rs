@@ -8,7 +8,8 @@ use axum::routing::get;
 use axum::Router;
 use tokio::net::TcpListener;
 
-use crate::security::{is_secret_rel_path, jail_in, realpath_or_ancestor, rel_of};
+use crate::config::current_rules_for_project;
+use crate::security::{is_path_blocked_by_rules, is_secret_rel_path, jail_in, realpath_or_ancestor, rel_of};
 
 #[derive(Clone)]
 struct PreviewState {
@@ -65,8 +66,10 @@ async fn handle_preview(
         return StatusCode::NOT_FOUND.into_response();
     };
     let empty_map = std::collections::HashMap::new();
+    let rules = current_rules_for_project(&root);
     let rel_str = rel_of(&root, &empty_map, &abs);
-    if is_secret_rel_path(&rel_str)
+    if (!rules.allow_secret_files && is_secret_rel_path(&rel_str))
+        || is_path_blocked_by_rules(&rules, &rel_str, &abs)
         || rel_str
             .split('/')
             .any(|seg| seg.eq_ignore_ascii_case(".git"))
@@ -76,6 +79,12 @@ async fn handle_preview(
     if abs.is_dir() {
         abs = abs.join("index.html");
         if !realpath_or_ancestor(&abs).starts_with(realpath_or_ancestor(&root)) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let idx_rel = rel_of(&root, &empty_map, &abs);
+        if (!rules.allow_secret_files && is_secret_rel_path(&idx_rel))
+            || is_path_blocked_by_rules(&rules, &idx_rel, &abs)
+        {
             return StatusCode::NOT_FOUND.into_response();
         }
     }

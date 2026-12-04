@@ -1,7 +1,9 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use regex::Regex;
@@ -9,6 +11,125 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::config::easy_mcp_home;
+
+const FUNNEL_LOCK_STALE_SECS: u64 = 20;
+const FUNNEL_LOCK_WAIT_MS: u64 = 15_000;
+
+fn tailscale_cmd_async() -> Command {
+    let mut cmd = Command::new(tailscale_bin());
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+fn tailscale_cmd_sync() -> std::process::Command {
+    let mut cmd = std::process::Command::new(tailscale_bin());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+/// Cross-process lock file serializing `tailscale funnel` mutations so concurrent
+/// `rebound-mcp serve` startups never clobber each other's serve config.
+struct FunnelLock {
+    path: PathBuf,
+    acquired: bool,
+}
+
+impl FunnelLock {
+    fn try_create(path: &Path) -> Option<Self> {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        match fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "pid={}", std::process::id());
+                Some(Self {
+                    path: path.to_path_buf(),
+                    acquired: true,
+                })
+            }
+            Err(_) => {
+                if let Ok(meta) = fs::metadata(path) {
+                    if let Ok(modified) = meta.modified() {
+                        if SystemTime::now()
+                            .duration_since(modified)
+                            .unwrap_or_default()
+                            > Duration::from_secs(FUNNEL_LOCK_STALE_SECS)
+                        {
+                            let _ = fs::remove_file(path);
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn acquire_sync_at(path: PathBuf, max_wait: Duration) -> Self {
+        let start = Instant::now();
+        loop {
+            if let Some(lock) = Self::try_create(&path) {
+                return lock;
+            }
+            if start.elapsed() >= max_wait {
+                return Self {
+                    path,
+                    acquired: false,
+                };
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    async fn acquire_async_at(path: PathBuf, max_wait: Duration) -> Self {
+        let start = Instant::now();
+        loop {
+            if let Some(lock) = Self::try_create(&path) {
+                return lock;
+            }
+            if start.elapsed() >= max_wait {
+                return Self {
+                    path,
+                    acquired: false,
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    fn acquire_sync() -> Self {
+        Self::acquire_sync_at(
+            easy_mcp_home().join("funnel.lock"),
+            Duration::from_millis(FUNNEL_LOCK_WAIT_MS),
+        )
+    }
+
+    async fn acquire_async() -> Self {
+        Self::acquire_async_at(
+            easy_mcp_home().join("funnel.lock"),
+            Duration::from_millis(FUNNEL_LOCK_WAIT_MS),
+        )
+        .await
+    }
+}
+
+impl Drop for FunnelLock {
+    fn drop(&mut self) {
+        if self.acquired {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct TunnelState {
@@ -141,9 +262,10 @@ pub fn stop_tunnel(state: &Arc<Mutex<TunnelState>>) {
         (g.funnel_port.take(), g.funnel_path.take())
     };
     if let (Some(fp), Some(path)) = (funnel_port, funnel_path) {
+        let _lock = FunnelLock::acquire_sync();
         let https_flag = format!("--https={fp}");
         let path_flag = format!("--set-path={path}");
-        let _ = std::process::Command::new(tailscale_bin())
+        let _ = tailscale_cmd_sync()
             .args(["funnel", &https_flag, &path_flag, "off"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -157,8 +279,9 @@ pub fn remove_funnel_path(slug: &str) {
     if clean.is_empty() {
         return;
     }
+    let _lock = FunnelLock::acquire_sync();
     let path_flag = format!("--set-path=/{clean}");
-    let _ = std::process::Command::new(tailscale_bin())
+    let _ = tailscale_cmd_sync()
         .args(["funnel", "--https=443", &path_flag, "off"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -207,7 +330,8 @@ pub fn funnel_route_active(status_text: &str, local_port: u16, slug: Option<&str
 
 /// Stop only the Funnel route(s) targeting `local_port` so other instances and permanent path-slugs stay live.
 pub async fn stop_funnel_for_local_port(local_port: u16) {
-    let status_out = Command::new(tailscale_bin())
+    let _lock = FunnelLock::acquire_async().await;
+    let status_out = tailscale_cmd_async()
         .args(["funnel", "status"])
         .output()
         .await
@@ -229,7 +353,7 @@ pub async fn stop_funnel_for_local_port(local_port: u16) {
             args.push(format!("--set-path={mount}"));
         }
         args.push("off".to_string());
-        let _ = Command::new(tailscale_bin())
+        let _ = tailscale_cmd_async()
             .args(&args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -238,26 +362,51 @@ pub async fn stop_funnel_for_local_port(local_port: u16) {
     }
 }
 
+async fn query_funnel_status_text() -> String {
+    tailscale_cmd_async()
+        .args(["funnel", "status"])
+        .output()
+        .await
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
 /// Ensure a path-mounted Funnel route exists for `(local_port, slug)` without disturbing other routes.
+/// Serialized via `FunnelLock` and verified immediately with one automatic retry.
 pub async fn ensure_funnel_path(local_port: u16, slug: &str) -> bool {
     let clean = slug.trim().trim_matches('/');
     if clean.is_empty() {
         return false;
     }
+    let _lock = FunnelLock::acquire_async().await;
     let https_flag = "--https=443";
     let path_flag = format!("--set-path=/{clean}");
-    Command::new(tailscale_bin())
-        .args(["funnel", "--bg", https_flag, &path_flag, &local_port.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let port_str = local_port.to_string();
+    for attempt in 0..2 {
+        let ok = tailscale_cmd_async()
+            .args(["funnel", "--bg", https_flag, &path_flag, &port_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            let status_out = query_funnel_status_text().await;
+            if funnel_route_active(&status_out, local_port, Some(clean)) {
+                return true;
+            }
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    false
 }
 
 pub async fn tailscale_dns_name() -> Option<String> {
-    Command::new(tailscale_bin())
+    tailscale_cmd_async()
         .args(["status", "--json"])
         .output()
         .await
@@ -321,6 +470,7 @@ pub async fn start_tunnel(
     port: u16,
     token: String,
     path_slug: Option<String>,
+    project_root: Option<&std::path::Path>,
 ) -> Result<()> {
     let clean_slug = path_slug
         .map(|s| s.trim().trim_matches('/').to_string())
@@ -337,11 +487,15 @@ pub async fn start_tunnel(
     }
 
     if mode == "funnel" {
+        let _lock = FunnelLock::acquire_async().await;
         let preferred_port = std::env::var("EASY_MCP_FUNNEL_PORT")
             .ok()
             .or_else(|| {
-                crate::config::load_config()
-                    .get("portFunnel")
+                let cfg = match project_root {
+                    Some(p) => crate::config::effective_config_for_project(p),
+                    None => crate::config::load_config(),
+                };
+                cfg.get("portFunnel")
                     .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())))
             })
             .and_then(|s| s.trim().parse::<u16>().ok())
@@ -353,13 +507,7 @@ pub async fn start_tunnel(
         } else if let Some(p) = preferred_port {
             p
         } else {
-            let status_out = Command::new(tailscale_bin())
-                .args(["funnel", "status"])
-                .output()
-                .await
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                .unwrap_or_default();
+            let status_out = query_funnel_status_text().await;
             match pick_funnel_port(&status_out, port) {
                 Ok(p) => p,
                 Err(e) => {
@@ -375,18 +523,37 @@ pub async fn start_tunnel(
         }
         args.push(port.to_string());
 
-        let out = Command::new(tailscale_bin()).args(&args).output().await;
-
-        let funnel_problem = match out {
-            Ok(o) if o.status.success() => String::new(),
-            Ok(o) => format!(
-                "tailscale funnel failed (exit {:?}): {}{}",
-                o.status.code(),
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            ),
-            Err(e) => format!("tailscale not found in PATH: {e}"),
-        };
+        let mut funnel_problem = String::new();
+        for attempt in 0..2 {
+            let out = tailscale_cmd_async().args(&args).output().await;
+            funnel_problem = match out {
+                Ok(o) if o.status.success() => String::new(),
+                Ok(o) => format!(
+                    "tailscale funnel failed (exit {:?}): {}{}",
+                    o.status.code(),
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                ),
+                Err(e) => format!("tailscale not found in PATH: {e}"),
+            };
+            if funnel_problem.is_empty() {
+                if let Some(ref slug) = clean_slug {
+                    let status_out = query_funnel_status_text().await;
+                    if funnel_route_active(&status_out, port, Some(slug)) {
+                        break;
+                    }
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+        drop(_lock);
 
         let dns = tailscale_dns_name().await.unwrap_or_default();
 
@@ -501,5 +668,30 @@ mod tests {
         assert!(!funnel_route_active(sample, 9495, None));
         assert!(funnel_route_active(sample, 9501, Some("ipad2-deck")));
         assert!(!funnel_route_active(sample, 9501, Some("other")));
+    }
+
+    #[test]
+    fn funnel_lock_serializes_and_cleans_up_on_drop() {
+        let dir = std::env::temp_dir().join(format!("easy-mcp-lock-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let lock_path = dir.join("funnel.lock");
+        let _ = fs::remove_file(&lock_path);
+
+        let first = FunnelLock::acquire_sync_at(lock_path.clone(), Duration::from_millis(200));
+        assert!(first.acquired);
+        assert!(lock_path.is_file());
+
+        // While held, a short-timeout second attempt does not steal the lock
+        let second = FunnelLock::acquire_sync_at(lock_path.clone(), Duration::from_millis(100));
+        assert!(!second.acquired);
+
+        drop(first);
+        assert!(!lock_path.exists());
+
+        // Once released, a new acquisition succeeds cleanly
+        let third = FunnelLock::acquire_sync_at(lock_path.clone(), Duration::from_millis(200));
+        assert!(third.acquired);
+        drop(third);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

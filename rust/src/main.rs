@@ -2,6 +2,7 @@ mod config;
 mod harness;
 mod history;
 mod jobs;
+mod lsp;
 mod mcp;
 mod mcp_hub;
 mod native_ui;
@@ -18,6 +19,7 @@ mod tools;
 mod tunnel;
 mod ui;
 mod updater;
+mod worktree;
 
 use std::path::PathBuf;
 
@@ -67,6 +69,17 @@ enum Commands {
         enable_shell: bool,
         #[arg(long)]
         dangerously_skip_jail: bool,
+        #[arg(long)]
+        allow_private_net: bool,
+        /// Isolate each MCP session in its own Git worktree under .rebound-worktrees/
+        #[arg(long)]
+        worktree_isolation: bool,
+        /// Run shell commands inside a lightweight WSL2 + bubblewrap sandbox distro (no Docker Desktop)
+        #[arg(long)]
+        sandbox_wsl: Option<String>,
+        /// Network mode for --sandbox-wsl (none = --unshare-net [default], shared = WSL network)
+        #[arg(long)]
+        sandbox_wsl_net: Option<String>,
         /// Tool annotation trust mode (standard | undoable | full)
         #[arg(long)]
         trust_mode: Option<String>,
@@ -82,7 +95,7 @@ enum Commands {
     },
     /// Run the background sandbox idle supervisor
     Supervisor,
-    /// Manage the isolated Docker sandbox
+    /// Manage the isolated sandbox (Docker or WSL2 + bubblewrap)
     Sandbox {
         #[command(subcommand)]
         action: SandboxAction,
@@ -91,18 +104,30 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum SandboxAction {
-    /// Start the Docker sandbox and MCP server
+    /// Start the sandbox (Docker or WSL2+bwrap per bac-a-sable/config.json) and MCP server
     Start {
         #[arg(long)]
         folder: Option<String>,
     },
-    /// Stop the Docker sandbox and MCP server
+    /// Stop the sandbox and MCP server
     Stop {
         #[arg(long)]
         keep_docker: bool,
     },
     /// Rotate the persistent MCP token
     RotateKey,
+    /// Check WSL2 + bubblewrap prerequisites (distro, WSL 2, interop disabled, bwrap)
+    CheckWsl {
+        #[arg(long)]
+        distro: Option<String>,
+    },
+    /// Install/harden a WSL2 distro with bubblewrap and [interop] enabled=false
+    SetupWsl {
+        #[arg(long)]
+        distro: Option<String>,
+        #[arg(long)]
+        base: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -165,6 +190,25 @@ fn main() -> Result<()> {
                     println!("New MCP token generated ({} chars).", tok.len());
                     Ok(())
                 }
+                SandboxAction::CheckWsl { distro } => {
+                    let target = distro
+                        .or_else(|| sandbox::load_sandbox_config().ok().map(|c| c.wsl_distro))
+                        .unwrap_or_else(|| "rebound-sandbox".to_string());
+                    let report = sandbox::check_wsl_sandbox(&target).await?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    if !report.ready {
+                        std::process::exit(1);
+                    }
+                    Ok(())
+                }
+                SandboxAction::SetupWsl { distro, base } => {
+                    let target = distro
+                        .or_else(|| sandbox::load_sandbox_config().ok().map(|c| c.wsl_distro))
+                        .unwrap_or_else(|| "rebound-sandbox".to_string());
+                    let report = sandbox::setup_wsl_sandbox(&target, base.as_deref()).await?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    Ok(())
+                }
             },
             Some(Commands::Serve {
                 project,
@@ -179,6 +223,10 @@ fn main() -> Result<()> {
                 read_only,
                 enable_shell,
                 dangerously_skip_jail,
+                allow_private_net,
+                worktree_isolation,
+                sandbox_wsl,
+                sandbox_wsl_net,
                 trust_mode,
             }) => {
                 let tunnel_mode = if no_tunnel {
@@ -200,6 +248,10 @@ fn main() -> Result<()> {
                     read_only,
                     enable_shell,
                     skip_jail: dangerously_skip_jail,
+                    allow_private_network: allow_private_net,
+                    worktree_isolation,
+                    sandbox_wsl,
+                    sandbox_wsl_net,
                     trust_mode,
                 })
                 .await

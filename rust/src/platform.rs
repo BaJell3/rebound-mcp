@@ -433,9 +433,20 @@ pub fn pick_path_native(kind: &str, start_dir: &str, title: &str) -> String {
 pub fn detect_system_language() -> &'static str {
     for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(val) = std::env::var(var) {
-            if val.to_ascii_lowercase().starts_with("fr") {
+            let low = val.to_ascii_lowercase();
+            if low.starts_with("fr") {
                 return "fr";
             }
+            if low.starts_with("en") {
+                return "en";
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let lang_id = unsafe { win32::GetUserDefaultUILanguage() };
+        if (lang_id & 0x03ff) == 0x0c {
+            return "fr";
         }
     }
     "en"
@@ -449,6 +460,7 @@ mod win32 {
         pub fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
         pub fn GetStdHandle(which: u32) -> isize;
         pub fn SetHandleInformation(handle: isize, mask: u32, flags: u32) -> i32;
+        pub fn GetUserDefaultUILanguage() -> u16;
     }
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -643,8 +655,10 @@ pub fn kill_process_tree(pid: u32) {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         let _ = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(0x0800_0000)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();

@@ -1,5 +1,5 @@
 // End-to-end integration & multi-agent stress test for the Rust `easy-mcp` binary.
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -177,8 +177,8 @@ async function call(name, args, sessionId = '') {
   const keys = Array.isArray(cfgResp.champs) ? cfgResp.champs.map(c => c.k) : [];
   const lectureField = (cfgResp.champs || []).find(c => c.k === 'easy:lecture');
   ok(
-    'UI /api/config returns all 40 settings fields (incl. trustMode, ui.trayIcon, full rules + autoDiscoverMcp + mcpConfigFiles + postToolHook, advanced & dynamic easy:lecture) & themes',
-    keys.length === 40 &&
+    'UI /api/config returns all 49 settings fields (incl. allowPrivateNetwork, skipJail, allowSecretFiles, allowUnsafeHostGit, sandbox moteur/wslDistro/wslReseau, autoriserReseauLocal & worktreeParSeance) & themes',
+    keys.length === 49 &&
       lectureField &&
       lectureField.type === 'dossiers-map' &&
       keys.includes('easy:portFunnel') &&
@@ -189,8 +189,12 @@ async function call(name, args, sessionId = '') {
       keys.includes('easy:readOnly') &&
       keys.includes('easy:trustMode') &&
       keys.includes('easy:allowOauth') &&
+      keys.includes('easy:allowPrivateNetwork') &&
+      keys.includes('easy:skipJail') &&
       keys.includes('easy:rules.autoDiscoverSkills') &&
       keys.includes('easy:rules.blockUnsafeGit') &&
+      keys.includes('easy:rules.allowSecretFiles') &&
+      keys.includes('easy:rules.allowUnsafeHostGit') &&
       keys.includes('easy:rules.skillDirs') &&
       keys.includes('easy:rules.autoDiscoverMcp') &&
       keys.includes('easy:rules.mcpConfigFiles') &&
@@ -203,6 +207,9 @@ async function call(name, args, sessionId = '') {
       keys.includes('easy:rules.instructionsFile') &&
       keys.includes('easy:rules.extraInstructions') &&
       keys.includes('bac:superviseur.demarrageWindows') &&
+      keys.includes('bac:moteur') &&
+      keys.includes('bac:wslDistro') &&
+      keys.includes('bac:wslReseau') &&
       keys.includes('bac:outils') &&
       keys.includes('bac:drive.distant') &&
       keys.includes('bac:drive.sauvegardes') &&
@@ -210,6 +217,8 @@ async function call(name, args, sessionId = '') {
       keys.includes('bac:conteneurTravail') &&
       keys.includes('bac:conteneurGarde') &&
       keys.includes('bac:volumeCaches') &&
+      keys.includes('bac:autoriserReseauLocal') &&
+      keys.includes('bac:worktreeParSeance') &&
       Array.isArray(cfgResp.themes),
     `${keys.length} fields`
   );
@@ -545,6 +554,23 @@ send({});});`
     JSON.stringify({ presetAudit, roAudit })
   );
 
+  // Unrestricted preset: enables local HTTP fetch_url + reading .env secret files + shell + skipJail
+  const localEchoSrv = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('LOCAL_LAN_OK');
+  });
+  await new Promise(r => localEchoSrv.listen(0, '127.0.0.1', r));
+  const localEchoPort = localEchoSrv.address().port;
+  const presetUnres = await uiPost('/api/reglages', { _project: proj, _preset: 'unrestricted' });
+  const fetchLocalOk = await call('fetch_url', { url: `http://127.0.0.1:${localEchoPort}/ping` }, s1);
+  const readEnvOk = await call('read_file', { path: '.env' }, s1);
+  localEchoSrv.close();
+  ok(
+    'unrestricted preset: allows local HTTP fetch_url and .env secret reads live',
+    presetUnres.ok === true && fetchLocalOk.includes('LOCAL_LAN_OK') && readEnvOk.includes('SECRET=topsecret'),
+    JSON.stringify({ presetUnres, fetchLocalOk, readEnvOk })
+  );
+
   const resetOne = await uiPost('/api/reglages', { _project: proj, _resetKey: 'easy:readOnly' });
   const cfgAfterResetOne = await uiGet(`/api/config?project=${encodeURIComponent(proj)}`);
   const roAfterReset = cfgAfterResetOne.champs.find(c => c.k === 'easy:readOnly');
@@ -554,6 +580,109 @@ send({});});`
     'project-config: _resetKey and _resetAll restore global inheritance',
     resetOne.ok === true && roAfterReset?.overridden === false && resetAll.ok === true && cfgAfterResetAll.overrideCount === 0,
     JSON.stringify({ resetOne, roAfterReset, resetAll, ov: cfgAfterResetAll.overrideCount })
+  );
+
+  // Per-project sandbox overrides, live budget/worktree sync, non-perm /api/mcp badges, LSP UI CRUD & per-project /api/settings + /api/set-project reload
+  const saveProjSbAndBudget = await uiPost('/api/reglages', {
+    _project: proj,
+    'bac:moteur': 'wsl-bwrap',
+    'bac:wslDistro': 'Debian',
+    'bac:worktreeParSeance': 'True',
+    'easy:budgetAppelMs': '25000',
+  });
+  const cfgSbProj = await uiGet(`/api/config?project=${encodeURIComponent(proj)}`);
+  const sbMoteur = cfgSbProj.champs.find(c => c.k === 'bac:moteur');
+  const sbWt = cfgSbProj.champs.find(c => c.k === 'bac:worktreeParSeance');
+  const liveSettingsAfterSync = await fetch(`${B}/api/settings`, { headers: admHdr }).then(r => r.json());
+  const mcpAfterProjSb = await uiGet('/api/mcp');
+  const instBadge = (mcpAfterProjSb.instances || []).find(i => i.port === PORT);
+  const resetSbKey = await uiPost('/api/reglages', { _project: proj, _resetKey: 'bac:worktreeParSeance' });
+  const liveAfterSbReset = await fetch(`${B}/api/settings`, { headers: admHdr }).then(r => r.json());
+  ok(
+    'project-config: per-project bac:* overrides, live budget/worktree sync, non-perm /api/mcp badges & bac:* _resetKey',
+    saveProjSbAndBudget.ok === true &&
+      sbMoteur?.overridden === true &&
+      sbMoteur?.valeur === 'wsl-bwrap' &&
+      sbWt?.overridden === true &&
+      liveSettingsAfterSync.budgetAppelMs === 25000 &&
+      liveSettingsAfterSync.worktreeIsolation === true &&
+      instBadge &&
+      instBadge.overrideCount >= 4 &&
+      Array.isArray(instBadge.overrideBadges) &&
+      instBadge.overrideBadges.includes('sandbox') &&
+      instBadge.overrideBadges.includes('worktree') &&
+      resetSbKey.ok === true &&
+      liveAfterSbReset.worktreeIsolation === false,
+    JSON.stringify({ saveProjSbAndBudget, sbMoteur, liveSettingsAfterSync, instBadge, liveAfterSbReset })
+  );
+
+  // Live /api/settings persists per-project (without polluting global) and /api/set-project reloads target project's effective settings
+  const proj2 = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-rust-proj2-'));
+  await uiPost('/api/reglages', { _project: proj, _resetAll: true });
+  await uiPost('/api/reglages', { _project: proj2, 'easy:readOnly': 'True', 'easy:budgetAppelMs': '19000' });
+  await fetch(`${B}/api/settings`, {
+    method: 'POST',
+    headers: { ...admHdr, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ allowPrivateNetwork: true }),
+  });
+  const rawCfgDisk = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+  const switchToProj2 = await fetch(`${B}/api/set-project`, {
+    method: 'POST',
+    headers: { ...admHdr, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: proj2 }),
+  }).then(r => r.json());
+  const settingsOnProj2 = await fetch(`${B}/api/settings`, { headers: admHdr }).then(r => r.json());
+  await fetch(`${B}/api/set-project`, {
+    method: 'POST',
+    headers: { ...admHdr, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: proj }),
+  });
+  const settingsBackOnProj1 = await fetch(`${B}/api/settings`, { headers: admHdr }).then(r => r.json());
+  await uiPost('/api/reglages', { _project: proj, _resetAll: true });
+  await uiPost('/api/reglages', { _project: proj2, _resetAll: true });
+  fs.rmSync(proj2, { recursive: true, force: true });
+  ok(
+    'project-config: /api/settings persists per-project (global untouched) and /api/set-project hot-reloads effective settings',
+    rawCfgDisk.allowPrivateNetwork !== true &&
+      switchToProj2.success === true &&
+      settingsOnProj2.readOnly === true &&
+      settingsOnProj2.allowPrivateNetwork === false &&
+      settingsOnProj2.budgetAppelMs === 19000 &&
+      settingsBackOnProj1.readOnly === false &&
+      settingsBackOnProj1.allowPrivateNetwork === true,
+    JSON.stringify({ globalApn: rawCfgDisk.allowPrivateNetwork, settingsOnProj2, settingsBackOnProj1 })
+  );
+
+  // Per-project LSP UI CRUD (enregistrer-lsp, basculer-lsp, supprimer-lsp)
+  const addLsp = await uiPost('/api/action', {
+    nom: 'enregistrer-lsp',
+    project: proj,
+    name: 'custom-lsp',
+    command: 'fake-langserver',
+    args: '--stdio',
+    extensions: '.foo, bar',
+    languageIds: 'foo',
+    timeoutMs: 8000,
+  });
+  const cfgWithLsp = await uiGet(`/api/config?project=${encodeURIComponent(proj)}`);
+  const lspEntry = (cfgWithLsp.lspServers || []).find(s => s.name === 'custom-lsp');
+  const toggleLsp = await uiPost('/api/action', { nom: 'basculer-lsp', project: proj, name: 'custom-lsp', enabled: false });
+  const cfgLspOff = await uiGet(`/api/config?project=${encodeURIComponent(proj)}`);
+  const lspEntryOff = (cfgLspOff.lspServers || []).find(s => s.name === 'custom-lsp');
+  const delLsp = await uiPost('/api/action', { nom: 'supprimer-lsp', project: proj, name: 'custom-lsp' });
+  const cfgLspDel = await uiGet(`/api/config?project=${encodeURIComponent(proj)}`);
+  ok(
+    'project-config: LSP UI CRUD saves, toggles & removes per-project lspServers',
+    addLsp.ok === true &&
+      !!lspEntry &&
+      lspEntry.projectOnly === true &&
+      lspEntry.extensions.includes('.foo') &&
+      lspEntry.extensions.includes('.bar') &&
+      toggleLsp.ok === true &&
+      lspEntryOff?.enabled === false &&
+      delLsp.ok === true &&
+      !(cfgLspDel.lspServers || []).some(s => s.name === 'custom-lsp'),
+    JSON.stringify({ addLsp, lspEntry, lspEntryOff, delLsp })
   );
 
   // Machine MCP auto-discovery across harnesses + user approval + UI CRUD/test
@@ -603,9 +732,341 @@ send({});});`
     JSON.stringify({ discUi, testMcpRes, toggleMcpRes, jsonImportRes, delMcpRes })
   );
 
+  // Persistent LSP code_intel: diagnostics push + live update on edit_file, definition, references, hover, symbols, workspace_symbols, secret guard & restart
+  const fakeLspJs = path.join(home, 'fake-lsp.js');
+  fs.writeFileSync(fakeLspJs, `
+    let buf = Buffer.alloc(0);
+    const docs = new Map();
+    function send(obj) {
+      const b = Buffer.from(JSON.stringify(obj), 'utf8');
+      process.stdout.write('Content-Length: ' + b.length + '\\r\\n\\r\\n');
+      process.stdout.write(b);
+    }
+    function publishDiags(uri, text) {
+      const diags = [];
+      text.split(/\\r?\\n/).forEach((line, idx) => {
+        const col = line.indexOf('BUG_HERE');
+        if (col >= 0) {
+          diags.push({
+            range: { start: { line: idx, character: col }, end: { line: idx, character: col + 8 } },
+            severity: 1,
+            code: 'FAKE001',
+            source: 'fake-lsp',
+            message: 'Synthetic bug marker found',
+          });
+        }
+      });
+      send({ jsonrpc: '2.0', method: 'textDocument/publishDiagnostics', params: { uri, diagnostics: diags } });
+    }
+    process.stdin.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      while (true) {
+        const sep = buf.indexOf('\\r\\n\\r\\n');
+        if (sep < 0) break;
+        const hdr = buf.slice(0, sep).toString('ascii');
+        const m = /Content-Length:\\s*(\\d+)/i.exec(hdr);
+        if (!m) { buf = buf.slice(sep + 4); continue; }
+        const len = parseInt(m[1], 10);
+        if (buf.length < sep + 4 + len) break;
+        const body = buf.slice(sep + 4, sep + 4 + len).toString('utf8');
+        buf = buf.slice(sep + 4 + len);
+        let msg; try { msg = JSON.parse(body); } catch { continue; }
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { capabilities: { textDocumentSync: 1, hoverProvider: true, definitionProvider: true, referencesProvider: true, documentSymbolProvider: true, workspaceSymbolProvider: true } } });
+        } else if (msg.method === 'textDocument/didOpen') {
+          const td = msg.params.textDocument;
+          docs.set(td.uri, td.text);
+          publishDiags(td.uri, td.text);
+        } else if (msg.method === 'textDocument/didChange') {
+          const uri = msg.params.textDocument.uri;
+          const text = msg.params.contentChanges?.[0]?.text || '';
+          docs.set(uri, text);
+          publishDiags(uri, text);
+        } else if (msg.method === 'textDocument/definition') {
+          send({ jsonrpc: '2.0', id: msg.id, result: [{ uri: msg.params.textDocument.uri, range: { start: { line: 0, character: 3 }, end: { line: 0, character: 11 } } }] });
+        } else if (msg.method === 'textDocument/references') {
+          const uri = msg.params.textDocument.uri;
+          send({ jsonrpc: '2.0', id: msg.id, result: [
+            { uri, range: { start: { line: 0, character: 3 }, end: { line: 0, character: 11 } } },
+            { uri, range: { start: { line: 2, character: 2 }, end: { line: 2, character: 10 } } },
+          ] });
+        } else if (msg.method === 'textDocument/hover') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { contents: { kind: 'markdown', value: 'fn greet_me() -> str (pid ' + process.pid + ')' } } });
+        } else if (msg.method === 'textDocument/documentSymbol') {
+          send({ jsonrpc: '2.0', id: msg.id, result: [{ name: 'greet_me', kind: 12, detail: '() -> str', selectionRange: { start: { line: 0, character: 3 }, end: { line: 0, character: 11 } } }] });
+        } else if (msg.method === 'workspace/symbol') {
+          const firstUri = [...docs.keys()][0] || '';
+          send({ jsonrpc: '2.0', id: msg.id, result: [{ name: 'greet_me', kind: 12, location: { uri: firstUri, range: { start: { line: 0, character: 3 }, end: { line: 0, character: 11 } } } }] });
+        } else if (msg.method === 'shutdown') {
+          send({ jsonrpc: '2.0', id: msg.id, result: null });
+        } else if (msg.method === 'exit') {
+          process.exit(0);
+        }
+      }
+    });
+  `);
+  await new Promise(r => setTimeout(r, 30));
+  const lspCfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+  lspCfg.lspServers = {
+    fake_lsp: {
+      enabled: true,
+      command: process.execPath,
+      args: [fakeLspJs],
+      extensions: ['.fkl'],
+      languageIds: ['fakelang'],
+      timeoutMs: 5000,
+    },
+  };
+  fs.writeFileSync(cfgFile, JSON.stringify(lspCfg, null, 2));
+  fs.writeFileSync(path.join(proj, 'sample.fkl'), 'fn greet_me() {\n  BUG_HERE\n  greet_me()\n}\n');
+
+  const lspDiag1 = await call('code_intel', { action: 'diagnostics', path: 'sample.fkl' }, s1);
+  const lspDef = await call('code_intel', { action: 'definition', path: 'sample.fkl', line: 3, character: 3 }, s1);
+  const lspRefs = await call('code_intel', { action: 'references', path: 'sample.fkl', line: 1, character: 4 }, s1);
+  const lspHover = await call('code_intel', { action: 'hover', path: 'sample.fkl', line: 1, character: 4 }, s1);
+  const lspSyms = await call('code_intel', { action: 'symbols', path: 'sample.fkl' }, s1);
+  const lspWsSyms = await call('code_intel', { action: 'workspace_symbols', language: 'fake_lsp', query: 'greet' }, s1);
+  const lspStatus1 = JSON.parse(await call('code_intel', { action: 'status' }, s1));
+  const pid1 = (lspStatus1.running || []).find(r => r.name === 'fake_lsp')?.pid;
+  ok(
+    'code_intel: persistent LSP serves diagnostics, definition, references, hover, symbols & workspace_symbols',
+    lspDiag1.includes('FAKE001') && lspDiag1.includes('sample.fkl:2:3') && lspDef.includes('sample.fkl:1:4') && lspRefs.includes('sample.fkl:3:3') && lspHover.includes(`pid ${pid1}`) && lspSyms.includes('[function] greet_me (L1)') && lspWsSyms.includes('greet_me'),
+    JSON.stringify({ pid1, lspDiag1, lspDef, lspRefs, lspHover, lspSyms, lspWsSyms })
+  );
+
+  // Edit file to clear BUG_HERE, verify same persistent PID updates diagnostics, secret .env blocked, and restart spawns new PID
+  await call('edit_file', { path: 'sample.fkl', old_text: 'BUG_HERE', new_text: 'CLEAN_OK' }, s1);
+  const lspDiag2 = await call('code_intel', { action: 'diagnostics', path: 'sample.fkl' }, s1);
+  const lspEnvBlocked = await call('code_intel', { action: 'diagnostics', path: '.env', language: 'fake_lsp' }, s1);
+  const lspRestart = await call('code_intel', { action: 'restart', language: 'fake_lsp' }, s1);
+  const lspHover2 = await call('code_intel', { action: 'hover', path: 'sample.fkl', line: 1, character: 4 }, s1);
+  const lspStatus2 = JSON.parse(await call('code_intel', { action: 'status' }, s1));
+  const pid2 = (lspStatus2.running || []).find(r => r.name === 'fake_lsp')?.pid;
+  ok(
+    'code_intel: live didChange clears diagnostics on same PID, blocks .env, and restart respawns cleanly',
+    lspDiag2.includes(`pid ${pid1}`) && lspDiag2.includes('0 diagnostics') && /secret/i.test(lspEnvBlocked) && lspRestart.includes('fake_lsp') && !!pid2 && pid2 !== pid1 && lspHover2.includes(`pid ${pid2}`),
+    JSON.stringify({ pid1, pid2, lspDiag2, lspEnvBlocked, lspRestart, lspHover2 })
+  );
+
   uiProc.kill();
   await fetch(`${B}/api/shutdown`, { method: 'POST', headers: admHdr });
   await new Promise(r => setTimeout(r, 200));
+
+  // Per-session Git worktree isolation E2E test (parallel sessions, separate branches, clean vs preserved cleanup)
+  const wtRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-wt-'));
+  const wtPort = 9512;
+  const wtTok = 'w'.repeat(48);
+  const gitWt = (...a) => execFileSync('git', a, { cwd: wtRepo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  gitWt('init');
+  gitWt('config', 'user.name', 'Test');
+  gitWt('config', 'user.email', 'test@example.com');
+  fs.writeFileSync(path.join(wtRepo, 'code.txt'), 'main-version\n');
+  gitWt('add', '.');
+  gitWt('commit', '-m', 'init');
+
+  const wtSrv = spawn(BIN, ['serve', wtRepo, '--port', String(wtPort), '--no-tunnel', '--no-open', '--worktree-isolation'], {
+    env: { ...process.env, EASY_MCP_TOKEN: wtTok, HOME: home, USERPROFILE: home },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let wtLog = '';
+  wtSrv.stdout.on('data', d => (wtLog += d));
+  wtSrv.stderr.on('data', d => (wtLog += d));
+  for (let i = 0; i < 50 && !wtLog.includes(String(wtPort)); i++) await new Promise(r => setTimeout(r, 100));
+  const wtBase = `http://127.0.0.1:${wtPort}`;
+  const wtAdm = JSON.parse(fs.readFileSync(path.join(home, '.easy-mcp', `admin-${wtPort}.json`), 'utf8'));
+  const wtAdmHdr = { 'X-Easy-Mcp-Admin': wtAdm.admin };
+  const wtRpc = async (method, params = {}, sid = null) => {
+    const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
+    if (sid) headers['Mcp-Session-Id'] = sid;
+    const r = await fetch(`${wtBase}/mcp/${wtTok}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    });
+    return { sid: r.headers.get('mcp-session-id'), body: await r.json() };
+  };
+  const wtCall = async (name, args, sid) => {
+    const r = await wtRpc('tools/call', { name, arguments: args }, sid);
+    return r.body?.result?.content?.[0]?.text || '';
+  };
+
+  const sWtA = (await wtRpc('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'AgentA' } })).sid;
+  const sWtB = (await wtRpc('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'AgentB' } })).sid;
+  const sWtClean = (await wtRpc('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'AgentClean' } })).sid;
+
+  // All 3 sessions access project; A edits + commits, B edits (dirty), Clean only reads
+  await wtCall('edit_file', { path: 'code.txt', old_text: 'main-version', new_text: 'from-A' }, sWtA);
+  const commitA = await wtCall('git_commit', { message: 'session A work' }, sWtA);
+  await wtCall('edit_file', { path: 'code.txt', old_text: 'main-version', new_text: 'from-B' }, sWtB);
+  const readClean = await wtCall('read_file', { path: 'code.txt' }, sWtClean);
+  const readA = await wtCall('read_file', { path: 'code.txt' }, sWtA);
+  const readB = await wtCall('read_file', { path: 'code.txt' }, sWtB);
+  const curProjA = await wtCall('get_current_project', {}, sWtA);
+  const mainContent = fs.readFileSync(path.join(wtRepo, 'code.txt'), 'utf8');
+  const wtList1 = await fetch(`${wtBase}/api/worktrees`, { headers: wtAdmHdr }).then(r => r.json());
+  ok(
+    'worktree: parallel sessions edit same file in isolation, commit on separate branch, main repo untouched',
+    wtList1.enabled === true &&
+      (wtList1.worktrees || []).length === 3 &&
+      mainContent.trim() === 'main-version' &&
+      readA.includes('from-A') &&
+      readB.includes('from-B') &&
+      readClean.includes('main-version') &&
+      curProjA.includes('Session worktree: rebound/session-') &&
+      !commitA.startsWith('Error:'),
+    JSON.stringify({ mainContent, readA, readB, readClean, curProjA, commitA, wtCount: (wtList1.worktrees || []).length })
+  );
+
+  // Closing sessions: Clean worktree is auto-removed; committed A and dirty B are preserved
+  await fetch(`${wtBase}/mcp/${wtTok}`, { method: 'DELETE', headers: { 'Mcp-Session-Id': sWtClean } });
+  await fetch(`${wtBase}/mcp/${wtTok}`, { method: 'DELETE', headers: { 'Mcp-Session-Id': sWtA } });
+  await fetch(`${wtBase}/mcp/${wtTok}`, { method: 'DELETE', headers: { 'Mcp-Session-Id': sWtB } });
+  const wtList2 = await fetch(`${wtBase}/api/worktrees`, { headers: wtAdmHdr }).then(r => r.json());
+  const forceClean = await fetch(`${wtBase}/api/worktrees/cleanup`, {
+    method: 'POST',
+    headers: { ...wtAdmHdr, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ force: true, deleteBranch: true }),
+  }).then(r => r.json());
+  const wtList3 = await fetch(`${wtBase}/api/worktrees`, { headers: wtAdmHdr }).then(r => r.json());
+  ok(
+    'worktree: DELETE /mcp removes clean worktree, preserves committed/dirty ones, and force cleanup removes all',
+    (wtList2.worktrees || []).length === 2 &&
+      wtList2.worktrees.some(w => w.commitsAhead >= 1) &&
+      wtList2.worktrees.some(w => w.dirty === true) &&
+      forceClean.success === true &&
+      (wtList3.worktrees || []).length === 0,
+    JSON.stringify({ wtList2, forceClean, wtList3 })
+  );
+
+  await fetch(`${wtBase}/api/shutdown`, { method: 'POST', headers: wtAdmHdr });
+  await new Promise(r => setTimeout(r, 200));
+  wtSrv.kill();
+  fs.rmSync(wtRepo, { recursive: true, force: true });
+
+  // Lightweight WSL2 + bubblewrap sandbox E2E test (stub wsl binary via EASY_MCP_WSL, no Docker Desktop)
+  const wslTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-wsl-'));
+  const wslProj = path.join(wslTmp, 'proj');
+  const wslTools = path.join(wslTmp, 'outils');
+  fs.mkdirSync(wslProj, { recursive: true });
+  fs.mkdirSync(wslTools, { recursive: true });
+  const rustcCand = [
+    path.join(os.homedir(), '.cargo', 'bin', process.platform === 'win32' ? 'rustc.exe' : 'rustc'),
+    'rustc',
+  ].find(p => p === 'rustc' || fs.existsSync(p));
+  let fakeWslBin = null;
+  if (rustcCand) {
+    const srcRs = path.join(wslTmp, 'fake_wsl.rs');
+    const outBin = path.join(wslTmp, process.platform === 'win32' ? 'fake-wsl.exe' : 'fake-wsl');
+    fs.writeFileSync(
+      srcRs,
+      `fn main() {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args == vec!["-l", "-v"] {
+          println!("  NAME              STATE           VERSION");
+          println!("* fake-bwrap        Stopped         2");
+          return;
+        }
+        if let Some(cmd) = args.get(5) {
+          if cmd.contains("cat /etc/wsl.conf") {
+            println!("[interop]\\nenabled=false");
+            return;
+          }
+          if cmd.contains("WSLInterop") {
+            println!("INTEROP_OFF\\nBWRAP_OK");
+            return;
+          }
+        }
+        let leaked = std::env::vars().any(|(k, _)| k.to_ascii_uppercase().starts_with("EASY_MCP_"));
+        println!("FAKE_WSL_DISTRO={}", args.get(1).map(|s| s.as_str()).unwrap_or(""));
+        println!("FAKE_WSL_WORK={}", args.get(7).map(|s| s.as_str()).unwrap_or(""));
+        println!("FAKE_WSL_CWD={}", args.get(8).map(|s| s.as_str()).unwrap_or(""));
+        println!("FAKE_WSL_TOOLS={}", args.get(9).map(|s| s.as_str()).unwrap_or(""));
+        println!("FAKE_WSL_UNSHARE_NET={}", args.get(10).map(|s| s.as_str()).unwrap_or(""));
+        println!("FAKE_WSL_CMD={}", args.get(11).map(|s| s.as_str()).unwrap_or(""));
+        println!("FAKE_WSL_BWRAP={}", args.get(5).map(|s| s.contains("exec bwrap") && s.contains("--unshare-net")).unwrap_or(false));
+        println!("FAKE_WSL_LEAKED_ENV={}", leaked);
+      }\n`
+    );
+    try {
+      execFileSync(rustcCand, [srcRs, '-o', outBin], { stdio: ['ignore', 'pipe', 'pipe'] });
+      fakeWslBin = outBin;
+    } catch {}
+  }
+
+  const wslPort = 9513;
+  const wslTok = 'b'.repeat(48);
+  const wslEnv = {
+    ...process.env,
+    EASY_MCP_TOKEN: wslTok,
+    EASY_MCP_SANDBOX_TOOLS_DIR: wslTools,
+    HOME: home,
+    USERPROFILE: home,
+  };
+  if (fakeWslBin) wslEnv.EASY_MCP_WSL = fakeWslBin;
+
+  if (fakeWslBin) {
+    const chkOut = execFileSync(BIN, ['sandbox', 'check-wsl', '--distro', 'fake-bwrap'], {
+      env: wslEnv,
+      encoding: 'utf8',
+    });
+    const chkJson = JSON.parse(chkOut);
+    ok(
+      'sandbox check-wsl verifies WSL 2 distro, [interop] enabled=false, and bwrap availability',
+      chkJson.ready === true && chkJson.wslVersion === 2 && chkJson.interopDisabledInConf === true && chkJson.interopRuntimeBlocked === true && chkJson.bwrapInstalled === true,
+      chkOut
+    );
+  }
+
+  const wslSrv = spawn(
+    BIN,
+    ['serve', wslProj, '--port', String(wslPort), '--no-tunnel', '--no-open', '--sandbox-wsl', 'fake-bwrap', '--sandbox-wsl-net', 'none'],
+    { env: wslEnv, stdio: ['ignore', 'pipe', 'pipe'] }
+  );
+  let wslLog = '';
+  wslSrv.stdout.on('data', d => (wslLog += d));
+  wslSrv.stderr.on('data', d => (wslLog += d));
+  for (let i = 0; i < 50 && !wslLog.includes(String(wslPort)); i++) await new Promise(r => setTimeout(r, 100));
+  const wslBase = `http://127.0.0.1:${wslPort}`;
+  const wslAdm = JSON.parse(fs.readFileSync(path.join(home, '.easy-mcp', `admin-${wslPort}.json`), 'utf8'));
+  const wslAdmHdr = { 'X-Easy-Mcp-Admin': wslAdm.admin };
+  const wslStatus = await fetch(`${wslBase}/api/dashboard`, { headers: wslAdmHdr }).then(r => r.json());
+  const wslRpc = async (method, params = {}, sid = null) => {
+    const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
+    if (sid) headers['Mcp-Session-Id'] = sid;
+    const r = await fetch(`${wslBase}/mcp/${wslTok}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    });
+    return { sid: r.headers.get('mcp-session-id'), body: await r.json() };
+  };
+  const sWsl = (await wslRpc('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'WslTest' } })).sid;
+  const wslToolsList = JSON.stringify((await wslRpc('tools/list', {}, sWsl)).body);
+  const wslOverview = (await wslRpc('resources/read', { uri: 'rebound://project/overview' }, sWsl)).body?.result?.contents?.[0]?.text || '';
+  let wslExecOut = '';
+  if (fakeWslBin) {
+    wslExecOut = (await wslRpc('tools/call', { name: 'execute_command', arguments: { command: 'echo hello-bwrap' } }, sWsl)).body?.result?.content?.[0]?.text || '';
+  }
+  ok(
+    'wsl-bwrap sandbox: --sandbox-wsl enables shell, hides fetch_url, exposes sandboxEngine=wsl-bwrap, and routes execute_command via bwrap without EASY_MCP_* env',
+    wslStatus.sandbox === true &&
+      wslStatus.sandboxEngine === 'wsl-bwrap' &&
+      wslStatus.disableShell === false &&
+      !wslToolsList.includes('"fetch_url"') &&
+      wslOverview.includes('Sandbox: wsl-bwrap:fake-bwrap (net=none)') &&
+      (!fakeWslBin ||
+        (wslExecOut.includes('FAKE_WSL_DISTRO=fake-bwrap') &&
+          wslExecOut.includes('FAKE_WSL_CWD=/travail') &&
+          wslExecOut.includes('FAKE_WSL_UNSHARE_NET=1') &&
+          wslExecOut.includes('FAKE_WSL_CMD=echo hello-bwrap') &&
+          wslExecOut.includes('FAKE_WSL_BWRAP=true') &&
+          wslExecOut.includes('FAKE_WSL_LEAKED_ENV=false'))),
+    JSON.stringify({ wslStatus: { sandbox: wslStatus.sandbox, sandboxEngine: wslStatus.sandboxEngine, disableShell: wslStatus.disableShell }, wslOverview, wslExecOut })
+  );
+  await fetch(`${wslBase}/api/shutdown`, { method: 'POST', headers: wslAdmHdr });
+  await new Promise(r => setTimeout(r, 200));
+  wslSrv.kill();
+  fs.rmSync(wslTmp, { recursive: true, force: true });
 
   console.log(res.join('\n'));
   fs.rmSync(proj, { recursive: true, force: true });

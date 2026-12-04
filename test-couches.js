@@ -32,4 +32,18 @@ for (const [f, motif] of fichiers) {
   }
 }
 console.log(echecs ? `${echecs} layer violation(s)` : `OK   layers: ${fichiers.length} server files import neither the window nor the supervisor`);
+
+// Version parity check: package.json, rust/Cargo.toml and (in workshop) publish.json must match.
+const pkgVer = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version;
+const cargoToml = fs.readFileSync(path.join(__dirname, 'rust', 'Cargo.toml'), 'utf8');
+const cargoMatch = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
+const cargoVer = cargoMatch ? cargoMatch[1] : '';
+const pubPath = path.join(__dirname, 'publish.json');
+const pubVer = fs.existsSync(pubPath) ? JSON.parse(fs.readFileSync(pubPath, 'utf8')).version : pkgVer;
+if (!pkgVer || pkgVer !== cargoVer || pkgVer !== pubVer) {
+  console.log(`FAIL version mismatch: package.json=${pkgVer} rust/Cargo.toml=${cargoVer} publish.json=${pubVer}`);
+  echecs++;
+} else {
+  console.log(`OK   versions aligned (${pkgVer})`);
+}
 process.exit(echecs ? 1 : 0);

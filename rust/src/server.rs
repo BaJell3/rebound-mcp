@@ -23,10 +23,11 @@ use crate::config::{
     activity_file, add_recent_project, admin_file, display_path, load_or_create_token,
     random_hex, save_config_patch, slugify_folder, write_atomic, AdminRecord, APP_VERSION,
 };
-use crate::history::{load_changes, undo_change};
-use crate::jobs::JobManager;
+use crate::history::load_changes;
+use crate::jobs::{wsl_bin, JobManager, SandboxSpec};
 use crate::mcp::{handle_rpc, SessionHub, DEFAULT_PROTOCOL_VERSION};
 use crate::preview::start_preview_server;
+use crate::sandbox::docker_bin;
 use crate::scene::{
     choose_preview_entry, list_project_files, pre_render_event, read_scene_file_window,
     SceneLog, SCENE_FILE_DEFAULT_LIMIT, TREE_MAX,
@@ -34,7 +35,7 @@ use crate::scene::{
 use crate::security::{
     host_allowed, is_loopback_host, is_secret_rel_path, rel_of, resolve_read, safe_equal,
 };
-use crate::tools::{execute_tool, tool_definitions, ToolContext};
+use crate::tools::{execute_tool, tool_definitions, undo_change_with_scene, ToolContext};
 use crate::tunnel::{start_tunnel, stop_tunnel, TunnelState};
 
 pub struct ServerOptions {
@@ -47,7 +48,20 @@ pub struct ServerOptions {
     pub read_only: bool,
     pub enable_shell: bool,
     pub skip_jail: bool,
+    pub allow_private_network: bool,
+    pub worktree_isolation: bool,
+    pub sandbox_wsl: Option<String>,
+    pub sandbox_wsl_net: Option<String>,
     pub trust_mode: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct StartupFlags {
+    read_only: bool,
+    enable_shell: bool,
+    skip_jail: bool,
+    allow_private_network: bool,
+    worktree_isolation: bool,
 }
 
 #[derive(Clone)]
@@ -58,6 +72,7 @@ struct AppState {
     url_slug: Option<String>,
     started_at: Instant,
     started_iso: String,
+    startup_flags: StartupFlags,
     tool_ctx: ToolContext,
     hub: Arc<Mutex<SessionHub>>,
     tunnel: Arc<Mutex<TunnelState>>,
@@ -67,6 +82,63 @@ struct AppState {
 }
 
 impl AppState {
+    fn reload_effective_project_settings(&self, project_root: &std::path::Path) {
+        let cfg = crate::config::effective_config_for_project(project_root);
+        let mut disable_shell = !self.startup_flags.enable_shell
+            && std::env::var("EASY_MCP_ENABLE_SHELL").ok().as_deref() != Some("1");
+        let mut read_only = self.startup_flags.read_only
+            || std::env::var("EASY_MCP_READ_ONLY").ok().as_deref() == Some("1");
+        let mut skip_jail = self.startup_flags.skip_jail
+            || std::env::var("EASY_MCP_SKIP_JAIL").ok().as_deref() == Some("1");
+        let mut allow_private_network = self.startup_flags.allow_private_network
+            || std::env::var("EASY_MCP_ALLOW_PRIVATE_NET").ok().as_deref() == Some("1");
+        let mut worktree_isolation = self.startup_flags.worktree_isolation
+            || std::env::var("EASY_MCP_WORKTREE_ISOLATION").ok().as_deref() == Some("1");
+
+        if !self.startup_flags.enable_shell && std::env::var("EASY_MCP_ENABLE_SHELL").is_err() {
+            if let Some(b) = cfg.get("disableShell").and_then(|v| v.as_bool()) {
+                disable_shell = b;
+            }
+        }
+        if !self.startup_flags.read_only && std::env::var("EASY_MCP_READ_ONLY").is_err() {
+            if let Some(b) = cfg.get("readOnly").and_then(|v| v.as_bool()) {
+                read_only = b;
+            }
+        }
+        if !self.startup_flags.skip_jail && std::env::var("EASY_MCP_SKIP_JAIL").is_err() {
+            if let Some(b) = cfg.get("skipJail").and_then(|v| v.as_bool()) {
+                skip_jail = b;
+            }
+        }
+        if !self.startup_flags.allow_private_network
+            && std::env::var("EASY_MCP_ALLOW_PRIVATE_NET").is_err()
+        {
+            if let Some(b) = cfg.get("allowPrivateNetwork").and_then(|v| v.as_bool()) {
+                allow_private_network = b;
+            }
+        }
+        if !self.startup_flags.worktree_isolation
+            && std::env::var("EASY_MCP_WORKTREE_ISOLATION").is_err()
+        {
+            worktree_isolation = crate::config::effective_worktree_isolation(&cfg);
+        }
+        if self.tool_ctx.sandbox.is_some() {
+            disable_shell = false;
+        }
+        let budget_ms = std::env::var("EASY_MCP_BUDGET_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .or_else(|| cfg.get("budgetAppelMs").and_then(|v| v.as_u64()))
+            .unwrap_or(15_000)
+            .clamp(3_000, 60_000);
+
+        *self.tool_ctx.read_only.write().unwrap() = read_only;
+        *self.tool_ctx.disable_shell.write().unwrap() = disable_shell;
+        *self.tool_ctx.skip_jail.write().unwrap() = skip_jail;
+        *self.tool_ctx.allow_private_network.write().unwrap() = allow_private_network;
+        *self.tool_ctx.budget_ms.write().unwrap() = budget_ms;
+        self.tool_ctx.worktrees.lock().unwrap().enabled = worktree_isolation;
+    }
     fn write_activity(&self) {
         let running = self.tool_ctx.jobs.lock().unwrap().running_count();
         let last_call = self.hub.lock().unwrap().last_call_at.clone();
@@ -100,8 +172,9 @@ impl AppState {
         let ro = *self.tool_ctx.read_only.read().unwrap();
         let ds = *self.tool_ctx.disable_shell.read().unwrap();
         let sj = *self.tool_ctx.skip_jail.read().unwrap();
+        let apn = *self.tool_ctx.allow_private_network.read().unwrap();
         let tm = self.tool_ctx.active_trust_mode();
-        let tools = tool_definitions(sj, self.tool_ctx.sandbox.is_some(), &tm);
+        let tools = tool_definitions(sj, self.tool_ctx.sandbox.is_some(), apn, &tm);
         let tools_hash = crate::tools::tools_list_hash(&tools);
         let tool_names: Vec<String> = tools
             .iter()
@@ -184,16 +257,26 @@ impl AppState {
             })
             .collect();
 
+        let (wt_enabled, worktrees) = {
+            let wt = self.tool_ctx.worktrees.lock().unwrap();
+            (wt.enabled, wt.list_info(&root))
+        };
+
         json!({
             "status": "online",
             "version": APP_VERSION,
             "port": self.port,
             "sandbox": self.tool_ctx.sandbox.is_some(),
+            "sandboxEngine": self.tool_ctx.sandbox.as_ref().map(|s| s.engine_name()),
+            "worktreeIsolation": wt_enabled,
+            "worktrees": worktrees,
             "project": display_path(&root),
             "recentProjects": *self.recent_projects.read().unwrap(),
             "readOnly": ro,
             "disableShell": ds,
             "skipJail": sj,
+            "allowPrivateNetwork": apn,
+            "budgetAppelMs": self.tool_ctx.current_budget_ms(),
             "trustMode": tm,
             "toolsHash": tools_hash,
             "toolsCount": tools.len(),
@@ -227,23 +310,111 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
     let admin_secret = random_hex(32);
 
     let cfg = crate::config::effective_config_for_project(&project_canon);
-    let sandbox = std::env::var("EASY_MCP_SANDBOX")
+    let env_engine = std::env::var("EASY_MCP_SANDBOX_ENGINE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let env_sandbox = std::env::var("EASY_MCP_SANDBOX")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    if let Some(sb) = &sandbox {
-        let valid = sb
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+
+    let validate_sb_name = |label: &str, name: &str| -> Result<()> {
+        let valid = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
         if !valid {
-            bail!("Invalid EASY_MCP_SANDBOX container name: {sb}");
+            bail!("Invalid {label}: {name}");
         }
-    }
+        Ok(())
+    };
+
+    let cli_wsl = opts
+        .sandbox_wsl
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let sandbox: Option<SandboxSpec> = if let Some(distro) = cli_wsl {
+        validate_sb_name("--sandbox-wsl distro name", &distro)?;
+        let net_raw = opts
+            .sandbox_wsl_net
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .or_else(|| {
+                std::env::var("EASY_MCP_SANDBOX_WSL_NET")
+                    .ok()
+                    .map(|s| s.trim().to_ascii_lowercase())
+            })
+            .unwrap_or_else(|| "none".to_string());
+        if !matches!(net_raw.as_str(), "none" | "shared") {
+            bail!("Invalid --sandbox-wsl-net value '{net_raw}' (expected 'none' or 'shared')");
+        }
+        let tools_dir = std::env::var("EASY_MCP_SANDBOX_TOOLS_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        Some(SandboxSpec::WslBwrap {
+            distro,
+            wsl_bin: wsl_bin(),
+            unshare_net: net_raw != "shared",
+            tools_dir,
+        })
+    } else if env_engine.as_deref() == Some("wsl-bwrap") {
+        let distro = env_sandbox.ok_or_else(|| {
+            anyhow::anyhow!("EASY_MCP_SANDBOX_ENGINE=wsl-bwrap requires EASY_MCP_SANDBOX=<distro>")
+        })?;
+        validate_sb_name("EASY_MCP_SANDBOX WSL distro name", &distro)?;
+        let net_raw = opts
+            .sandbox_wsl_net
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .or_else(|| {
+                std::env::var("EASY_MCP_SANDBOX_WSL_NET")
+                    .ok()
+                    .map(|s| s.trim().to_ascii_lowercase())
+            })
+            .unwrap_or_else(|| "none".to_string());
+        if !matches!(net_raw.as_str(), "none" | "shared") {
+            bail!("Invalid EASY_MCP_SANDBOX_WSL_NET value '{net_raw}' (expected 'none' or 'shared')");
+        }
+        let tools_dir = std::env::var("EASY_MCP_SANDBOX_TOOLS_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        Some(SandboxSpec::WslBwrap {
+            distro,
+            wsl_bin: wsl_bin(),
+            unshare_net: net_raw != "shared",
+            tools_dir,
+        })
+    } else if let Some(eng) = env_engine.as_deref().filter(|e| *e != "docker") {
+        bail!("Invalid EASY_MCP_SANDBOX_ENGINE '{eng}' (expected 'docker' or 'wsl-bwrap')");
+    } else if let Some(container) = env_sandbox {
+        validate_sb_name("EASY_MCP_SANDBOX container name", &container)?;
+        Some(SandboxSpec::Docker {
+            container,
+            docker_bin: docker_bin(),
+        })
+    } else {
+        None
+    };
     let sandbox_dir =
         std::env::var("EASY_MCP_SANDBOX_DIR").unwrap_or_else(|_| "/travail".to_string());
 
     let mut disable_shell = !opts.enable_shell && std::env::var("EASY_MCP_ENABLE_SHELL").ok().as_deref() != Some("1");
     let mut read_only = opts.read_only || std::env::var("EASY_MCP_READ_ONLY").ok().as_deref() == Some("1");
+    let mut skip_jail = opts.skip_jail || std::env::var("EASY_MCP_SKIP_JAIL").ok().as_deref() == Some("1");
+    let mut allow_private_network = opts.allow_private_network || std::env::var("EASY_MCP_ALLOW_PRIVATE_NET").ok().as_deref() == Some("1");
+    let mut worktree_isolation = opts.worktree_isolation
+        || std::env::var("EASY_MCP_WORKTREE_ISOLATION").ok().as_deref() == Some("1");
+    if !opts.worktree_isolation && std::env::var("EASY_MCP_WORKTREE_ISOLATION").is_err() {
+        worktree_isolation = crate::config::effective_worktree_isolation(&cfg);
+    }
     if !opts.enable_shell && std::env::var("EASY_MCP_ENABLE_SHELL").is_err() {
         if let Some(b) = cfg.get("disableShell").and_then(|v| v.as_bool()) {
             disable_shell = b;
@@ -252,6 +423,16 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
     if !opts.read_only && std::env::var("EASY_MCP_READ_ONLY").is_err() {
         if let Some(b) = cfg.get("readOnly").and_then(|v| v.as_bool()) {
             read_only = b;
+        }
+    }
+    if !opts.skip_jail && std::env::var("EASY_MCP_SKIP_JAIL").is_err() {
+        if let Some(b) = cfg.get("skipJail").and_then(|v| v.as_bool()) {
+            skip_jail = b;
+        }
+    }
+    if !opts.allow_private_network && std::env::var("EASY_MCP_ALLOW_PRIVATE_NET").is_err() {
+        if let Some(b) = cfg.get("allowPrivateNetwork").and_then(|v| v.as_bool()) {
+            allow_private_network = b;
         }
     }
     if sandbox.is_some() {
@@ -285,6 +466,13 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
         .filter(|s| !s.is_empty());
 
     let hub = Arc::new(Mutex::new(SessionHub::default()));
+    let startup_flags = StartupFlags {
+        read_only: opts.read_only,
+        enable_shell: opts.enable_shell,
+        skip_jail: opts.skip_jail,
+        allow_private_network: opts.allow_private_network,
+        worktree_isolation: opts.worktree_isolation,
+    };
     let state = AppState {
         port: opts.port,
         token: token.clone(),
@@ -292,11 +480,13 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
         url_slug: url_slug.clone(),
         started_at: Instant::now(),
         started_iso: Utc::now().to_rfc3339(),
+        startup_flags,
         tool_ctx: ToolContext {
             project_root: project_arc,
             read_only: Arc::new(RwLock::new(read_only)),
             disable_shell: Arc::new(RwLock::new(disable_shell)),
-            skip_jail: Arc::new(RwLock::new(opts.skip_jail)),
+            skip_jail: Arc::new(RwLock::new(skip_jail)),
+            allow_private_network: Arc::new(RwLock::new(allow_private_network)),
             trust_mode_override: opts.trust_mode,
             sandbox,
             sandbox_dir,
@@ -307,9 +497,13 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
             idempotency: Arc::new(Mutex::new(crate::harness::IdempotencyStore::default())),
             plans: Arc::new(Mutex::new(crate::harness::PlanStore::default())),
             mcp_hub: Arc::new(crate::mcp_hub::ExternalMcpHub::default()),
+            lsp: Arc::new(crate::lsp::LspHub::default()),
+            worktrees: Arc::new(Mutex::new(crate::worktree::WorktreeManager::new(
+                worktree_isolation,
+            ))),
             write_lock: Arc::new(Mutex::new(())),
             git_lock: Arc::new(Mutex::new(())),
-            budget_ms,
+            budget_ms: Arc::new(RwLock::new(budget_ms.clamp(3_000, 60_000))),
         },
         hub,
         tunnel: Arc::new(Mutex::new(TunnelState {
@@ -365,8 +559,9 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
         let p = opts.port;
         let tok = token.clone();
         let slug = url_slug.clone();
+        let proj_for_tun = project_canon.clone();
         tokio::spawn(async move {
-            if let Err(e) = start_tunnel(tun.clone(), &mode, p, tok, slug).await {
+            if let Err(e) = start_tunnel(tun.clone(), &mode, p, tok, slug, Some(&proj_for_tun)).await {
                 tun.lock().unwrap().error = e.to_string();
             }
         });
@@ -380,11 +575,15 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
+            shutdown_state.tool_ctx.lsp.shutdown_all().await;
+            let _ = shutdown_state.tool_ctx.worktrees.lock().unwrap().cleanup_all(false, false);
             stop_tunnel(&shutdown_state.tunnel);
             let _ = fs::remove_file(admin_file(shutdown_state.port));
         })
         .await?;
 
+    state.tool_ctx.lsp.shutdown_all().await;
+    let _ = state.tool_ctx.worktrees.lock().unwrap().cleanup_all(false, false);
     stop_tunnel(&state.tunnel);
     let _ = fs::remove_file(admin_file(state.port));
     Ok(())
@@ -739,136 +938,141 @@ async fn handle_admin(
             let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
             let decision = b.get("decision").and_then(|v| v.as_str()).unwrap_or("deny").trim();
             let note = b.get("note").and_then(|v| v.as_str()).unwrap_or("");
-            let updated = state.tool_ctx.access.lock().unwrap().decide(id, decision, note);
+            let proj_root = state.tool_ctx.project_root.read().unwrap().clone();
+            let updated = state
+                .tool_ctx
+                .access
+                .lock()
+                .unwrap()
+                .decide(id, decision, note, &proj_root);
             match updated {
                 Some(req) => {
                     if req.status == "approved_always" {
                         if req.kind == "task" && !req.program.is_empty() {
-                            let mut cfg = crate::config::load_config();
-                            let rules = cfg
-                                .entry("rules")
-                                .or_insert_with(|| json!({}))
-                                .as_object_mut();
-                            if let Some(rmap) = rules {
-                                let arr = rmap
-                                    .entry("tasks")
-                                    .or_insert_with(|| json!([]))
-                                    .as_array_mut();
-                                if let Some(tasks) = arr {
-                                    let existing_cwd = tasks
-                                        .iter()
-                                        .find(|t| t.get("name").and_then(|x| x.as_str()) == Some(&req.target))
-                                        .and_then(|t| t.get("cwd").and_then(|x| x.as_str()))
-                                        .unwrap_or("")
-                                        .to_string();
-                                    tasks.retain(|t| t.get("name").and_then(|x| x.as_str()) != Some(&req.target));
-                                    tasks.push(json!({
-                                        "name": req.target,
-                                        "program": req.program,
-                                        "args": req.args,
-                                        "cwd": existing_cwd,
-                                        "policy": "auto"
-                                    }));
-                                }
-                            }
-                            let mut patch = Map::new();
-                            if let Some(r) = cfg.get("rules") {
-                                patch.insert("rules".into(), r.clone());
-                            }
-                            let _ = save_config_patch(patch);
-                        } else if req.kind == "read_only_override" && !req.target.is_empty() {
-                            let mut cfg = crate::config::load_config();
-                            if let Some(ro_list) = cfg
-                                .get_mut("rules")
-                                .and_then(|r| r.get_mut("readOnlyFiles"))
-                                .and_then(|v| v.as_array_mut())
-                            {
-                                ro_list.retain(|item| {
-                                    item.as_str().is_none_or(|pat| {
-                                        !crate::security::matches_rule_pattern(pat, &req.target, &req.target, false)
+                            let eff = crate::config::effective_config_for_project(&proj_root);
+                            let existing_cwd = eff
+                                .get("rules")
+                                .and_then(|r| r.get("tasks"))
+                                .and_then(|t| t.as_array())
+                                .and_then(|tasks| {
+                                    tasks.iter().find(|t| {
+                                        t.get("name").and_then(|x| x.as_str()) == Some(&req.target)
                                     })
-                                });
-                                let mut patch = Map::new();
-                                if let Some(r) = cfg.get("rules") {
-                                    patch.insert("rules".into(), r.clone());
+                                })
+                                .and_then(|t| t.get("cwd").and_then(|x| x.as_str()))
+                                .unwrap_or("")
+                                .to_string();
+                            let new_task = json!({
+                                "name": req.target,
+                                "program": req.program,
+                                "args": req.args,
+                                "cwd": existing_cwd,
+                                "policy": "auto"
+                            });
+                            let task_name = req.target.clone();
+                            let _ = crate::config::update_project_overrides(&proj_root, |m| {
+                                let rules_val = m.entry("rules").or_insert_with(|| json!({}));
+                                if !rules_val.is_object() {
+                                    *rules_val = json!({});
                                 }
-                                let _ = save_config_patch(patch);
+                                if let Some(rmap) = rules_val.as_object_mut() {
+                                    let arr = rmap.entry("tasks").or_insert_with(|| json!([]));
+                                    if !arr.is_array() {
+                                        *arr = json!([]);
+                                    }
+                                    if let Some(tasks) = arr.as_array_mut() {
+                                        tasks.retain(|t| {
+                                            t.get("name").and_then(|x| x.as_str()) != Some(&task_name)
+                                        });
+                                        tasks.push(new_task);
+                                    }
+                                }
+                            });
+                        } else if req.kind == "read_only_override" && !req.target.is_empty() {
+                            let eff = crate::config::effective_config_for_project(&proj_root);
+                            let target_ro = req.target.clone();
+                            let mut next_ro: Vec<Value> = eff
+                                .get("rules")
+                                .and_then(|r| r.get("readOnlyFiles"))
+                                .and_then(|v| v.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            let before_len = next_ro.len();
+                            next_ro.retain(|item| {
+                                item.as_str().is_none_or(|pat| {
+                                    !crate::security::matches_rule_pattern(pat, &target_ro, &target_ro, false)
+                                })
+                            });
+                            if next_ro.len() != before_len {
+                                let _ = crate::config::update_project_overrides(&proj_root, |m| {
+                                    crate::config::set_nested_value(
+                                        m,
+                                        "rules.readOnlyFiles",
+                                        Value::Array(next_ro),
+                                    );
+                                });
                             }
                         } else if req.kind == "folder" && !req.target.is_empty() {
-                            let mut cfg = crate::config::load_config();
+                            let eff = crate::config::effective_config_for_project(&proj_root);
                             let canon = fs::canonicalize(&req.target)
                                 .map(|p| display_path(&p))
                                 .unwrap_or_else(|_| req.target.clone());
-                            let entry = cfg.entry("lecture").or_insert_with(|| json!({}));
-                            if !entry.is_object() {
-                                *entry = json!({});
-                            }
-                            if let Some(map) = entry.as_object_mut() {
-                                let already = map.values().any(|v| {
-                                    v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&canon))
-                                });
-                                if !already {
-                                    let base = slugify_folder(&canon);
-                                    let mut alias = base.clone();
-                                    let mut n = 2usize;
-                                    while map.contains_key(&alias) {
-                                        alias = format!("{base}-{n}");
-                                        n += 1;
-                                    }
-                                    map.insert(alias, json!(canon));
+                            let mut map = eff
+                                .get("lecture")
+                                .and_then(|v| v.as_object())
+                                .cloned()
+                                .unwrap_or_default();
+                            let already = map.values().any(|v| {
+                                v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&canon))
+                            });
+                            if !already {
+                                let base = slugify_folder(&canon);
+                                let mut alias = base.clone();
+                                let mut n = 2usize;
+                                while map.contains_key(&alias) {
+                                    alias = format!("{base}-{n}");
+                                    n += 1;
                                 }
+                                map.insert(alias, json!(canon));
                             }
-                            let mut patch = Map::new();
-                            if let Some(l) = cfg.get("lecture") {
-                                patch.insert("lecture".into(), l.clone());
-                            }
-                            let _ = save_config_patch(patch);
+                            let _ = crate::config::update_project_overrides(&proj_root, |m| {
+                                m.insert("lecture".to_string(), Value::Object(map));
+                            });
                         } else if req.kind == "ext_tool" && !req.target.is_empty() {
                             if let Some((srv_name, tool_name)) = req.target.split_once('/') {
-                                let mut cfg = crate::config::load_config();
-                                if let Some(srv_obj) = cfg
-                                    .get_mut("mcpServers")
-                                    .and_then(|m| m.get_mut(srv_name))
-                                    .and_then(|v| v.as_object_mut())
-                                {
-                                    let arr = srv_obj
-                                        .entry("autoTools")
-                                        .or_insert_with(|| json!([]))
-                                        .as_array_mut();
-                                    if let Some(list) = arr {
-                                        if !list.iter().any(|x| {
-                                            x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(tool_name))
-                                        }) {
-                                            list.push(json!(tool_name));
-                                        }
-                                    }
-                                    let mut patch = Map::new();
-                                    if let Some(m) = cfg.get("mcpServers") {
-                                        patch.insert("mcpServers".into(), m.clone());
-                                    }
-                                    let _ = save_config_patch(patch);
-                                } else {
-                                    let root = state.tool_ctx.project_root.read().unwrap().clone();
-                                    let _ = crate::config::update_project_overrides(&root, |m| {
-                                        if let Some(srv_obj) = m
-                                            .get_mut("mcpServers")
-                                            .and_then(|ms| ms.get_mut(srv_name))
-                                            .and_then(|v| v.as_object_mut())
-                                        {
-                                            let arr = srv_obj
-                                                .entry("autoTools")
-                                                .or_insert_with(|| json!([]))
-                                                .as_array_mut();
-                                            if let Some(list) = arr {
-                                                if !list.iter().any(|x| {
-                                                    x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(tool_name))
-                                                }) {
-                                                    list.push(json!(tool_name));
-                                                }
-                                            }
-                                        }
-                                    });
+                                let eff = crate::config::effective_config_for_project(&proj_root);
+                                let mut auto_list: Vec<Value> = eff
+                                    .get("mcpServers")
+                                    .and_then(|ms| ms.get(srv_name))
+                                    .and_then(|s| s.get("autoTools"))
+                                    .and_then(|v| v.as_array())
+                                    .cloned()
+                                    .unwrap_or_default();
+                                if !auto_list.iter().any(|x| {
+                                    x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(tool_name))
+                                }) {
+                                    auto_list.push(json!(tool_name));
                                 }
+                                let srv_key = srv_name.to_string();
+                                let _ = crate::config::update_project_overrides(&proj_root, |m| {
+                                    let ms = m
+                                        .entry("mcpServers".to_string())
+                                        .or_insert_with(|| Value::Object(Map::new()));
+                                    if !ms.is_object() {
+                                        *ms = Value::Object(Map::new());
+                                    }
+                                    if let Some(map) = ms.as_object_mut() {
+                                        let srv_obj = map
+                                            .entry(srv_key)
+                                            .or_insert_with(|| Value::Object(Map::new()));
+                                        if !srv_obj.is_object() {
+                                            *srv_obj = Value::Object(Map::new());
+                                        }
+                                        if let Some(obj) = srv_obj.as_object_mut() {
+                                            obj.insert("autoTools".to_string(), Value::Array(auto_list));
+                                        }
+                                    }
+                                });
                             }
                         } else if req.kind == "ext_server" && !req.target.is_empty() {
                             let approved_cfg = state
@@ -880,10 +1084,9 @@ async fn handle_admin(
                                 .get(&req.target)
                                 .cloned();
                             if let Some(srv_cfg) = approved_cfg {
-                                let root = state.tool_ctx.project_root.read().unwrap().clone();
                                 if let Ok(val) = serde_json::to_value(&srv_cfg) {
                                     let target_name = req.target.clone();
-                                    let _ = crate::config::update_project_overrides(&root, |m| {
+                                    let _ = crate::config::update_project_overrides(&proj_root, |m| {
                                         let ms = m
                                             .entry("mcpServers".to_string())
                                             .or_insert_with(|| Value::Object(Map::new()));
@@ -907,32 +1110,81 @@ async fn handle_admin(
             let ro = *state.tool_ctx.read_only.read().unwrap();
             let ds = *state.tool_ctx.disable_shell.read().unwrap();
             let sj = *state.tool_ctx.skip_jail.read().unwrap();
-            Json(json!({ "readOnly": ro, "disableShell": ds, "skipJail": sj })).into_response()
+            let apn = *state.tool_ctx.allow_private_network.read().unwrap();
+            let bm = state.tool_ctx.current_budget_ms();
+            let wt = state.tool_ctx.worktrees.lock().unwrap().enabled;
+            Json(json!({
+                "readOnly": ro,
+                "disableShell": ds,
+                "skipJail": sj,
+                "allowPrivateNetwork": apn,
+                "budgetAppelMs": bm,
+                "worktreeIsolation": wt,
+            }))
+            .into_response()
         }
         (Method::POST, "/api/settings") => {
             let b = parse_body();
+            let mut to_persist = Map::new();
             if let Some(v) = b.get("readOnly").and_then(|x| x.as_bool()) {
                 *state.tool_ctx.read_only.write().unwrap() = v;
+                to_persist.insert("readOnly".into(), json!(v));
             }
             if let Some(v) = b.get("disableShell").and_then(|x| x.as_bool()) {
                 *state.tool_ctx.disable_shell.write().unwrap() = v;
+                if state.tool_ctx.sandbox.is_none() {
+                    to_persist.insert("disableShell".into(), json!(v));
+                }
             }
             if let Some(v) = b.get("skipJail").and_then(|x| x.as_bool()) {
                 *state.tool_ctx.skip_jail.write().unwrap() = v;
+                if state.tool_ctx.sandbox.is_none() {
+                    to_persist.insert("skipJail".into(), json!(v));
+                }
+            }
+            if let Some(v) = b.get("allowPrivateNetwork").and_then(|x| x.as_bool()) {
+                *state.tool_ctx.allow_private_network.write().unwrap() = v;
+                to_persist.insert("allowPrivateNetwork".into(), json!(v));
+            }
+            if let Some(v) = b.get("budgetAppelMs").and_then(|x| x.as_u64()) {
+                let clamped = v.clamp(3_000, 60_000);
+                *state.tool_ctx.budget_ms.write().unwrap() = clamped;
+                to_persist.insert("budgetAppelMs".into(), json!(clamped));
+            }
+            if let Some(v) = b.get("worktreeIsolation").and_then(|x| x.as_bool()) {
+                state.tool_ctx.worktrees.lock().unwrap().enabled = v;
+                to_persist.insert("worktreeIsolation".into(), json!(v));
             }
             let ro = *state.tool_ctx.read_only.read().unwrap();
             let ds = *state.tool_ctx.disable_shell.read().unwrap();
             let sj = *state.tool_ctx.skip_jail.read().unwrap();
+            let apn = *state.tool_ctx.allow_private_network.read().unwrap();
+            let bm = state.tool_ctx.current_budget_ms();
+            let wt = state.tool_ctx.worktrees.lock().unwrap().enabled;
             let persist = b.get("persist").and_then(|x| x.as_bool()).unwrap_or(true);
-            if persist {
-                let mut patch = Map::new();
-                patch.insert("readOnly".into(), json!(ro));
-                if state.tool_ctx.sandbox.is_none() {
-                    patch.insert("disableShell".into(), json!(ds));
+            if persist && !to_persist.is_empty() {
+                let is_global = b.get("scope").and_then(|x| x.as_str()) == Some("global");
+                if is_global {
+                    let _ = save_config_patch(to_persist);
+                } else {
+                    let proj_root = state.tool_ctx.project_root.read().unwrap().clone();
+                    let _ = crate::config::update_project_overrides(&proj_root, |m| {
+                        for (k, v) in to_persist {
+                            m.insert(k, v);
+                        }
+                    });
                 }
-                let _ = save_config_patch(patch);
             }
-            Json(json!({ "success": true, "readOnly": ro, "disableShell": ds, "skipJail": sj })).into_response()
+            Json(json!({
+                "success": true,
+                "readOnly": ro,
+                "disableShell": ds,
+                "skipJail": sj,
+                "allowPrivateNetwork": apn,
+                "budgetAppelMs": bm,
+                "worktreeIsolation": wt,
+            }))
+            .into_response()
         }
         (Method::POST, "/api/set-project") => {
             if state.tool_ctx.sandbox.is_some() {
@@ -954,6 +1206,7 @@ async fn handle_admin(
             }
             let canon = fs::canonicalize(&pb).unwrap_or(pb);
             *state.tool_ctx.project_root.write().unwrap() = canon.clone();
+            state.reload_effective_project_settings(&canon);
             state.tool_ctx.scene.lock().unwrap().switch_project(&canon);
             let recents = add_recent_project(&canon.to_string_lossy());
             *state.recent_projects.write().unwrap() = recents;
@@ -967,10 +1220,25 @@ async fn handle_admin(
                 return Json(json!({ "success": false, "error": format!("Unknown tunnel mode: {mode}") })).into_response();
             }
             stop_tunnel(&state.tunnel);
-            let mut patch = Map::new();
-            patch.insert("tunnel".into(), json!(mode));
-            let _ = save_config_patch(patch);
-            let res = start_tunnel(state.tunnel.clone(), mode, state.port, state.token.clone(), state.url_slug.clone()).await;
+            let proj_root = state.tool_ctx.project_root.read().unwrap().clone();
+            if b.get("scope").and_then(|x| x.as_str()) == Some("global") {
+                let mut patch = Map::new();
+                patch.insert("tunnel".into(), json!(mode));
+                let _ = save_config_patch(patch);
+            } else {
+                let _ = crate::config::update_project_overrides(&proj_root, |m| {
+                    m.insert("tunnel".into(), json!(mode));
+                });
+            }
+            let res = start_tunnel(
+                state.tunnel.clone(),
+                mode,
+                state.port,
+                state.token.clone(),
+                state.url_slug.clone(),
+                Some(&proj_root),
+            )
+            .await;
             let tun = state.tunnel.lock().unwrap();
             let err = res
                 .err()
@@ -1006,12 +1274,8 @@ async fn handle_admin(
         (Method::POST, "/api/undo") => {
             let b = parse_body();
             let id = b.get("id").and_then(|v| v.as_u64());
-            let root = state.tool_ctx.project_root.read().unwrap().clone();
-            let sj = *state.tool_ctx.skip_jail.read().unwrap();
-            let ds = *state.tool_ctx.disable_shell.read().unwrap();
-            let _guard = state.tool_ctx.write_lock.lock().unwrap();
-            match undo_change(&root, &state.tool_ctx.current_read_only_folders(), sj, ds, id) {
-                Ok((_, msg, _)) => Json(json!({ "success": true, "message": msg })).into_response(),
+            match undo_change_with_scene(&state.tool_ctx, id, "") {
+                Ok(msg) => Json(json!({ "success": true, "message": msg })).into_response(),
                 Err(e) => Json(json!({ "success": false, "error": e.to_string() })).into_response(),
             }
         }
@@ -1024,11 +1288,52 @@ async fn handle_admin(
                 (StatusCode::NOT_FOUND, Json(json!({ "success": false, "error": "Unknown job" }))).into_response()
             }
         }
+        (Method::GET, "/api/worktrees") => {
+            let root = state.tool_ctx.project_root.read().unwrap().clone();
+            let wt = state.tool_ctx.worktrees.lock().unwrap();
+            Json(json!({
+                "enabled": wt.enabled,
+                "worktrees": wt.list_info(&root),
+            }))
+            .into_response()
+        }
+        (Method::POST, "/api/worktrees/cleanup") => {
+            let b = parse_body();
+            let sid = b
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let force = b.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            let delete_branch = b
+                .get("deleteBranch")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut wt = state.tool_ctx.worktrees.lock().unwrap();
+            if let Some(id) = sid {
+                match wt.cleanup_session(id, force, delete_branch) {
+                    Ok(Some(outcome)) => Json(json!({ "success": true, "results": [outcome] })).into_response(),
+                    Ok(None) => (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "success": false, "error": "Unknown session worktree" })),
+                    )
+                        .into_response(),
+                    Err(e) => Json(json!({ "success": false, "error": e.to_string() })).into_response(),
+                }
+            } else {
+                let results = wt.cleanup_all(force, delete_branch);
+                Json(json!({ "success": true, "results": results })).into_response()
+            }
+        }
         (Method::POST, "/api/shutdown") => {
             let port = state.port;
             let tun = state.tunnel.clone();
+            let lsp = Arc::clone(&state.tool_ctx.lsp);
+            let worktrees = Arc::clone(&state.tool_ctx.worktrees);
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(50)).await;
+                lsp.shutdown_all().await;
+                let _ = worktrees.lock().unwrap().cleanup_all(false, false);
                 stop_tunnel(&tun);
                 let _ = fs::remove_file(admin_file(port));
                 std::process::exit(0);
@@ -1052,7 +1357,7 @@ async fn handle_mcp(
             let b: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
             let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = b.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let deadline = Instant::now() + Duration::from_millis(state.tool_ctx.budget_ms);
+            let deadline = Instant::now() + Duration::from_millis(state.tool_ctx.current_budget_ms());
             match execute_tool(&state.tool_ctx, name, args, deadline, "").await {
                 Ok(result) => Json(json!({ "success": true, "result": result })).into_response(),
                 Err(e) => (
@@ -1194,8 +1499,9 @@ async fn handle_mcp(
                 .unwrap_or("");
             if !accept.contains("text/event-stream") {
                 let sj = *state.tool_ctx.skip_jail.read().unwrap();
+                let apn = *state.tool_ctx.allow_private_network.read().unwrap();
                 let tm = state.tool_ctx.active_trust_mode();
-                let tools = tool_definitions(sj, state.tool_ctx.sandbox.is_some(), &tm);
+                let tools = tool_definitions(sj, state.tool_ctx.sandbox.is_some(), apn, &tm);
                 let names: Vec<String> = tools
                     .iter()
                     .filter_map(|t| t["name"].as_str().map(|s| s.to_string()))
@@ -1217,23 +1523,43 @@ async fn handle_mcp(
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| random_hex(16));
             let (tx, rx) = mpsc::unbounded_channel::<String>();
-            state.hub.lock().unwrap().touch_session(&sid, None, None);
-            state.hub.lock().unwrap().sse_senders.insert(sid.clone(), tx);
+            {
+                let mut hub = state.hub.lock().unwrap();
+                hub.touch_session(&sid, None, None);
+                hub.sse_senders.insert(sid.clone(), tx.clone());
+            }
+            let guard = SseDisconnectGuard {
+                hub: Arc::clone(&state.hub),
+                sid,
+                tx,
+                remove_token: false,
+            };
 
             let init_comment = tokio_stream::once(Ok::<Event, std::convert::Infallible>(
                 Event::default().comment("connected"),
             ));
-            let msg_stream = UnboundedReceiverStream::new(rx)
-                .map(|data| Ok::<Event, std::convert::Infallible>(Event::default().event("message").data(data)));
+            let msg_stream = UnboundedReceiverStream::new(rx).map(move |data| {
+                let _keep = &guard;
+                Ok::<Event, std::convert::Infallible>(Event::default().event("message").data(data))
+            });
             Sse::new(init_comment.chain(msg_stream))
                 .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping"))
                 .into_response()
         }
         (Method::DELETE, "/mcp") => {
             if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-                let mut hub = state.hub.lock().unwrap();
-                hub.sessions.remove(sid);
-                hub.sse_senders.remove(sid);
+                {
+                    let mut hub = state.hub.lock().unwrap();
+                    hub.sessions.remove(sid);
+                    hub.sse_senders.remove(sid);
+                    hub.sse_tokens.remove(sid);
+                }
+                let _ = state
+                    .tool_ctx
+                    .worktrees
+                    .lock()
+                    .unwrap()
+                    .cleanup_session(sid, false, false);
             }
             StatusCode::OK.into_response()
         }
@@ -1243,9 +1569,15 @@ async fn handle_mcp(
             let (tx, rx) = mpsc::unbounded_channel::<String>();
             {
                 let mut hub = state.hub.lock().unwrap();
-                hub.sse_senders.insert(sid.clone(), tx);
+                hub.sse_senders.insert(sid.clone(), tx.clone());
                 hub.sse_tokens.insert(sid.clone(), sse_tok.clone());
             }
+            let guard = SseDisconnectGuard {
+                hub: Arc::clone(&state.hub),
+                sid: sid.clone(),
+                tx,
+                remove_token: true,
+            };
             let endpoint = match &state.url_slug {
                 Some(slug) => format!("/{slug}/messages?token={sse_tok}&sessionId={sid}"),
                 None => format!("/messages?token={sse_tok}&sessionId={sid}"),
@@ -1253,15 +1585,30 @@ async fn handle_mcp(
             let init_stream = tokio_stream::once(Ok::<Event, std::convert::Infallible>(
                 Event::default().event("endpoint").data(endpoint),
             ));
-            let msg_stream = UnboundedReceiverStream::new(rx)
-                .map(|data| Ok::<Event, std::convert::Infallible>(Event::default().event("message").data(data)));
+            let msg_stream = UnboundedReceiverStream::new(rx).map(move |data| {
+                let _keep = &guard;
+                Ok::<Event, std::convert::Infallible>(Event::default().event("message").data(data))
+            });
             Sse::new(init_stream.chain(msg_stream))
                 .keep_alive(KeepAlive::new().interval(Duration::from_secs(25)).text("ping"))
                 .into_response()
         }
         (Method::POST, "/messages") => {
             let sid = query.get("sessionId").cloned().unwrap_or_default();
-            let msg: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let msg: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(_) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": null,
+                            "error": { "code": -32700, "message": "Parse error" }
+                        })),
+                    )
+                        .into_response();
+                }
+            };
             if !sid.is_empty() {
                 state.hub.lock().unwrap().touch_session(&sid, None, None);
             }
@@ -1277,5 +1624,29 @@ async fn handle_mcp(
             StatusCode::ACCEPTED.into_response()
         }
         _ => (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response(),
+    }
+}
+
+struct SseDisconnectGuard {
+    hub: Arc<Mutex<SessionHub>>,
+    sid: String,
+    tx: mpsc::UnboundedSender<String>,
+    remove_token: bool,
+}
+
+impl Drop for SseDisconnectGuard {
+    fn drop(&mut self) {
+        if let Ok(mut hub) = self.hub.lock() {
+            let should_remove = hub
+                .sse_senders
+                .get(&self.sid)
+                .is_some_and(|cur| cur.same_channel(&self.tx));
+            if should_remove {
+                hub.sse_senders.remove(&self.sid);
+                if self.remove_token {
+                    hub.sse_tokens.remove(&self.sid);
+                }
+            }
+        }
     }
 }

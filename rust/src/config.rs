@@ -209,10 +209,10 @@ pub fn merge_project_config(global: &Map<String, Value>, proj: &Map<String, Valu
                 continue;
             }
         }
-        if k == "mcpServers" {
+        if k == "mcpServers" || k == "lspServers" || k == "sandbox" {
             if let Some(proj_srvs) = v.as_object() {
                 let mut merged_srvs = out
-                    .get("mcpServers")
+                    .get(k)
                     .and_then(|s| s.as_object())
                     .cloned()
                     .unwrap_or_default();
@@ -229,7 +229,7 @@ pub fn merge_project_config(global: &Map<String, Value>, proj: &Map<String, Valu
                         merged_srvs.insert(sk.clone(), sv.clone());
                     }
                 }
-                out.insert("mcpServers".to_string(), Value::Object(merged_srvs));
+                out.insert(k.clone(), Value::Object(merged_srvs));
                 continue;
             }
         }
@@ -249,10 +249,28 @@ pub fn effective_config_for_project(project_root: &Path) -> Map<String, Value> {
     merge_project_config(&global, &proj)
 }
 
+pub fn load_sandbox_overrides_for_project(project_root: &Path) -> Map<String, Value> {
+    load_project_overrides_from(&load_config(), project_root)
+        .get("sandbox")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub fn effective_worktree_isolation(cfg: &Map<String, Value>) -> bool {
+    if let Some(b) = cfg.get("worktreeIsolation").and_then(|v| v.as_bool()) {
+        return b;
+    }
+    cfg.get("sandbox")
+        .and_then(|s| s.get("worktreeParSeance"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 pub fn count_project_overrides(proj: &Map<String, Value>) -> usize {
     let mut n = 0usize;
     for (k, v) in proj {
-        if k == "rules" || k == "mcpServers" {
+        if k == "rules" || k == "mcpServers" || k == "lspServers" || k == "sandbox" {
             if let Some(sub) = v.as_object() {
                 n += sub.len();
                 continue;
@@ -271,6 +289,12 @@ pub fn project_override_badges(proj: &Map<String, Value>) -> Vec<String> {
     if proj.get("disableShell").and_then(|v| v.as_bool()) == Some(false) {
         badges.push("shell".to_string());
     }
+    if proj.get("allowPrivateNetwork").and_then(|v| v.as_bool()) == Some(true) {
+        badges.push("lan".to_string());
+    }
+    if proj.get("skipJail").and_then(|v| v.as_bool()) == Some(true) {
+        badges.push("no-jail".to_string());
+    }
     if let Some(tm) = proj.get("trustMode").and_then(|v| v.as_str()) {
         badges.push(format!("trust:{}", normalize_trust_mode(tm)));
     }
@@ -288,6 +312,23 @@ pub fn project_override_badges(proj: &Map<String, Value>) -> Vec<String> {
         .is_some_and(|m| !m.is_empty())
     {
         badges.push("mcp".to_string());
+    }
+    if proj
+        .get("lspServers")
+        .and_then(|m| m.as_object())
+        .is_some_and(|m| !m.is_empty())
+    {
+        badges.push("lsp".to_string());
+    }
+    if proj
+        .get("sandbox")
+        .and_then(|m| m.as_object())
+        .is_some_and(|m| !m.is_empty())
+    {
+        badges.push("sandbox".to_string());
+    }
+    if effective_worktree_isolation(proj) {
+        badges.push("worktree".to_string());
     }
     badges
 }
@@ -374,6 +415,20 @@ pub fn update_project_overrides(
         .is_some_and(|m| m.is_empty())
     {
         proj_map.remove("mcpServers");
+    }
+    if proj_map
+        .get("lspServers")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| m.is_empty())
+    {
+        proj_map.remove("lspServers");
+    }
+    if proj_map
+        .get("sandbox")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| m.is_empty())
+    {
+        proj_map.remove("sandbox");
     }
 
     let projects = cfg
@@ -764,6 +819,35 @@ pub struct ExternalMcpServerConfig {
     pub timeout_ms: u64,
 }
 
+fn default_lsp_timeout_ms() -> u64 {
+    12_000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LspServerConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub language_ids: Vec<String>,
+    #[serde(default)]
+    pub initialization_options: Option<Value>,
+    #[serde(default)]
+    pub settings: Option<Value>,
+    #[serde(default = "default_lsp_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RulesConfig {
@@ -777,6 +861,10 @@ pub struct RulesConfig {
     pub blocked_commands: Vec<String>,
     #[serde(default = "default_true")]
     pub block_unsafe_git: bool,
+    #[serde(default)]
+    pub allow_secret_files: bool,
+    #[serde(default)]
+    pub allow_unsafe_host_git: bool,
     #[serde(default = "default_true")]
     pub auto_discover_skills: bool,
     #[serde(default)]
@@ -805,6 +893,8 @@ impl Default for RulesConfig {
             warn_on_read: Vec::new(),
             blocked_commands: Vec::new(),
             block_unsafe_git: true,
+            allow_secret_files: false,
+            allow_unsafe_host_git: false,
             auto_discover_skills: true,
             skill_dirs: Vec::new(),
             auto_discover_mcp: true,
@@ -969,6 +1059,96 @@ pub fn current_mcp_servers_for_project(
     fresh
 }
 
+fn parse_lsp_servers_value(raw_val: Option<Value>) -> HashMap<String, LspServerConfig> {
+    let Some(Value::Object(obj)) = raw_val else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for (name, val) in obj {
+        let valid = !name.trim().is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        if !valid {
+            continue;
+        }
+        if let Ok(mut cfg) = serde_json::from_value::<LspServerConfig>(val) {
+            cfg.command = cfg.command.trim().to_string();
+            cfg.cwd = cfg.cwd.trim().to_string();
+            cfg.extensions = clean_rule_list(cfg.extensions)
+                .into_iter()
+                .map(|e| {
+                    let low = e.to_ascii_lowercase();
+                    if low.starts_with('.') {
+                        low
+                    } else {
+                        format!(".{low}")
+                    }
+                })
+                .collect();
+            cfg.language_ids = clean_rule_list(cfg.language_ids)
+                .into_iter()
+                .map(|l| l.to_ascii_lowercase())
+                .collect();
+            if cfg.timeout_ms == 0 {
+                cfg.timeout_ms = default_lsp_timeout_ms();
+            }
+            out.insert(name, cfg);
+        }
+    }
+    out
+}
+
+pub fn load_lsp_servers() -> HashMap<String, LspServerConfig> {
+    let raw_val: Option<Value> = std::env::var("EASY_MCP_LSP_SERVERS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .or_else(|| load_config().get("lspServers").cloned());
+    parse_lsp_servers_value(raw_val)
+}
+
+pub fn load_lsp_servers_for_project(project_root: &Path) -> HashMap<String, LspServerConfig> {
+    let raw_val: Option<Value> = std::env::var("EASY_MCP_LSP_SERVERS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .or_else(|| effective_config_for_project(project_root).get("lspServers").cloned());
+    parse_lsp_servers_value(raw_val)
+}
+
+pub fn current_lsp_servers_for_project(
+    project_root: &Path,
+) -> Arc<HashMap<String, LspServerConfig>> {
+    if std::env::var("EASY_MCP_LSP_SERVERS")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Arc::new(load_lsp_servers_for_project(project_root));
+    }
+    type CacheEntry = (
+        PathBuf,
+        Option<SystemTime>,
+        u64,
+        Arc<HashMap<String, LspServerConfig>>,
+    );
+    static CACHE: OnceLock<Mutex<HashMap<String, CacheEntry>>> = OnceLock::new();
+    let cfg_path = config_file();
+    let mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+    let epoch = CONFIG_GEN.load(Ordering::SeqCst);
+    let key = normalize_project_key(project_root);
+    let mut guard = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    if let Some((p, cached_m, cached_g, map)) = guard.get(&key) {
+        if *p == cfg_path && *cached_m == mtime && *cached_g == epoch {
+            return Arc::clone(map);
+        }
+    }
+    let fresh = Arc::new(load_lsp_servers_for_project(project_root));
+    guard.insert(key, (cfg_path, mtime, epoch, Arc::clone(&fresh)));
+    fresh
+}
+
+#[allow(dead_code)]
 pub fn current_rules() -> Arc<RulesConfig> {
     if std::env::var("EASY_MCP_RULES")
         .ok()
@@ -1269,11 +1449,21 @@ mod tests {
     fn remove_nested_value_prunes_empty_parent_objects() {
         let mut obj: Map<String, Value> = serde_json::from_value(serde_json::json!({
             "rules": { "extraInstructions": "only me" },
+            "sandbox": { "moteur": "wsl-bwrap", "worktreeParSeance": true },
             "readOnly": true
         }))
         .unwrap();
         assert!(remove_nested_value(&mut obj, "rules.extraInstructions"));
         assert!(!obj.contains_key("rules"));
+        assert_eq!(count_project_overrides(&obj), 3);
+        let badges = project_override_badges(&obj);
+        assert!(badges.contains(&"ro".to_string()));
+        assert!(badges.contains(&"sandbox".to_string()));
+        assert!(badges.contains(&"worktree".to_string()));
+        assert!(effective_worktree_isolation(&obj));
+        assert!(remove_nested_value(&mut obj, "sandbox.moteur"));
+        assert!(remove_nested_value(&mut obj, "sandbox.worktreeParSeance"));
+        assert!(!obj.contains_key("sandbox"));
         assert_eq!(count_project_overrides(&obj), 1);
     }
 }

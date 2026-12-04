@@ -527,6 +527,12 @@
             <span></span>
             <p class="aide doux" data-t="ui.session.skip_jail_help">Dangerous: the agent can access the whole computer. Applies to this session only.</p>
           </div>
+          <div class="ligne ligne-toggle ligne-warn" id="ligne-reseau">
+            <label for="mcp-reseau" data-t="ui.session.private_net">Local network (fetch_url)</label>
+            <input type="checkbox" class="interrupteur" id="mcp-reseau" data-mcp="allowPrivateNetwork">
+            <span></span>
+            <p class="aide doux" data-t="ui.session.private_net_help">Allow HTTP/HTTPS requests to LAN IPs (192.168.x.x, localhost, Tailscale).</p>
+          </div>
           <div class="section-titre-badge">
             <h3 data-t="ui.session.jobs">Running jobs</h3>
             <span class="compte-pill" id="taches-compte">0</span>
@@ -583,15 +589,16 @@
         <button type="button" class="mini-btn" id="btn-reset-all-projet" hidden data-t="ui.settings.reset_all_project">Reset all</button>
       </div>
       <p id="scope-hint" class="doux reglages-scope-hint" data-t="ui.settings.scope_hint_global">These defaults apply to every project unless overridden per project.</p>
-      <div class="reglages-project-tools" id="reglages-project-tools" hidden>
+      <div class="reglages-project-tools" id="reglages-project-tools">
         <div class="reglages-presets">
           <span class="doux" data-t="ui.settings.presets_label">Quick presets:</span>
           <button type="button" class="mini-btn" data-preset="audit" data-t="ui.settings.preset_audit">🔒 Audit (RO)</button>
           <button type="button" class="mini-btn" data-preset="dev" data-t="ui.settings.preset_dev">↺ Dev auto</button>
           <button type="button" class="mini-btn" data-preset="full" data-t="ui.settings.preset_full">⚡ Full trust</button>
+          <button type="button" class="mini-btn" data-preset="unrestricted" data-t="ui.settings.preset_unrestricted">🔓 Unrestricted</button>
           <button type="button" class="mini-btn" data-preset="inherit" data-t="ui.settings.preset_inherit">Inherit global</button>
         </div>
-        <div class="reglages-clone">
+        <div class="reglages-clone" id="reglages-clone">
           <select id="select-clone-projet" aria-label="Clone from"></select>
           <button type="button" class="mini-btn" id="btn-clone-projet" data-t="ui.settings.clone_btn">Copy</button>
         </div>
@@ -721,6 +728,48 @@
               <option value="deny" data-t="ui.settings.mcp_policy_deny">Deny</option>
             </select>
             <button type="button" class="mini-btn principal" id="btn-mcp-import-json" data-t="ui.settings.mcp_json_import_btn">Import snippet</button>
+          </div>
+        </div>
+      </details>
+    </details>
+
+    <details class="carte groupe-reglages" id="carte-lsp-serveurs">
+      <summary>
+        <h2 data-t="ui.settings.lsp_title">LSP servers (code_intel per language)</h2>
+        <span class="compte-pill" id="lsp-srv-compte">0</span>
+      </summary>
+      <p class="doux" data-t="ui.settings.lsp_help">Configure Language Server Protocol servers (diagnostics, definitions, references, hover) globally or per project. Binaries on PATH are auto-detected by default.</p>
+
+      <div class="mcp-ext-section">
+        <div class="mcp-ext-subhead">
+          <h3 data-t="ui.settings.lsp_configured_title">Configured LSP servers</h3>
+        </div>
+        <div id="liste-lsp-configures" class="liste-mcp-ext"></div>
+      </div>
+
+      <div class="mcp-ext-section">
+        <div class="mcp-ext-subhead">
+          <h3 data-t="ui.settings.lsp_detected_title">Auto-detected on PATH</h3>
+        </div>
+        <div id="liste-lsp-detectes" class="liste-mcp-ext"></div>
+      </div>
+
+      <details class="mcp-add-details" id="lsp-add-details">
+        <summary data-t="ui.settings.lsp_add_title">+ Add / override an LSP server</summary>
+        <div class="mcp-add-form">
+          <div class="mcp-form-row">
+            <input id="lsp-in-name" type="text" data-t-placeholder="ui.settings.lsp_name_ph" placeholder="Name (e.g. rust, typescript, python, custom)" autocomplete="off">
+            <input id="lsp-in-cmd" type="text" data-t-placeholder="ui.settings.lsp_cmd_ph" placeholder="Command (e.g. rust-analyzer, typescript-language-server)" autocomplete="off">
+            <input id="lsp-in-args" type="text" data-t-placeholder="ui.settings.lsp_args_ph" placeholder="Arguments (e.g. --stdio)" autocomplete="off">
+            <input id="lsp-in-timeout" type="number" min="1000" max="60000" value="12000" title="Timeout (ms)">
+          </div>
+          <div class="mcp-form-row">
+            <input id="lsp-in-ext" type="text" data-t-placeholder="ui.settings.lsp_ext_ph" placeholder="Extensions (e.g. .rs, .ts, .py)" autocomplete="off">
+            <input id="lsp-in-lang" type="text" data-t-placeholder="ui.settings.lsp_lang_ph" placeholder="Language IDs (e.g. rust, typescript)" autocomplete="off">
+            <input id="lsp-in-cwd" type="text" data-t-placeholder="ui.settings.lsp_cwd_ph" placeholder="Working directory (optional)" autocomplete="off">
+          </div>
+          <div class="mcp-form-foot">
+            <button type="button" class="mini-btn principal" id="btn-lsp-save" data-t="ui.settings.lsp_add_btn">+ Save LSP</button>
           </div>
         </div>
       </details>
