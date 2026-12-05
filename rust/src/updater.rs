@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::config::{easy_mcp_home, write_atomic, APP_VERSION};
 use crate::security::safe_equal;
 
-pub const GITHUB_REPO: &str = "aznan-triks/rebound-mcp";
+pub const GITHUB_REPO: &str = "BaJell3/rebound-mcp";
 const CACHE_TTL_SECS: i64 = 86_400;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

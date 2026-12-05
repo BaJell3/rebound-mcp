@@ -1,6 +1,6 @@
 # LLM Guide — Installing, Configuring, and Operating `rebound-mcp`
 
-This guide is written for AI agents (Claude Code, Codex, Gemini CLI, Cursor, or any connected web AI) when a user—referred to below as **the owner**—delegates installing, configuring, troubleshooting, or working through **`rebound-mcp`** (v3.12.0, hardened MIT fork of `mrkaylabs/easy-mcp`). See [llms.txt](llms.txt) for a compact index.
+This guide is written for AI agents (Claude Code, Codex, Gemini CLI, Cursor, or any connected web AI) when a user—referred to below as **the owner**—delegates installing, configuring, troubleshooting, or working through **`rebound-mcp`** (v3.12.1, hardened MIT fork of `mrkaylabs/easy-mcp`). See [llms.txt](llms.txt) for a compact index.
 
 Follow setup steps in order. Verify every **Done when** check by reading real command output, never by assumption.
 
@@ -44,8 +44,8 @@ Follow setup steps in order. Verify every **Done when** check by reading real co
 Pick one:
 
 1. **Prebuilt binary (recommended on Linux, macOS, and Windows):**
-   - **Linux / macOS:** run `curl -fsSL https://raw.githubusercontent.com/aznan-triks/rebound-mcp/main/install.sh | sh` (downloads the matching archive for `linux-x64`, `linux-arm64`, `macos-arm64`, or `macos-x64` and verifies `SHA256SUMS.txt`).
-   - **Windows:** download `rebound-mcp-windows-x64.exe` and `SHA256SUMS.txt` from the GitHub Releases of `aznan-triks/rebound-mcp` and verify the SHA-256 hash before running.
+   - **Linux / macOS:** run `curl -fsSL https://raw.githubusercontent.com/BaJell3/rebound-mcp/main/install.sh | sh` (downloads the matching archive for `linux-x64`, `linux-arm64`, `macos-arm64`, or `macos-x64` and verifies `SHA256SUMS.txt`).
+   - **Windows:** download `rebound-mcp-windows-x64.exe` and `SHA256SUMS.txt` from the GitHub Releases of `BaJell3/rebound-mcp` and verify the SHA-256 hash before running.
 2. **Build native Rust binary from source (Linux / macOS / Windows):**
    - On Debian/Ubuntu Linux, first install GUI/tray headers: `sudo apt-get install -y pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev bubblewrap`.
    ```bash

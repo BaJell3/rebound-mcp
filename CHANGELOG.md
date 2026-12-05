@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.12.1] - 2026-12-05
+
+### Changed
+
+**Plain words**:
+- Updates and installs now come from this fork, `BaJell3/rebound-mcp`, so new versions keep its changes (the original project stays credited).
+- A release is published even if some platforms fail to build, so the Windows and Linux files are still available.
+
+**Technical**:
+- `GITHUB_REPO` in `rust/src/updater.rs`, the update check in `easy-mcp.js`, `REPO` in `install.sh`, the install links in `README.md` / `LLM-GUIDE.md` and the `nat.s110` text now point to `BaJell3/rebound-mcp`.
+- `.github/workflows/release.yml`: the publish job runs with `if: always() && needs.build.result != 'skipped'`.
+
 ## [3.12.0] - 2026-12-05
 
 ### Added

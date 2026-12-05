@@ -1,6 +1,6 @@
 {
   "name": "rebound-mcp",
-  "version": "3.12.0",
+  "version": "3.12.1",
   "description": "rebound-mcp (hardened fork of mrkaylabs/easy-mcp): connect a local project folder to web AI clients over MCP, with undo history, isolated Docker sandbox, and live Studio.",
   "main": "easy-mcp.js",
   "bin": {

@@ -5,7 +5,7 @@
 # a Linux desktop launcher when a GUI session is present.
 set -eu
 
-REPO="${REBOUND_MCP_REPO:-aznan-triks/rebound-mcp}"
+REPO="${REBOUND_MCP_REPO:-BaJell3/rebound-mcp}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${VERSION:-latest}"
 

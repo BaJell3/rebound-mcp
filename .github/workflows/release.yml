@@ -88,6 +88,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
+    if: ${{ always() && needs.build.result != 'skipped' }}
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -99,7 +100,7 @@ jobs:
       - name: Compute SHA256SUMS.txt
         run: |
           cd all-assets
-          sha256sum rebound-mcp-* | sort -k2 > SHA256SUMS.txt
+          ls; sha256sum rebound-mcp-* | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Upload assets to GitHub Release
         env:

@@ -1,6 +1,6 @@
 # rebound-mcp
 
-> Hardened MIT fork of `mrkaylabs/easy-mcp` (v3.12.0) connecting a local project folder to web AI clients (Gemini Web, Claude.ai, ChatGPT, Mistral Le Chat, Perplexity, Cursor, VS Code) over standard MCP connectors, with undo history, a native multi-project Studio UI, per-project settings overrides, persistent LSP `code_intel`, per-session Git worktree isolation, isolated Windows Docker / WSL2+bubblewrap sandboxes, and an Agent Harness (idempotent retries, `apply_patch`, `plan_manage`, typed shell-free `run_task`, MCP Resources, local OCR screenshot bridge, and progressive `ext_search`/`ext_call` proxying).
+> Hardened MIT fork of `mrkaylabs/easy-mcp` (v3.12.1) connecting a local project folder to web AI clients (Gemini Web, Claude.ai, ChatGPT, Mistral Le Chat, Perplexity, Cursor, VS Code) over standard MCP connectors, with undo history, a native multi-project Studio UI, per-project settings overrides, persistent LSP `code_intel`, per-session Git worktree isolation, isolated Windows Docker / WSL2+bubblewrap sandboxes, and an Agent Harness (idempotent retries, `apply_patch`, `plan_manage`, typed shell-free `run_task`, MCP Resources, local OCR screenshot bridge, and progressive `ext_search`/`ext_call` proxying).
 
 ## Primary Guides for AI Agents
 

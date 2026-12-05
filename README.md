@@ -69,11 +69,11 @@ Run `rebound-mcp` (or `easy-mcp ui`) to open the **rebound-mcp** Studio UI, or `
 
 - **Linux (x64 / arm64) & macOS (Apple Silicon / Intel):**
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/aznan-triks/rebound-mcp/main/install.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/BaJell3/rebound-mcp/main/install.sh | sh
   ```
   Downloads the matching release archive (`rebound-mcp-linux-x64.tar.gz`, `rebound-mcp-linux-arm64.tar.gz`, `rebound-mcp-macos-arm64.tar.gz`, or `rebound-mcp-macos-x64.tar.gz`), verifies `SHA256SUMS.txt`, installs `~/.local/bin/rebound-mcp`, and creates a Linux `.desktop` launcher.
 - **Windows (x64):**
-  Download **`rebound-mcp-windows-x64.exe`** (and `SHA256SUMS.txt`) from the [latest GitHub Release](https://github.com/aznan-triks/rebound-mcp/releases/latest) and run it directly.
+  Download **`rebound-mcp-windows-x64.exe`** (and `SHA256SUMS.txt`) from the [latest GitHub Release](https://github.com/BaJell3/rebound-mcp/releases/latest) and run it directly.
 
 No Node.js or Rust install required: the binary bundles the full **rebound-mcp** Studio UI (Projects, Studio, Session, Settings, per-project overrides, LSP & external MCP hub, sandbox controller). On headless Linux (SSH / no `DISPLAY` or `WAYLAND_DISPLAY`), it automatically falls back to serving the Studio dashboard over localhost HTTP.
 
