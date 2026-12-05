@@ -1,6 +1,6 @@
 # LLM Guide — Installing, Configuring, and Operating `rebound-mcp`
 
-This guide is written for AI agents (Claude Code, Codex, Gemini CLI, Cursor, or any connected web AI) when a user—referred to below as **the owner**—delegates installing, configuring, troubleshooting, or working through **`rebound-mcp`** (v3.11.0, hardened MIT fork of `mrkaylabs/easy-mcp`). See [llms.txt](llms.txt) for a compact index.
+This guide is written for AI agents (Claude Code, Codex, Gemini CLI, Cursor, or any connected web AI) when a user—referred to below as **the owner**—delegates installing, configuring, troubleshooting, or working through **`rebound-mcp`** (v3.12.0, hardened MIT fork of `mrkaylabs/easy-mcp`). See [llms.txt](llms.txt) for a compact index.
 
 Follow setup steps in order. Verify every **Done when** check by reading real command output, never by assumption.
 

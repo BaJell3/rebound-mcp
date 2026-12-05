@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.12.0] - 2026-12-05
+
+### Added
+
+**Plain words**:
+- New **MODULAR Neon** theme (7th theme, pick it in the top bar): dark cyan / magenta HUD look with a discreet grid, two soft glows, spaced small-caps headings, a cyan-to-magenta rule on cards, and server states (on / starting / stopping / cleaning / error / off) told apart by color at a glance.
+
+**Technical**:
+- Added the `[data-theme="modular-neon"]` block (variables, `.deco` glows, `.barre`/`.carte` `::before` rule, per-`data-etat` colors, tabs, primary button, Studio and terminal overrides) to `interface/themes.css` and its entry to `reglages/themes.json`; both are embedded in the Rust binary through `include_bytes!` in `rust/src/ui.rs`.
+- Updated the theme count in `interface/textes.json` (FR/EN) and bumped the version to 3.12.0 in `package.json`, `rust/Cargo.toml`, `rust/Cargo.lock`, `llms.txt` and `LLM-GUIDE.md`.
+
 ## [3.11.0] - 2026-12-05
 
 ### Added

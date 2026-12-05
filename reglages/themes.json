@@ -5,6 +5,7 @@
     { "id": "unity-editor", "nom": "Unity Editor" },
     { "id": "serendale", "nom": "Serendale Dark Gradient" },
     { "id": "dashdark-x", "nom": "DashDark X" },
-    { "id": "bankdash", "nom": "BankDash (light)" }
+    { "id": "bankdash", "nom": "BankDash (light)" },
+    { "id": "modular-neon", "nom": "MODULAR Neon" }
   ]
 }
