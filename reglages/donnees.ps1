@@ -78,6 +78,10 @@ $Champs = @(
      Aide = 'cfg.auto_mcp.help' }
   @{ Fichier = 'easy'; Cle = 'rules.mcpConfigFiles'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.mcp_config_files.label'; Type = 'liste'; Requis = $false
      Aide = 'cfg.mcp_config_files.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.ocrExternalImages'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.ocr_ext_images.label'; Type = 'oui-non'; Requis = $true; Defaut = $true
+     Aide = 'cfg.ocr_ext_images.help' }
+  @{ Fichier = 'easy'; Cle = 'rules.passExternalImages'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.pass_ext_images.label'; Type = 'oui-non'; Requis = $true; Defaut = $false
+     Aide = 'cfg.pass_ext_images.help' }
   @{ Fichier = 'easy'; Cle = 'rules.blockedPaths'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.blocked_paths.label'; Type = 'liste'; Requis = $false
      Aide = 'cfg.blocked_paths.help' }
   @{ Fichier = 'easy'; Cle = 'rules.readOnlyFiles'; Groupe = 'cfg.group.rules'; Libelle = 'cfg.readonly_files.label'; Type = 'liste'; Requis = $false

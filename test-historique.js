@@ -1,15 +1,14 @@
 // Test of the safety net (history + undo_change) and file tools added in 3.0: local server, disposable folder.
 const { spawn } = require('child_process');
-const fs = require('fs'), os = require('os'), path = require('path');
+const fs = require('fs'), os = require('os'), path = require('path'), net = require('net');
 const SERVER = path.join(__dirname, 'server.js');
-const PORT = 9499, TOKEN = 'c'.repeat(48);
+const TOKEN = 'c'.repeat(48);
+const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); s.on('error', rej); });
 const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-hist-'));
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-home-'));
 fs.writeFileSync(path.join(proj, 'a.txt'), 'one\ntwo\nfour\n');
 fs.mkdirSync(path.join(proj, 'src')); fs.writeFileSync(path.join(proj, 'src', 'x.js'), 'const A = 1;\nconst B = 2;\n');
-const srv = spawn(process.execPath, [SERVER, proj, '--port', String(PORT), '--no-open'], {
-  env: { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', HOME: home, USERPROFILE: home }, stdio: ['ignore', 'pipe', 'pipe'] });
-let log = ''; srv.stdout.on('data', d => log += d); srv.stderr.on('data', d => log += d);
+let srv = null, log = '', PORT = 0;
 let id = 0;
 async function call(name, args) {
   const r = await fetch(`http://127.0.0.1:${PORT}/mcp/${TOKEN}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
@@ -20,8 +19,11 @@ async function call(name, args) {
 const read = p => fs.readFileSync(path.join(proj, p), 'utf8');
 const has = p => fs.existsSync(path.join(proj, p));
 (async () => {
-  for (let i = 0; i < 50 && !log.includes(String(PORT)); i++) await new Promise(r => setTimeout(r, 100));
-  await new Promise(r => setTimeout(r, 300));
+  PORT = await freePort();
+  srv = spawn(process.execPath, [SERVER, proj, '--port', String(PORT), '--no-open'], {
+    env: { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', HOME: home, USERPROFILE: home }, stdio: ['ignore', 'pipe', 'pipe'] });
+  srv.stdout.on('data', d => log += d); srv.stderr.on('data', d => log += d);
+  for (let i = 0; i < 100 && !log.includes(String(PORT)); i++) await new Promise(r => setTimeout(r, 40));
   const res = []; const ok = (n, c, info = '') => res.push((c ? 'OK   ' : 'FAIL ') + ' ' + n + (c ? '' : '  -> ' + info));
   let t;
   t = await call('read_file', { path: 'a.txt', offset: 2, limit: 1 }); ok('read_file offset/limit', t.includes('2 | two') && !t.includes('four'), t);
@@ -69,4 +71,4 @@ const has = p => fs.existsSync(path.join(proj, p));
   console.log(res.join('\n'));
   fs.rmSync(proj, { recursive: true, force: true }); fs.rmSync(home, { recursive: true, force: true });
   process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
-})().catch(e => { console.log('ERROR', e, '\nLOG:', log); srv.kill(); process.exit(2); });
+})().catch(e => { console.log('ERROR', e, '\nLOG:', log); if (srv) srv.kill(); process.exit(2); });

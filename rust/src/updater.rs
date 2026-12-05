@@ -78,9 +78,20 @@ fn cache_is_fresh(info: &UpdateInfo) -> bool {
     (0..CACHE_TTL_SECS).contains(&age)
 }
 
-fn pick_release_assets(assets: &[serde_json::Value]) -> (String, String, String) {
-    let mut exe_candidate: Option<(String, String)> = None;
-    let mut zip_candidate: Option<(String, String)> = None;
+fn arch_matches(low_name: &str, arch: &str) -> bool {
+    let has_arm = low_name.contains("arm64") || low_name.contains("aarch64");
+    let has_x64 = low_name.contains("x64") || low_name.contains("x86_64") || low_name.contains("amd64");
+    let has_universal = low_name.contains("universal");
+    match arch {
+        "aarch64" => has_arm || has_universal,
+        "x86_64" => has_x64 || has_universal || (!has_arm && !has_x64),
+        _ => !has_arm && !has_x64,
+    }
+}
+
+fn pick_release_assets_for(assets: &[serde_json::Value], os: &str, arch: &str) -> (String, String, String) {
+    let mut bin_candidate: Option<(String, String)> = None;
+    let mut archive_candidate: Option<(String, String)> = None;
     let mut checksum_url = String::new();
 
     for a in assets {
@@ -96,35 +107,65 @@ fn pick_release_assets(assets: &[serde_json::Value]) -> (String, String, String)
             }
             continue;
         }
-        #[cfg(target_os = "windows")]
-        {
-            if low.ends_with(".exe") && (low.contains("rebound") || low.contains("easy-mcp")) {
-                exe_candidate = Some((name, url));
-            } else if low.ends_with(".zip") && (low.contains("win") || low.contains("rebound") || low.contains("easy-mcp")) {
-                if zip_candidate.is_none() {
-                    zip_candidate = Some((name, url));
-                }
-            }
+        if !low.contains("rebound") && !low.contains("easy-mcp") {
+            continue;
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            if !low.ends_with(".exe") && !low.ends_with(".msi") && (low.contains("rebound") || low.contains("easy-mcp")) {
-                if low.ends_with(".zip") || low.ends_with(".tar.gz") {
-                    if zip_candidate.is_none() {
-                        zip_candidate = Some((name, url));
+        if !arch_matches(&low, arch) {
+            continue;
+        }
+        match os {
+            "windows" => {
+                if low.ends_with(".exe") {
+                    bin_candidate = Some((name, url));
+                } else if low.ends_with(".zip") && (low.contains("win") || !low.contains("linux") && !low.contains("macos") && !low.contains("darwin")) {
+                    if archive_candidate.is_none() {
+                        archive_candidate = Some((name, url));
                     }
-                } else if exe_candidate.is_none() {
-                    exe_candidate = Some((name, url));
                 }
             }
+            "linux" => {
+                if low.ends_with(".exe") || low.ends_with(".msi") || low.ends_with(".dmg") || low.ends_with(".pkg") {
+                    continue;
+                }
+                if !low.contains("linux") {
+                    continue;
+                }
+                if low.ends_with(".tar.gz") || low.ends_with(".tgz") || low.ends_with(".zip") {
+                    if archive_candidate.is_none() {
+                        archive_candidate = Some((name, url));
+                    }
+                } else if bin_candidate.is_none() {
+                    bin_candidate = Some((name, url));
+                }
+            }
+            "macos" => {
+                if low.ends_with(".exe") || low.ends_with(".msi") {
+                    continue;
+                }
+                if !low.contains("macos") && !low.contains("darwin") {
+                    continue;
+                }
+                if low.ends_with(".tar.gz") || low.ends_with(".tgz") || low.ends_with(".zip") {
+                    if archive_candidate.is_none() {
+                        archive_candidate = Some((name, url));
+                    }
+                } else if !low.ends_with(".dmg") && !low.ends_with(".pkg") && bin_candidate.is_none() {
+                    bin_candidate = Some((name, url));
+                }
+            }
+            _ => {}
         }
     }
 
-    if let Some((n, u)) = exe_candidate.or(zip_candidate) {
+    if let Some((n, u)) = bin_candidate.or(archive_candidate) {
         (n, u, checksum_url)
     } else {
         (String::new(), String::new(), checksum_url)
     }
+}
+
+fn pick_release_assets(assets: &[serde_json::Value]) -> (String, String, String) {
+    pick_release_assets_for(assets, std::env::consts::OS, std::env::consts::ARCH)
 }
 
 pub async fn check_for_update(client: &reqwest::Client, force: bool) -> UpdateInfo {
@@ -253,6 +294,12 @@ fn find_binary_in_dir(dir: &Path) -> Option<PathBuf> {
         #[cfg(not(target_os = "windows"))]
         if name == "easy-mcp" || name == "rebound-mcp" {
             return Some(p.to_path_buf());
+        } else if (name.starts_with("rebound-mcp") || name.starts_with("easy-mcp"))
+            && !name.ends_with(".txt")
+            && !name.ends_with(".md")
+            && fallback.is_none()
+        {
+            fallback = Some(p.to_path_buf());
         }
     }
     fallback
@@ -469,5 +516,22 @@ mod tests {
             parse_expected_sha256("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n", "any.exe").as_deref(),
             Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         );
+    }
+
+    #[test]
+    fn release_asset_picker_matches_os_and_arch() {
+        let assets = vec![
+            serde_json::json!({"name": "rebound-mcp-windows-x64.exe", "browser_download_url": "u-win"}),
+            serde_json::json!({"name": "rebound-mcp-linux-x64.tar.gz", "browser_download_url": "u-lin-x64"}),
+            serde_json::json!({"name": "rebound-mcp-linux-arm64.tar.gz", "browser_download_url": "u-lin-arm64"}),
+            serde_json::json!({"name": "rebound-mcp-macos-arm64.tar.gz", "browser_download_url": "u-mac-arm64"}),
+            serde_json::json!({"name": "rebound-mcp-macos-x64.tar.gz", "browser_download_url": "u-mac-x64"}),
+            serde_json::json!({"name": "SHA256SUMS.txt", "browser_download_url": "u-sha"}),
+        ];
+        assert_eq!(pick_release_assets_for(&assets, "windows", "x86_64"), ("rebound-mcp-windows-x64.exe".into(), "u-win".into(), "u-sha".into()));
+        assert_eq!(pick_release_assets_for(&assets, "linux", "x86_64"), ("rebound-mcp-linux-x64.tar.gz".into(), "u-lin-x64".into(), "u-sha".into()));
+        assert_eq!(pick_release_assets_for(&assets, "linux", "aarch64"), ("rebound-mcp-linux-arm64.tar.gz".into(), "u-lin-arm64".into(), "u-sha".into()));
+        assert_eq!(pick_release_assets_for(&assets, "macos", "aarch64"), ("rebound-mcp-macos-arm64.tar.gz".into(), "u-mac-arm64".into(), "u-sha".into()));
+        assert_eq!(pick_release_assets_for(&assets, "macos", "x86_64"), ("rebound-mcp-macos-x64.tar.gz".into(), "u-mac-x64".into(), "u-sha".into()));
     }
 }

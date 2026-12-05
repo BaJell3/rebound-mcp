@@ -24,7 +24,7 @@ use crate::config::{
     random_hex, save_config_patch, slugify_folder, write_atomic, AdminRecord, APP_VERSION,
 };
 use crate::history::load_changes;
-use crate::jobs::{wsl_bin, JobManager, SandboxSpec};
+use crate::jobs::{bwrap_bin, wsl_bin, JobManager, SandboxSpec};
 use crate::mcp::{handle_rpc, SessionHub, DEFAULT_PROTOCOL_VERSION};
 use crate::preview::start_preview_server;
 use crate::sandbox::docker_bin;
@@ -50,6 +50,7 @@ pub struct ServerOptions {
     pub skip_jail: bool,
     pub allow_private_network: bool,
     pub worktree_isolation: bool,
+    pub sandbox_bwrap: bool,
     pub sandbox_wsl: Option<String>,
     pub sandbox_wsl_net: Option<String>,
     pub trust_mode: Option<String>,
@@ -337,7 +338,31 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let sandbox: Option<SandboxSpec> = if let Some(distro) = cli_wsl {
+    let sandbox: Option<SandboxSpec> = if opts.sandbox_bwrap || env_engine.as_deref() == Some("bwrap") {
+        let net_raw = opts
+            .sandbox_wsl_net
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .or_else(|| {
+                std::env::var("EASY_MCP_SANDBOX_WSL_NET")
+                    .ok()
+                    .map(|s| s.trim().to_ascii_lowercase())
+            })
+            .unwrap_or_else(|| "none".to_string());
+        if !matches!(net_raw.as_str(), "none" | "shared") {
+            bail!("Invalid sandbox network value '{net_raw}' (expected 'none' or 'shared')");
+        }
+        let tools_dir = std::env::var("EASY_MCP_SANDBOX_TOOLS_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        Some(SandboxSpec::LinuxBwrap {
+            bwrap_bin: bwrap_bin(),
+            unshare_net: net_raw != "shared",
+            tools_dir,
+        })
+    } else if let Some(distro) = cli_wsl {
         validate_sb_name("--sandbox-wsl distro name", &distro)?;
         let net_raw = opts
             .sandbox_wsl_net
@@ -393,7 +418,7 @@ pub async fn run_mcp_server(opts: ServerOptions) -> Result<()> {
             tools_dir,
         })
     } else if let Some(eng) = env_engine.as_deref().filter(|e| *e != "docker") {
-        bail!("Invalid EASY_MCP_SANDBOX_ENGINE '{eng}' (expected 'docker' or 'wsl-bwrap')");
+        bail!("Invalid EASY_MCP_SANDBOX_ENGINE '{eng}' (expected 'docker', 'bwrap', or 'wsl-bwrap')");
     } else if let Some(container) = env_sandbox {
         validate_sb_name("EASY_MCP_SANDBOX container name", &container)?;
         Some(SandboxSpec::Docker {

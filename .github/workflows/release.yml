@@ -1,0 +1,113 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach binaries to (e.g. v3.10.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: rebound-mcp-linux-x64.tar.gz
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: rebound-mcp-linux-arm64.tar.gz
+            archive: tar.gz
+          - os: macos-15
+            target: aarch64-apple-darwin
+            asset: rebound-mcp-macos-arm64.tar.gz
+            archive: tar.gz
+          - os: macos-15
+            target: x86_64-apple-darwin
+            asset: rebound-mcp-macos-x64.tar.gz
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: rebound-mcp-windows-x64.exe
+            archive: raw
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libssl-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            libxdo-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }} --manifest-path rust/Cargo.toml
+      - name: Package Unix archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist/stage
+          cp "rust/target/${{ matrix.target }}/release/easy-mcp" dist/stage/rebound-mcp
+          chmod +x dist/stage/rebound-mcp
+          tar -czf "dist/${{ matrix.asset }}" -C dist/stage rebound-mcp
+      - name: Package Windows executable
+        if: matrix.archive == 'raw'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "rust/target/${{ matrix.target }}/release/easy-mcp.exe" "dist/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-assets
+          merge-multiple: true
+      - name: Compute SHA256SUMS.txt
+        run: |
+          cd all-assets
+          sha256sum rebound-mcp-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" all-assets/* --clobber
+          else
+            gh release create "$TAG" all-assets/* --title "rebound-mcp $TAG" --generate-notes --latest
+          fi

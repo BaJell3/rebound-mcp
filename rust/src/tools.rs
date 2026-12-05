@@ -552,6 +552,12 @@ pub fn extract_target(name: &str, args: &Value) -> String {
     String::new()
 }
 
+#[derive(Debug, Clone)]
+pub struct ToolOutput {
+    pub text: String,
+    pub images: Vec<(String, String)>,
+}
+
 pub async fn execute_tool(
     ctx: &ToolContext,
     name: &str,
@@ -559,6 +565,18 @@ pub async fn execute_tool(
     deadline: Instant,
     session_id: &str,
 ) -> Result<String> {
+    execute_tool_rich(ctx, name, args, deadline, session_id)
+        .await
+        .map(|o| o.text)
+}
+
+pub async fn execute_tool_rich(
+    ctx: &ToolContext,
+    name: &str,
+    args: Value,
+    deadline: Instant,
+    session_id: &str,
+) -> Result<ToolOutput> {
     let read_only = *ctx.read_only.read().unwrap();
     let disable_shell = *ctx.disable_shell.read().unwrap();
     let skip_jail = *ctx.skip_jail.read().unwrap();
@@ -586,14 +604,30 @@ pub async fn execute_tool(
 
     if let Some((ref key, ref hash)) = idem_info {
         if let Some(cached) = ctx.idempotency.lock().unwrap().lookup(key, name, hash)? {
-            return Ok(format!("{cached}\n\n[idempotent replay: key={key}]"));
+            return Ok(ToolOutput {
+                text: format!("{cached}\n\n[idempotent replay: key={key}]"),
+                images: Vec::new(),
+            });
         }
     }
 
+    let mut images: Vec<(String, String)> = Vec::new();
     let res = match name {
         "batch" => run_batch(ctx, &args, false, deadline, session_id).await,
         "batch_read" => run_batch(ctx, &args, true, deadline, session_id).await,
-        _ => execute_single_tool(ctx, name, &args, skip_jail, disable_shell, deadline, session_id).await,
+        _ => {
+            execute_single_tool(
+                ctx,
+                name,
+                &args,
+                skip_jail,
+                disable_shell,
+                deadline,
+                session_id,
+                &mut images,
+            )
+            .await
+        }
     };
 
     if let (Some((key, hash)), Ok(out_text)) = (idem_info, &res) {
@@ -615,7 +649,7 @@ pub async fn execute_tool(
     let text_preview = res.as_ref().map(|s| s.as_str()).unwrap_or("");
     record_scene_call(ctx, name, &args, text_preview, ok, skip_jail, session_id);
 
-    res
+    res.map(|text| ToolOutput { text, images })
 }
 
 fn record_scene_call(
@@ -1169,6 +1203,7 @@ async fn execute_single_tool(
     disable_shell: bool,
     deadline: Instant,
     session_id: &str,
+    out_images: &mut Vec<(String, String)>,
 ) -> Result<String> {
     let (base_root, root, effective_sandbox_dir) = ctx.session_roots(session_id);
     let rules = current_rules_for_project(&base_root);
@@ -2643,11 +2678,23 @@ async fn execute_single_tool(
             )
             .await?;
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let res = ctx
+            let out = ctx
                 .mcp_hub
-                .call_tool_with_config(&root, server_name, &cfg, tool_name, call_args, remaining)
+                .call_tool_with_options(
+                    &root,
+                    server_name,
+                    &cfg,
+                    tool_name,
+                    call_args,
+                    remaining,
+                    rules.ocr_external_images,
+                    rules.pass_external_images,
+                )
                 .await?;
-            Ok(with_hook_note(res, hook_note))
+            if !out.images.is_empty() {
+                out_images.extend(out.images);
+            }
+            Ok(with_hook_note(out.text, hook_note))
         }
         "code_intel" => {
             let action = args

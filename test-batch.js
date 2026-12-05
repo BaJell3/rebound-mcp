@@ -1,14 +1,13 @@
 // Test of batch tool (3.2) and early stop in search_files: local server, disposable folder.
 const { spawn } = require('child_process');
-const fs = require('fs'), os = require('os'), path = require('path');
-const PORT = 9498, TOKEN = 'd'.repeat(48);
+const fs = require('fs'), os = require('os'), path = require('path'), net = require('net');
+const TOKEN = 'd'.repeat(48);
+const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); s.on('error', rej); });
 const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-batch-'));
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-home-'));
 fs.writeFileSync(path.join(proj, 'a.txt'), 'alpha\n');
 for (let i = 0; i < 30; i++) fs.writeFileSync(path.join(proj, `m${i}.txt`), 'key\n'.repeat(10));
-const srv = spawn(process.execPath, [path.join(__dirname, 'server.js'), proj, '--port', String(PORT), '--no-open'], {
-  env: { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', HOME: home, USERPROFILE: home }, stdio: ['ignore', 'pipe', 'pipe'] });
-let log = ''; srv.stdout.on('data', d => log += d); srv.stderr.on('data', d => log += d);
+let srv = null, log = '', PORT = 0;
 let id = 0;
 async function call(name, args) {
   const r = await fetch(`http://127.0.0.1:${PORT}/mcp/${TOKEN}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
@@ -16,8 +15,11 @@ async function call(name, args) {
   return JSON.parse((await r.text()).match(/\{[\s\S]*\}/)[0]).result.content[0].text;
 }
 (async () => {
-  for (let i = 0; i < 50 && !log.includes(String(PORT)); i++) await new Promise(r => setTimeout(r, 100));
-  await new Promise(r => setTimeout(r, 300));
+  PORT = await freePort();
+  srv = spawn(process.execPath, [path.join(__dirname, 'server.js'), proj, '--port', String(PORT), '--no-open'], {
+    env: { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', HOME: home, USERPROFILE: home }, stdio: ['ignore', 'pipe', 'pipe'] });
+  srv.stdout.on('data', d => log += d); srv.stderr.on('data', d => log += d);
+  for (let i = 0; i < 100 && !log.includes(String(PORT)); i++) await new Promise(r => setTimeout(r, 40));
   const res = []; const ok = (n, c, info = '') => res.push((c ? 'OK   ' : 'FAIL ') + ' ' + n + (c ? '' : '  -> ' + info));
   let t = await call('batch', { calls: [
     { tool: 'read_file', arguments: { path: 'a.txt' } },
@@ -44,7 +46,7 @@ async function call(name, args) {
   t = await call('list_changes', {});
   ok('batch write recorded in history', t.includes('b.txt'), t);
   console.log(res.join('\n'));
-  srv.kill(); await new Promise(r => setTimeout(r, 300));
-  fs.rmSync(proj, { recursive: true, force: true }); fs.rmSync(home, { recursive: true, force: true });
+  srv.kill();
+  fs.rmSync(proj, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
-})().catch(e => { console.log('ERROR', e.message, log); srv.kill(); process.exit(2); });
+})().catch(e => { console.log('ERROR', e.message, log); if (srv) srv.kill(); process.exit(2); });

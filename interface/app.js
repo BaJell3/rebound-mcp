@@ -74,6 +74,8 @@ let confirmCallback = null;
 let hostTasksListe = [];
 let mcpServersListe = [];
 let discoveredMcpListe = [];
+let computerUsePresetsListe = [];
+let computerUseEnvInfo = null;
 let lspServersListe = [];
 let detectedLspListe = [];
 let mcpHarnessFiltre = '';
@@ -395,7 +397,7 @@ async function sonder() {
 }
 
 // ---- Live view: sleek animated strip + bridge during AI thinking phase ----
-const ICONES = { read_file: '📖', read_files: '📚', write_file: '✍️', write_files: '✍️', edit_file: '✏️', search_files: '🔎', find_files: '🧭', list_directory: '📂', batch: '⚡', batch_read: '⚡', execute_command: '⌨️', start_job: '🚀', git_commit: '📦', git_push: '☁️', git_status: '🌿', git_diff: '🌿', fetch_url: '🌐', delete_path: '🗑️', move_path: '🚚', undo_change: '↩️' };
+const ICONES = { read_file: '📖', read_files: '📚', write_file: '✍️', write_files: '✍️', edit_file: '✏️', search_files: '🔎', find_files: '🧭', list_directory: '📂', batch: '⚡', batch_read: '⚡', execute_command: '⌨️', start_job: '🚀', interact_job: '⌨️', run_task: '▶️', git_commit: '📦', git_push: '☁️', git_status: '🌿', git_diff: '🌿', fetch_url: '🌐', delete_path: '🗑️', move_path: '🚚', undo_change: '↩️' };
 const vus = new Set();
 let enReflexion = false, reflexionDebut = 0, reflexionMaxMs = 12000, reflexionTic = null;
 let derniereAction = { type: '', cible: '' }, etaitActifLive = false, directVu = false;
@@ -475,7 +477,7 @@ function formaterMs(ms) {
   return n >= 1000 ? `${(n / 1000).toFixed(1)}s` : `${Math.round(n)}ms`;
 }
 function categorieOutil(outil) {
-  if (/^(execute_command|start_job|stop_job|list_jobs|job_status)$/.test(outil)) return 'cmd';
+  if (/^(execute_command|start_job|stop_job|list_jobs|job_status|interact_job|run_task)$/.test(outil)) return 'cmd';
   if (/^git_/.test(outil)) return 'git';
   if (/^(write_file|write_files|edit_file|move_path|delete_path|undo_change|batch)$/.test(outil)) return 'write';
   if (/^fetch_url$/.test(outil)) return 'net';
@@ -590,7 +592,7 @@ function majStatutLive(actif, agentsActifs = [], actionType = '') {
 function synchroniserTerminalActif(enCours) {
   const term = $('#terminal');
   if (!term) return;
-  const cmdsActives = enCours.filter(a => /^(execute_command|start_job)$/.test(a.outil));
+  const cmdsActives = enCours.filter(a => /^(execute_command|start_job|run_task)$/.test(a.outil));
   const cles = new Map();
   for (const a of cmdsActives) {
     const k = cleAppelActif(a);
@@ -828,6 +830,17 @@ function majDispositionStudio() {
     $('#apercu-frame').classList.toggle('vp-mobile', viewportApercu === 'mobile');
   }
   $('#editeur').classList.toggle('wrap', wrapEditeur);
+  const mg = $('#studio-multi-grid');
+  if (mg) {
+    mg.style.setProperty('--ed-font', taillePoliceEd + 'px');
+    mg.classList.toggle('wrap', wrapEditeur);
+    if (vueMultiActive) {
+      for (const st of multiStates.values()) {
+        const refs = multiTileEls.get(st.port);
+        if (refs) appliquerPanneauxTuileMulti(refs, st);
+      }
+    }
+  }
   if ($('#ed-wrap')) $('#ed-wrap').checked = !!wrapEditeur;
   $('#mode-diff').setAttribute('aria-pressed', String(modeEditeur === 'diff'));
   $('#mode-code').setAttribute('aria-pressed', String(modeEditeur === 'code'));
@@ -836,9 +849,27 @@ function majDispositionStudio() {
   const fw = localStorage.getItem('studio_fil_w'); if (fw) sh.style.setProperty('--fil-w', fw);
   const th = localStorage.getItem('studio_term_h'); if (th) sh.style.setProperty('--term-h', th);
 }
-$('#toggle-arbre').addEventListener('click', () => { voirArbre = !voirArbre; localStorage.setItem('studio_arbre', voirArbre ? '1' : '0'); majDispositionStudio(); sauverPrefs({ showTree: voirArbre }); });
-$('#toggle-terminal').addEventListener('click', () => { voirTerminal = !voirTerminal; localStorage.setItem('studio_terminal', voirTerminal ? '1' : '0'); majDispositionStudio(); sauverPrefs({ showTerminal: voirTerminal }); });
-$('#toggle-fil').addEventListener('click', () => { voirFil = !voirFil; localStorage.setItem('studio_fil', voirFil ? '1' : '0'); majDispositionStudio(); sauverPrefs({ showInspector: voirFil }); });
+$('#toggle-arbre').addEventListener('click', () => {
+  voirArbre = !voirArbre;
+  localStorage.setItem('studio_arbre', voirArbre ? '1' : '0');
+  for (const st of multiStates.values()) st.panes.tree = null;
+  majDispositionStudio();
+  sauverPrefs({ showTree: voirArbre });
+});
+$('#toggle-terminal').addEventListener('click', () => {
+  voirTerminal = !voirTerminal;
+  localStorage.setItem('studio_terminal', voirTerminal ? '1' : '0');
+  for (const st of multiStates.values()) st.panes.term = null;
+  majDispositionStudio();
+  sauverPrefs({ showTerminal: voirTerminal });
+});
+$('#toggle-fil').addEventListener('click', () => {
+  voirFil = !voirFil;
+  localStorage.setItem('studio_fil', voirFil ? '1' : '0');
+  for (const st of multiStates.values()) st.panes.insp = null;
+  majDispositionStudio();
+  sauverPrefs({ showInspector: voirFil });
+});
 if ($('#toggle-curseur')) $('#toggle-curseur').addEventListener('change', ev => {
   voirCurseur = !!ev.currentTarget.checked;
   localStorage.setItem('studio_curseur', voirCurseur ? '1' : '0');
@@ -1648,22 +1679,82 @@ function preparerFrappeColoree(el, html, curseur) {
     }
   };
 }
-function animerFaisceauLecture(conteneur, firstEl, lastEl, durMs) {
-  if (!conteneur || !firstEl || !lastEl || typeof conteneur.animate !== 'function') return null;
-  const startY = firstEl.offsetTop;
-  const endY = lastEl.offsetTop;
-  const beam = Object.assign(document.createElement('div'), { className: 'ed-scan-beam' });
-  conteneur.append(beam);
-  const anim = beam.animate([
-    { transform: `translate3d(0, ${startY}px, 0)`, opacity: 0 },
-    { transform: `translate3d(0, ${Math.round(startY + (endY - startY) * 0.12)}px, 0)`, opacity: 1, offset: 0.12 },
-    { transform: `translate3d(0, ${Math.round(startY + (endY - startY) * 0.88)}px, 0)`, opacity: 1, offset: 0.88 },
-    { transform: `translate3d(0, ${endY}px, 0)`, opacity: 0 }
-  ], { duration: durMs, easing: 'ease-in-out', fill: 'forwards' });
-  const nettoyer = () => { if (beam.isConnected) beam.remove(); };
-  anim.onfinish = nettoyer;
-  anim.oncancel = nettoyer;
-  return { beam, anim, stop() { try { anim.cancel(); } catch {} nettoyer(); } };
+function animerDefilementLecture(scrollBox, linesContainer, lignes, opts = {}) {
+  return new Promise(resolve => {
+    if (!scrollBox || !linesContainer || !lignes || !lignes.length) { resolve(); return; }
+    const first = lignes[0];
+    const last = lignes[lignes.length - 1];
+    if (!first || !last || !first.isConnected || !last.isConnected) { resolve(); return; }
+    const speedMult = opts.speedMult || 1;
+    const qFactor = opts.qFactor || 1;
+    const isCancelled = opts.isCancelled || (() => false);
+    const onLine = opts.onLine || null;
+
+    const startY = first.offsetTop;
+    const endY = Math.max(startY, last.offsetTop + Math.max(0, last.offsetHeight - 16));
+    const travelPx = Math.max(0, endY - startY);
+    const baseMs = Math.min(2200, Math.max(520, 320 + lignes.length * 16 + travelPx * 0.35));
+    const durMs = Math.max(220, Math.round(baseMs * qFactor * speedMult));
+
+    // Position viewport at the start of the read range before gliding down
+    const initTarget = Math.max(0, startY - Math.round(scrollBox.clientHeight * 0.22));
+    if (Math.abs(scrollBox.scrollTop - initTarget) > scrollBox.clientHeight * 0.45) {
+      scrollBox.scrollTop = initTarget;
+    }
+
+    const beam = Object.assign(document.createElement('div'), { className: 'ed-scan-beam' });
+    beam.style.opacity = '1';
+    beam.style.transform = `translate3d(0, ${Math.round(startY)}px, 0)`;
+    linesContainer.append(beam);
+
+    let activeLine = null;
+    let lastTrackTs = 0;
+    const t0 = performance.now();
+    const maxScroll = () => Math.max(0, scrollBox.scrollHeight - scrollBox.clientHeight);
+
+    const cleanup = () => {
+      if (activeLine && activeLine.isConnected) activeLine.classList.remove('ligne-scan-lu');
+      if (beam.isConnected) beam.remove();
+      resolve();
+    };
+
+    const step = now => {
+      if (isCancelled() || !first.isConnected || !last.isConnected) { cleanup(); return; }
+      const raw = Math.min(1, (now - t0) / durMs);
+      // Gentle ease-in/out at edges, steady reading velocity across the document body
+      const p = raw < 0.08
+        ? (raw / 0.08) * (raw / 0.08) * 0.06
+        : raw > 0.92
+          ? 0.94 + (1 - Math.pow((1 - raw) / 0.08, 2)) * 0.06
+          : 0.06 + ((raw - 0.08) / 0.84) * 0.88;
+
+      const curY = startY + (endY - startY) * p;
+      beam.style.transform = `translate3d(0, ${Math.round(curY)}px, 0)`;
+      beam.style.opacity = raw < 0.06 ? String((raw / 0.06).toFixed(2)) : raw > 0.92 ? String(((1 - raw) / 0.08).toFixed(2)) : '1';
+
+      // Smoothly scroll the container so the scanned line glides through the reading band
+      const desiredScroll = Math.max(0, Math.min(maxScroll(), curY - scrollBox.clientHeight * 0.38));
+      if (Math.abs(desiredScroll - scrollBox.scrollTop) > 1) {
+        scrollBox.scrollTop += (desiredScroll - scrollBox.scrollTop) * 0.28;
+      }
+
+      const idx = Math.min(lignes.length - 1, Math.floor(p * lignes.length));
+      const curLine = lignes[idx];
+      if (curLine && curLine !== activeLine) {
+        if (activeLine && activeLine.isConnected) activeLine.classList.remove('ligne-scan-lu');
+        activeLine = curLine;
+        activeLine.classList.add('ligne-scan-lu');
+      }
+      if (onLine && curLine && (now - lastTrackTs >= 90 || raw === 1)) {
+        lastTrackTs = now;
+        onLine(curLine, idx, lignes.length);
+      }
+
+      if (raw < 1) requestAnimationFrame(step);
+      else cleanup();
+    };
+    requestAnimationFrame(step);
+  });
 }
 async function deplacerCurseurVers(el, label, cliquer = false, vite = false, sessionId = '', ratioX = 0.35, suivre = true, garderTape = false, mode = '', durOverride = 0) {
   if (!voirCurseur || !ANIME || !el || ongletActuel !== 'studio' || vueMultiActive) return;
@@ -2276,6 +2367,10 @@ async function afficherFichierEditeur(e, animer) {
           lastFrame = now;
           pos = Math.min(stepper.total, pos + Math.max(1, Math.round(charsPerMs * dt)));
           stepper.setPos(pos);
+          if (edProgFill && ajouts.length) {
+            const pct = Math.max(4, Math.min(100, Math.round(((doneLines + pos / stepper.total) / ajouts.length) * 100)));
+            edProgFill.style.width = `${pct}%`;
+          }
           if (now - animStart > duree + 180) { stepper.setPos(stepper.total); break; }
         }
       }
@@ -2557,19 +2652,28 @@ async function jouerCmd(e, vite) {
 }
 async function animerLectureEditeur(ligneDebut, vite, sessionId, lbl) {
   const code = $('#ed-code');
-  if (!code || vite || !ANIME || vitesseStudio === 0 || attente.length >= RATTRAPAGE || vueMultiActive) {
+  const scrollBox = $('#editeur');
+  if (!code || !scrollBox || vite || !ANIME || vitesseStudio === 0 || attente.length >= RATTRAPAGE || vueMultiActive) {
     await deplacerCurseurVers(ligneDebut || $('#ed-titre'), lbl, false, vite, sessionId, 0.25, true, false, 'read');
     return;
   }
   const lues = [...code.querySelectorAll('.l.ligne-lue')];
-  const cibleLines = lues.length ? lues : (ligneDebut ? [ligneDebut] : [...code.children].slice(0, 14));
+  const allL = [...code.querySelectorAll('.l')];
+  let cibleLines;
+  if (lues.length) {
+    cibleLines = lues.slice(0, 160);
+  } else if (allL.length) {
+    const startIdx = ligneDebut ? Math.max(0, allL.indexOf(ligneDebut)) : 0;
+    cibleLines = allL.slice(startIdx, startIdx + 120);
+  } else {
+    cibleLines = [];
+  }
   if (!cibleLines.length) {
     await deplacerCurseurVers($('#ed-titre'), lbl, false, vite, sessionId, 0.25, true, false, 'read');
     return;
   }
   const first = cibleLines[0];
-  const last = cibleLines[Math.min(cibleLines.length - 1, 26)];
-  if (first === last) {
+  if (cibleLines.length === 1) {
     first.classList.add('ligne-scan-lu');
     await deplacerCurseurVers(first, lbl, false, false, sessionId, 0.24, true, false, 'read');
     await pause(vitesseStudio === 2 ? 45 : 85);
@@ -2577,14 +2681,17 @@ async function animerLectureEditeur(ligneDebut, vite, sessionId, lbl) {
     return;
   }
   await deplacerCurseurVers(first, lbl, false, false, sessionId, 0.22, true, false, 'read');
-  if (attente.length >= RATTRAPAGE || !first.isConnected || !last.isConnected) return;
-  const scanDur = Math.round(Math.min(580, Math.max(240, cibleLines.length * 22)) * (vitesseStudio === 2 ? 0.55 : 1));
-  const sweep = animerFaisceauLecture(code, first, last, scanDur);
-  try {
-    await deplacerCurseurVers(last, lbl, false, false, sessionId, 0.22, true, false, 'read', scanDur);
-  } finally {
-    if (sweep) sweep.stop();
-  }
+  if (attente.length >= RATTRAPAGE || !first.isConnected) return;
+  const qFactor = attente.length >= 4 ? 0.35 : attente.length >= 2 ? 0.65 : 1;
+  const speedMult = vitesseStudio === 2 ? 0.52 : 1;
+  await animerDefilementLecture(scrollBox, code, cibleLines, {
+    speedMult,
+    qFactor,
+    isCancelled: () => attente.length >= RATTRAPAGE || vueMultiActive || ongletActuel !== 'studio',
+    onLine: lineEl => {
+      deplacerCurseurVers(lineEl, lbl, false, true, sessionId, 0.22, true, false, 'read');
+    }
+  });
 }
 async function jouerScene() {
   enJeu = true;
@@ -2836,9 +2943,10 @@ async function sonderScene() {
 // ---- Studio Multi-Project Live View ----
 const multiStates = new Map();
 const multiTileEls = new Map();
-const MULTI_FILES_MAX = 8;
-const MULTI_LINES_MAX = 120;
-const MULTI_FEED_MAX = 18;
+const MULTI_FILES_MAX = 12;
+const MULTI_LINES_MAX = 180;
+const MULTI_FEED_MAX = 24;
+const MULTI_CMDS_MAX = 40;
 let multiSondeEnCours = false;
 let multiTimer = null;
 let multiResizeObs = null;
@@ -2855,6 +2963,19 @@ function obtenirEtatMulti(inst) {
       files: new Map(),
       tabOrder: [],
       feed: [],
+      cmds: [],
+      tree: null,
+      treeTruncated: false,
+      treeLoaded: false,
+      treeFilter: '',
+      treeModifiedOnly: false,
+      apercuBase: '',
+      apercuPage: '',
+      apercuLoadedUrl: '',
+      apercuDirty: false,
+      editorMode: modeEditeur,
+      inspTab: ongletInspecteur,
+      panes: { tree: null, term: null, insp: null },
       selectedFile: '',
       followLive: true,
       lastCmd: null,
@@ -2865,6 +2986,8 @@ function obtenirEtatMulti(inst) {
       dirtyCode: true,
       dirtyTabs: true,
       dirtyFeed: true,
+      dirtyTree: true,
+      dirtyTerm: true,
       dirtyAccess: true,
       animQueue: [],
       animating: false,
@@ -3110,7 +3233,10 @@ function ingererSceneMulti(st, s) {
     st.files.clear();
     st.tabOrder.length = 0;
     st.feed.length = 0;
+    st.cmds.length = 0;
     st.animQueue.length = 0;
+    st.tree = null;
+    st.treeLoaded = false;
     st.selectedFile = '';
     st.lastCmd = null;
     st.editedCount = 0;
@@ -3118,6 +3244,24 @@ function ingererSceneMulti(st, s) {
     st.dirtyCode = true;
     st.dirtyTabs = true;
     st.dirtyFeed = true;
+    st.dirtyTree = true;
+    st.dirtyTerm = true;
+  }
+  if (Array.isArray(s.arbre)) {
+    st.tree = s.arbre.slice();
+    st.treeTruncated = !!s.arbreCoupe;
+    st.treeLoaded = true;
+    st.dirtyTree = true;
+    if (s.apercu && !st.apercuPage) {
+      const entreeHtml = s.entreeApercu || choisirEntree(s.arbre);
+      if (entreeHtml) {
+        st.apercuBase = s.apercu;
+        st.apercuPage = entreeHtml;
+        st.apercuDirty = true;
+      }
+    }
+  } else if (s.apercu && !st.apercuBase) {
+    st.apercuBase = s.apercu;
   }
   const reqs = Array.isArray(s.accessRequests) ? s.accessRequests.filter(r => r && r.status === 'pending') : [];
   const prevReqSig = st.accessRequests.map(r => r.id).join(',');
@@ -3144,7 +3288,7 @@ function ingererSceneMulti(st, s) {
           avant: null, apres: e.contenu ?? null,
           ops: null, lignesHtml: lh,
           winDebut: lh ? 1 : 0, winFin: lh ? lh.length : 0,
-          existe: true, erreur: '', raison: '', plus: 0, moins: 0,
+          existe: true, erreur: '', raison: '', changeId: 0, plus: 0, moins: 0,
           debut: e.debut || 0, fin: e.fin || 0, etat: 'r'
         };
         st.files.set(e.chemin, entree);
@@ -3166,6 +3310,7 @@ function ingererSceneMulti(st, s) {
         if (st.followLive || !st.selectedFile) st.selectedFile = e.chemin;
         st.dirtyTabs = true;
         st.dirtyCode = true;
+        st.dirtyTree = true;
         touched = true;
       }
       const plage = e.debut ? `:${e.debut}${e.fin ? '-' + e.fin : '+'}` : '';
@@ -3183,10 +3328,23 @@ function ingererSceneMulti(st, s) {
         const drop = st.tabOrder.pop();
         st.files.delete(drop);
       }
+      if (Array.isArray(st.tree)) {
+        const ti = st.tree.indexOf(e.chemin);
+        if (e.existe && ti === -1) st.tree.push(e.chemin);
+        else if (!e.existe && ti !== -1) st.tree.splice(ti, 1);
+      }
+      if (st.apercuBase && /\.(html?|css|js|svg|json)$/i.test(e.chemin)) {
+        const cibleHtml = /\.html?$/i.test(e.chemin) && e.existe ? e.chemin : st.apercuPage;
+        if (cibleHtml) {
+          st.apercuPage = cibleHtml;
+          st.apercuDirty = true;
+        }
+      }
       st.editedCount = [...st.files.values()].filter(f => f.etat !== 'r').length;
       if (st.followLive || !st.selectedFile) st.selectedFile = e.chemin;
       st.dirtyTabs = true;
       st.dirtyCode = true;
+      st.dirtyTree = true;
       const meta = (entree.plus || entree.moins) ? `+${entree.plus}/-${entree.moins}` : (e.outil || 'edit');
       st.feed.unshift({ ico: e.existe ? (entree.etat === 'n' ? '✨' : '✏️') : '🗑️', txt: e.chemin.split('/').pop() || e.chemin, meta, chemin: e.chemin });
       if (st.feed.length > MULTI_FEED_MAX) st.feed.pop();
@@ -3194,12 +3352,17 @@ function ingererSceneMulti(st, s) {
       touched = true;
     } else if (e.type === 'cmd') {
       st.cmdCount++;
-      st.lastCmd = {
+      const cmdObj = {
         commande: e.commande || '',
         ok: !!e.ok,
         running: false,
         sortie: (e.sortie || '').replace(/\s+$/, ''),
+        time: new Date().toLocaleTimeString().slice(0, 8),
       };
+      st.lastCmd = cmdObj;
+      st.cmds.push(cmdObj);
+      if (st.cmds.length > MULTI_CMDS_MAX) st.cmds.shift();
+      st.dirtyTerm = true;
       st.feed.unshift({ ico: '⌨️', txt: e.commande || 'cmd', meta: e.ok ? 'OK' : 'ERR', chemin: '' });
       if (st.feed.length > MULTI_FEED_MAX) st.feed.pop();
       st.dirtyFeed = true;
@@ -3512,25 +3675,28 @@ async function jouerSceneTuileMulti(st) {
           const tabEl = [...refs.tabs.children].find(b => b.title === e.chemin);
           if (tabEl) await deplacerCurseurTuile(refs, st, tabEl, lbl, { cliquer: true, mode: modeLu, vite, ratioX: 0.45 });
           const lues = [...refs.code.querySelectorAll('.l.ligne-lue')];
-          const lignes = lues.length ? lues : [...refs.code.querySelectorAll('.l')].slice(0, 14);
+          const allL = [...refs.code.querySelectorAll('.l')];
+          const lignes = lues.length ? lues.slice(0, 140) : allL.slice(0, 100);
           if (lignes.length && !vite) {
             const first = lignes[0];
-            const last = lignes[Math.min(lignes.length - 1, 20)];
-            if (first === last) {
+            if (lignes.length === 1) {
               first.classList.add('ligne-scan-lu');
               await deplacerCurseurTuile(refs, st, first, lbl, { mode: modeLu, vite: false, ratioX: 0.22 });
               await pause(vitesseStudio === 2 ? 40 : 75);
               first.classList.remove('ligne-scan-lu');
             } else {
               await deplacerCurseurTuile(refs, st, first, lbl, { mode: modeLu, vite: false, ratioX: 0.22 });
-              if (st.animQueue.length < 4 && vueMultiActive && first.isConnected && last.isConnected) {
-                const scanDur = Math.round(Math.min(480, Math.max(210, lignes.length * 20)) * (vitesseStudio === 2 ? 0.55 : 1));
-                const sweep = animerFaisceauLecture(refs.code, first, last, scanDur);
-                try {
-                  await deplacerCurseurTuile(refs, st, last, lbl, { mode: modeLu, vite: false, ratioX: 0.22, durOverride: scanDur });
-                } finally {
-                  if (sweep) sweep.stop();
-                }
+              if (st.animQueue.length < 4 && vueMultiActive && first.isConnected) {
+                const qFactor = st.animQueue.length >= 2 ? 0.5 : 1;
+                const speedMult = vitesseStudio === 2 ? 0.52 : 1;
+                await animerDefilementLecture(refs.code, refs.code, lignes, {
+                  speedMult,
+                  qFactor,
+                  isCancelled: () => !vueMultiActive || ongletActuel !== 'studio' || st.animQueue.length >= 4,
+                  onLine: lineEl => {
+                    deplacerCurseurTuile(refs, st, lineEl, lbl, { mode: modeLu, vite: true, ratioX: 0.22 });
+                  }
+                });
               }
             }
           }
@@ -3540,7 +3706,7 @@ async function jouerSceneTuileMulti(st) {
       } else if (e.type === 'cmd') {
         dernierMode = 'cmd';
         majTuileMulti(st, false);
-        const target = (!refs.sideTerm.hidden && refs.sideTerm.offsetHeight > 0) ? refs.sideTerm : refs.foot;
+        const target = (refs.termPane && refs.termPane.offsetHeight > 0) ? refs.termBody : refs.foot;
         await deplacerCurseurTuile(refs, st, target, `${t('ui.studio.cursor_cmd')} · ${(e.commande || '').slice(0, 24)}`, { mode: 'cmd', vite, ratioX: 0.25 });
         setCurseurTuileMode(refs, 'cmd', e.ok ? '✓' : '✗', e.ok ? 'ok' : 'ko');
         if (!vite) pulseElement(refs.foot, e.ok ? 'term-ok' : 'term-ko', 660);
@@ -3551,6 +3717,202 @@ async function jouerSceneTuileMulti(st) {
     const refs = multiTileEls.get(st.port);
     if (refs && refs.root.isConnected) programmerReposCurseurTuile(refs, st, dernierMode);
   }
+}
+
+function ouvrirFichierTuileMulti(st, chemin) {
+  if (!st || !chemin) return;
+  let info = st.files.get(chemin);
+  if (!info) {
+    info = {
+      chemin, outil: 'read_file',
+      avant: null, apres: null, ops: null, lignesHtml: null,
+      winDebut: 0, winFin: 0,
+      existe: true, erreur: '', raison: '', changeId: 0, plus: 0, moins: 0,
+      debut: 0, fin: 0, etat: 'r'
+    };
+    st.files.set(chemin, info);
+    const idx = st.tabOrder.indexOf(chemin);
+    if (idx !== -1) st.tabOrder.splice(idx, 1);
+    st.tabOrder.unshift(chemin);
+    if (st.tabOrder.length > MULTI_FILES_MAX) {
+      const drop = st.tabOrder.pop();
+      if (drop !== chemin) st.files.delete(drop);
+    }
+  }
+  st.codeRenderToken++;
+  st.selectedFile = chemin;
+  st.followLive = st.tabOrder[0] === chemin;
+  st.dirtyTabs = true;
+  st.dirtyCode = true;
+  st.dirtyTree = true;
+  majTuileMulti(st);
+}
+
+function appliquerPanneauxTuileMulti(refs, st) {
+  if (!refs || !st) return;
+  const setMode = (key, globalOn) => {
+    const ov = st.panes[key];
+    const pin = ov === true;
+    const off = ov === false || (ov === null && !globalOn);
+    const auto = ov === null && globalOn;
+    refs.root.classList.toggle(`tile-${key}-pin`, pin);
+    refs.root.classList.toggle(`tile-${key}-off`, off);
+    refs.root.classList.toggle(`tile-${key}-auto`, auto);
+    return pin || auto;
+  };
+  const treeOn = setMode('tree', voirArbre);
+  const termOn = setMode('term', voirTerminal);
+  const inspOn = setMode('insp', voirFil);
+  if (refs.bTree) refs.bTree.setAttribute('aria-pressed', String(treeOn));
+  if (refs.bTerm) refs.bTerm.setAttribute('aria-pressed', String(termOn));
+  if (refs.bInsp) refs.bInsp.setAttribute('aria-pressed', String(inspOn));
+  for (const b of refs.inspTabs) {
+    b.setAttribute('aria-selected', String(b.dataset.multiInsp === st.inspTab));
+  }
+  for (const p of refs.inspPanes) {
+    p.hidden = p.dataset.multiInspPane !== st.inspTab;
+  }
+}
+
+function chargerApercuTuileMulti(refs, st, flash = false) {
+  if (!refs || !st || !st.apercuBase || !st.apercuPage) return;
+  const url = st.apercuBase + st.apercuPage.split('/').map(encodeURIComponent).join('/');
+  refs.apercuNom.textContent = st.apercuPage;
+  refs.apercuOpen.href = url;
+  refs.apercuOpen.hidden = false;
+  refs.inspDotApercu.hidden = false;
+  refs.apercuEmpty.hidden = true;
+  refs.apercuFrame.hidden = false;
+  const bustUrl = url + (url.includes('?') ? '&' : '?') + '_t=' + Date.now();
+  st.apercuLoadedUrl = url;
+  refs.apercuFrame.src = bustUrl;
+  if (flash) pulseElement(refs.apercuFrame, 'maj', 1400);
+}
+
+function rendreArbreTuileMulti(refs, st) {
+  const list = Array.isArray(st.tree) ? st.tree : [];
+  const q = (st.treeFilter || '').trim().toLowerCase();
+  const onlyMod = !!st.treeModifiedOnly;
+  refs.treeCount.textContent = t('ui.studio.files_count', { count: list.length });
+  refs.treeAllBtn.setAttribute('aria-pressed', String(!onlyMod));
+  refs.treeModBtn.setAttribute('aria-pressed', String(onlyMod));
+
+  const filtered = list.filter(ch => {
+    if (q && !ch.toLowerCase().includes(q)) return false;
+    if (onlyMod && !st.files.has(ch)) return false;
+    return true;
+  });
+
+  if (!filtered.length) {
+    refs.treeList.replaceChildren(Object.assign(document.createElement('div'), {
+      className: 'multi-tree-empty',
+      textContent: list.length ? t('ui.settings.no_match') : t('ui.studio.multi_waiting')
+    }));
+    return;
+  }
+
+  const rootNode = { el: document.createDocumentFragment(), enfants: new Map() };
+  const sorted = [...filtered].sort((a, b) => a.localeCompare(b));
+  for (const ch of sorted) {
+    const parts = ch.split('/');
+    let cur = rootNode;
+    for (const dir of parts.slice(0, -1)) {
+      if (!cur.enfants.has(dir)) {
+        const d = document.createElement('details');
+        if (q || onlyMod || parts.length <= 2) d.open = true;
+        d.append(Object.assign(document.createElement('summary'), { textContent: '📁 ' + dir }));
+        cur.el.append(d);
+        cur.enfants.set(dir, { el: d, enfants: new Map() });
+      }
+      cur = cur.enfants.get(dir);
+    }
+    const name = parts.at(-1);
+    const row = Object.assign(document.createElement('div'), { className: 'f cliquable', title: ch });
+    const info = st.files.get(ch);
+    if (info) row.classList.add('touche-' + info.etat);
+    if (st.selectedFile === ch) row.classList.add('courant');
+    const ext = name.split('.').pop().toLowerCase();
+    const dot = Object.assign(document.createElement('span'), { className: 'f-ext' });
+    if (EXT_COULEURS[ext]) dot.style.background = EXT_COULEURS[ext];
+    const nomS = Object.assign(document.createElement('span'), { className: 'f-nom', textContent: name });
+    const badge = Object.assign(document.createElement('span'), { className: 'f-badge' });
+    if (info) badge.textContent = info.etat === 'n' ? '+' : info.etat === 'd' ? 'D' : info.etat === 'r' ? '👁' : 'M';
+    row.append(dot, nomS, badge);
+    row.addEventListener('click', () => ouvrirFichierTuileMulti(st, ch));
+    cur.el.append(row);
+  }
+  refs.treeList.replaceChildren(rootNode.el);
+}
+
+function rendreChangementsTuileMulti(refs, st) {
+  const mods = [...st.files.values()].filter(f => f.etat !== 'r');
+  refs.inspChgCount.textContent = String(mods.length);
+  if (!mods.length) {
+    refs.chgList.replaceChildren(Object.assign(document.createElement('div'), {
+      className: 'multi-tree-empty',
+      textContent: t('ui.studio.changes_empty')
+    }));
+    return;
+  }
+  refs.chgList.replaceChildren(...mods.map(info => {
+    const row = Object.assign(document.createElement('div'), { className: 'chg-item', title: info.chemin });
+    const left = Object.assign(document.createElement('div'), { className: 'chg-item-info' });
+    left.append(Object.assign(document.createElement('span'), { className: 'chg-item-nom', textContent: info.chemin }));
+    const meta = Object.assign(document.createElement('div'), { className: 'chg-item-meta' });
+    const stats = (info.plus || info.moins) ? `<span class="diff-plus">+${info.plus}</span><span class="diff-moins">−${info.moins}</span>` : '';
+    meta.innerHTML = `${stats}<span>${echappeHtml(info.outil || 'edit')}</span>`;
+    left.append(meta);
+    row.append(left);
+    if (info.changeId) {
+      const b = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.studio.undo_file') });
+      b.addEventListener('click', async ev => {
+        ev.stopPropagation();
+        await avecChargement(b, async () => {
+          const r = await api('mcp-annuler', { id: info.changeId, port: st.port }).catch(err => ({ ok: false, message: err.message }));
+          toast(r.message, !r.ok);
+          sonderMultiMaintenant();
+        });
+      });
+      row.append(b);
+    }
+    row.addEventListener('click', () => ouvrirFichierTuileMulti(st, info.chemin));
+    return row;
+  }));
+}
+
+function rendreTerminalTuileMulti(refs, st) {
+  const enCours = (st.mcp && Array.isArray(st.mcp.enCours)) ? st.mcp.enCours : [];
+  const liveCmd = enCours.find(a => categorieOutil(a.outil) === 'cmd');
+  refs.termCount.textContent = st.cmds.length ? t('ui.studio.cmd_count', { count: st.cmds.length }) : '';
+  const last = st.cmds.at(-1);
+  refs.termDot.className = 'term-dot' + (liveCmd ? ' run' : last ? (last.ok ? ' ok' : ' ko') : '');
+  const frag = document.createDocumentFragment();
+  for (const c of st.cmds) {
+    const bloc = Object.assign(document.createElement('div'), { className: 'term-bloc' });
+    const ent = Object.assign(document.createElement('div'), { className: 'term-entete' });
+    const inv = Object.assign(document.createElement('span'), { className: 'invite' + (c.ok ? '' : ' rate'), textContent: '$ ' + c.commande });
+    const hr = Object.assign(document.createElement('span'), { className: 'term-heure', textContent: c.time || '' });
+    const bd = Object.assign(document.createElement('span'), { className: 'term-badge ' + (c.ok ? 'ok' : 'ko'), textContent: c.ok ? 'OK' : 'ERR' });
+    ent.append(inv, hr, bd);
+    bloc.append(ent);
+    if (c.sortie) {
+      bloc.append(Object.assign(document.createElement('div'), { className: 'term-sortie', textContent: c.sortie }));
+    }
+    frag.append(bloc);
+  }
+  if (liveCmd) {
+    const bloc = Object.assign(document.createElement('div'), { className: 'term-bloc en-cours' });
+    const ent = Object.assign(document.createElement('div'), { className: 'term-entete' });
+    ent.append(
+      Object.assign(document.createElement('span'), { className: 'invite', textContent: '$ ' + (liveCmd.cible || liveCmd.outil) }),
+      Object.assign(document.createElement('span'), { className: 'term-badge run', textContent: t('ui.studio.term_badge_running') })
+    );
+    bloc.append(ent);
+    frag.append(bloc);
+  }
+  refs.termBody.dataset.vide = t('ui.studio.terminal_empty');
+  refs.termBody.replaceChildren(frag);
+  refs.termBody.scrollTop = refs.termBody.scrollHeight;
 }
 
 function creerTuileMulti(st) {
@@ -3579,6 +3941,33 @@ function creerTuileMulti(st) {
   const status = document.createElement('span');
   status.className = 'multi-tile-status';
 
+  const paneBtns = document.createElement('div');
+  paneBtns.className = 'multi-tile-panes';
+  const mkPaneToggle = (key, icon, titleKey, globalGetter) => {
+    const b = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'mini-btn mini-ico multi-pane-btn',
+      textContent: icon,
+      title: t(titleKey)
+    });
+    b.addEventListener('click', ev => {
+      ev.stopPropagation();
+      const cur = multiStates.get(st.port);
+      const r = multiTileEls.get(st.port);
+      if (!cur || !r) return;
+      const paneEl = key === 'tree' ? r.treePane : key === 'term' ? r.termPane : r.sidePane;
+      const currentlyShown = paneEl && paneEl.offsetWidth > 0 && paneEl.offsetHeight > 0;
+      cur.panes[key] = !currentlyShown;
+      appliquerPanneauxTuileMulti(r, cur);
+      if (key === 'tree' && cur.panes.tree && !cur.treeLoaded) sonderMultiMaintenant();
+    });
+    return b;
+  };
+  const bTree = mkPaneToggle('tree', '📁', 'ui.studio.toggle_tree', () => voirArbre);
+  const bTerm = mkPaneToggle('term', '⌨', 'ui.studio.toggle_terminal', () => voirTerminal);
+  const bInsp = mkPaneToggle('insp', '✦', 'ui.studio.toggle_inspector', () => voirFil);
+  paneBtns.append(bTree, bTerm, bInsp);
+
   const acts = document.createElement('div');
   acts.className = 'multi-tile-acts';
   const bCopy = Object.assign(document.createElement('button'), {
@@ -3605,7 +3994,7 @@ function creerTuileMulti(st) {
     ev.stopPropagation();
     focusProjetDepuisMulti(st.port);
   });
-  acts.append(bCopy, bFocus);
+  acts.append(paneBtns, bCopy, bFocus);
   head.append(ident, status, acts);
 
   const accessBox = document.createElement('div');
@@ -3616,35 +4005,255 @@ function creerTuileMulti(st) {
   direct.className = 'multi-tile-direct';
   direct.dataset.vide = t('ui.studio.waiting');
 
+  // Solo-parity upper workspace: File Tree | Editor | 3-Tab Inspector
   const body = document.createElement('div');
   body.className = 'multi-tile-body';
 
+  // 1. Per-project File Tree
+  const treePane = document.createElement('aside');
+  treePane.className = 'multi-tile-tree';
+  const treeHead = document.createElement('div');
+  treeHead.className = 'multi-tree-head';
+  const treeFilter = Object.assign(document.createElement('input'), {
+    type: 'search',
+    className: 'multi-tree-filter',
+    placeholder: t('ui.studio.filter_files'),
+    autocomplete: 'off'
+  });
+  treeFilter.addEventListener('input', () => {
+    const cur = multiStates.get(st.port);
+    const r = multiTileEls.get(st.port);
+    if (!cur || !r) return;
+    cur.treeFilter = treeFilter.value || '';
+    rendreArbreTuileMulti(r, cur);
+  });
+  const treeMeta = document.createElement('div');
+  treeMeta.className = 'multi-tree-meta';
+  const treeCount = Object.assign(document.createElement('span'), { className: 'compte-pill' });
+  const treeSeg = Object.assign(document.createElement('div'), { className: 'seg-group' });
+  const treeAllBtn = Object.assign(document.createElement('button'), {
+    type: 'button', className: 'mini-btn seg-btn', textContent: t('ui.studio.tree_all')
+  });
+  const treeModBtn = Object.assign(document.createElement('button'), {
+    type: 'button', className: 'mini-btn seg-btn', textContent: t('ui.studio.only_touched')
+  });
+  treeAllBtn.addEventListener('click', () => {
+    const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+    if (!cur || !r) return;
+    cur.treeModifiedOnly = false;
+    rendreArbreTuileMulti(r, cur);
+  });
+  treeModBtn.addEventListener('click', () => {
+    const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+    if (!cur || !r) return;
+    cur.treeModifiedOnly = true;
+    rendreArbreTuileMulti(r, cur);
+  });
+  treeSeg.append(treeAllBtn, treeModBtn);
+  treeMeta.append(treeCount, treeSeg);
+  treeHead.append(treeFilter, treeMeta);
+  const treeList = document.createElement('div');
+  treeList.className = 'multi-tree-list arbre';
+  treePane.append(treeHead, treeList);
+
+  // 2. Per-project Editor (tabs + compact toolbar + code/diff)
   const mainPane = document.createElement('div');
   mainPane.className = 'multi-tile-main';
   const tabs = document.createElement('div');
   tabs.className = 'multi-tile-tabs';
   tabs.setAttribute('role', 'tablist');
+
+  const edBar = document.createElement('div');
+  edBar.className = 'multi-ed-bar';
+  const edTitleWrap = document.createElement('div');
+  edTitleWrap.className = 'multi-ed-title-wrap';
+  const edTitle = Object.assign(document.createElement('span'), {
+    className: 'multi-ed-title',
+    textContent: t('ui.studio.editor_idle')
+  });
+  const edStats = Object.assign(document.createElement('span'), { className: 'diff-stats', hidden: true });
+  edTitleWrap.append(edTitle, edStats);
+
+  const edTools = document.createElement('div');
+  edTools.className = 'mini-actions multi-ed-tools';
+  const modeSeg = Object.assign(document.createElement('div'), { className: 'seg-group' });
+  const bDiff = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn seg-btn', textContent: t('ui.studio.view_diff') });
+  const bCode = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn seg-btn', textContent: t('ui.studio.view_code') });
+  bDiff.addEventListener('click', () => {
+    const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+    if (!cur || !r) return;
+    cur.editorMode = 'diff';
+    rendreCodeTuileMulti(r, cur);
+  });
+  bCode.addEventListener('click', () => {
+    const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+    if (!cur || !r) return;
+    cur.editorMode = 'code';
+    rendreCodeTuileMulti(r, cur);
+  });
+  modeSeg.append(bDiff, bCode);
+
+  const bUndo = Object.assign(document.createElement('button'), {
+    type: 'button', className: 'mini-btn', hidden: true, textContent: t('ui.studio.undo_file'), title: t('ui.studio.undo_file_title')
+  });
+  bUndo.addEventListener('click', async () => {
+    const cur = multiStates.get(st.port);
+    const info = cur && cur.selectedFile ? cur.files.get(cur.selectedFile) : null;
+    if (!info || !info.changeId) return;
+    await avecChargement(bUndo, async () => {
+      const r = await api('mcp-annuler', { id: info.changeId, port: st.port }).catch(err => ({ ok: false, message: err.message }));
+      toast(r.message, !r.ok);
+      sonderMultiMaintenant();
+    });
+  });
+  const bCopyCode = Object.assign(document.createElement('button'), {
+    type: 'button', className: 'mini-btn', disabled: true, textContent: t('ui.studio.copy_code')
+  });
+  bCopyCode.addEventListener('click', async () => {
+    const cur = multiStates.get(st.port);
+    const info = cur && cur.selectedFile ? cur.files.get(cur.selectedFile) : null;
+    if (!info) return;
+    let txt = info.apres ?? info.avant ?? null;
+    if (txt === null && info.existe) {
+      const r = await api(`scene-file?path=${encodeURIComponent(info.chemin)}&raw=1&port=${encodeURIComponent(st.port)}`).catch(() => null);
+      if (r && r.ok && typeof r.texte === 'string') txt = r.texte;
+    }
+    if (txt !== null) copierTexte(txt);
+  });
+  const bFollow = Object.assign(document.createElement('button'), {
+    type: 'button', className: 'mini-btn btn-suivre', textContent: t('ui.studio.follow_live'), title: t('ui.studio.follow_live_title')
+  });
+  bFollow.addEventListener('click', () => {
+    const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+    if (!cur || !r) return;
+    cur.followLive = !cur.followLive;
+    if (cur.followLive && cur.tabOrder.length && cur.selectedFile !== cur.tabOrder[0]) {
+      cur.selectedFile = cur.tabOrder[0];
+      cur.dirtyTabs = true;
+      cur.dirtyCode = true;
+      majTuileMulti(cur);
+    } else {
+      bFollow.setAttribute('aria-pressed', String(cur.followLive));
+      bFollow.textContent = cur.followLive ? t('ui.studio.follow_live') : t('ui.studio.paused_live');
+    }
+  });
+  edTools.append(modeSeg, bUndo, bCopyCode, bFollow);
+  edBar.append(edTitleWrap, edTools);
+
   const code = document.createElement('div');
   code.className = 'multi-tile-code';
   const codePin = document.createElement('div');
   codePin.className = 'multi-code-pin';
   codePin.hidden = true;
-  mainPane.append(tabs, code);
+  mainPane.append(tabs, edBar, code);
 
+  // 3. Per-project 3-Tab Inspector (Preview / Activity / Changes)
   const sidePane = document.createElement('aside');
   sidePane.className = 'multi-tile-side';
-  const sideTitle = Object.assign(document.createElement('div'), {
-    className: 'multi-side-title',
-    textContent: t('ui.studio.multi_side_activity')
+  const inspTabsWrap = document.createElement('div');
+  inspTabsWrap.className = 'insp-onglets multi-insp-tabs';
+  inspTabsWrap.setAttribute('role', 'tablist');
+
+  const mkInspTab = (key, labelKey, extraEl) => {
+    const b = Object.assign(document.createElement('button'), { type: 'button', className: 'insp-tab' });
+    b.setAttribute('role', 'tab');
+    b.dataset.multiInsp = key;
+    const lbl = Object.assign(document.createElement('span'), { textContent: t(labelKey) });
+    b.append(lbl);
+    if (extraEl) b.append(extraEl);
+    b.addEventListener('click', () => {
+      const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+      if (!cur || !r) return;
+      cur.inspTab = key;
+      appliquerPanneauxTuileMulti(r, cur);
+      if (key === 'apercu' && cur.apercuBase && cur.apercuPage && !r.apercuFrame.src) {
+        chargerApercuTuileMulti(r, cur, false);
+      }
+    });
+    return b;
+  };
+  const inspDotApercu = Object.assign(document.createElement('span'), { className: 'insp-dot', hidden: true });
+  const inspActCount = Object.assign(document.createElement('span'), { className: 'compte-pill', textContent: '0' });
+  const inspChgCount = Object.assign(document.createElement('span'), { className: 'compte-pill', textContent: '0' });
+  const tabApercu = mkInspTab('apercu', 'ui.studio.tab_preview', inspDotApercu);
+  const tabActivite = mkInspTab('activite', 'ui.studio.tab_activity', inspActCount);
+  const tabChg = mkInspTab('changements', 'ui.studio.tab_changes', inspChgCount);
+  inspTabsWrap.append(tabApercu, tabActivite, tabChg);
+
+  // Inspector pane: Preview
+  const paneApercu = document.createElement('div');
+  paneApercu.className = 'insp-panneau multi-insp-pane';
+  paneApercu.dataset.multiInspPane = 'apercu';
+  const apercuBar = document.createElement('div');
+  apercuBar.className = 'apercu-barre';
+  const apercuNom = Object.assign(document.createElement('span'), { className: 'apercu-nom doux', textContent: t('ui.studio.preview') });
+  const apercuActs = Object.assign(document.createElement('div'), { className: 'mini-actions' });
+  const apercuReload = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn mini-ico', textContent: '↻', title: t('ui.studio.reload_preview') });
+  apercuReload.addEventListener('click', () => {
+    const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+    if (cur && r && cur.apercuBase && cur.apercuPage) chargerApercuTuileMulti(r, cur, true);
   });
+  const apercuOpen = Object.assign(document.createElement('a'), { className: 'mini-btn mini-ico', target: '_blank', rel: 'noopener', hidden: true, textContent: '↗', title: t('ui.studio.open_preview') });
+  apercuActs.append(apercuReload, apercuOpen);
+  apercuBar.append(apercuNom, apercuActs);
+  const apercuCorps = document.createElement('div');
+  apercuCorps.className = 'apercu-corps';
+  const apercuEmpty = Object.assign(document.createElement('p'), { className: 'doux apercu-vide', textContent: t('ui.studio.preview_empty') });
+  const apercuFrame = Object.assign(document.createElement('iframe'), { className: 'apercu-frame', hidden: true, title: t('ui.studio.preview_title') });
+  apercuFrame.setAttribute('sandbox', 'allow-scripts allow-forms allow-same-origin');
+  apercuCorps.append(apercuEmpty, apercuFrame);
+  paneApercu.append(apercuBar, apercuCorps);
+
+  // Inspector pane: Activity
+  const paneActivite = document.createElement('div');
+  paneActivite.className = 'insp-panneau multi-insp-pane';
+  paneActivite.dataset.multiInspPane = 'activite';
   const sideFeed = document.createElement('div');
   sideFeed.className = 'multi-side-feed';
-  const sideTerm = document.createElement('div');
-  sideTerm.className = 'multi-side-term';
-  sideTerm.hidden = true;
-  sidePane.append(sideTitle, sideFeed, sideTerm);
+  paneActivite.append(sideFeed);
 
-  body.append(mainPane, sidePane);
+  // Inspector pane: Changes
+  const paneChg = document.createElement('div');
+  paneChg.className = 'insp-panneau multi-insp-pane';
+  paneChg.dataset.multiInspPane = 'changements';
+  const chgList = document.createElement('div');
+  chgList.className = 'chg-liste multi-chg-list';
+  paneChg.append(chgList);
+
+  sidePane.append(inspTabsWrap, paneApercu, paneActivite, paneChg);
+  body.append(treePane, mainPane, sidePane);
+
+  // 4. Per-project bottom Terminal pane
+  const termPane = document.createElement('div');
+  termPane.className = 'multi-tile-term';
+  const termHead = document.createElement('div');
+  termHead.className = 'multi-term-head';
+  const termTitleWrap = Object.assign(document.createElement('div'), { className: 'term-titre-wrap' });
+  const termDot = Object.assign(document.createElement('span'), { className: 'term-dot' });
+  const termTitle = Object.assign(document.createElement('span'), { textContent: t('ui.studio.terminal_title') });
+  const termCount = Object.assign(document.createElement('span'), { className: 'compte-pill' });
+  termTitleWrap.append(termDot, termTitle, termCount);
+  const termActs = Object.assign(document.createElement('div'), { className: 'mini-actions' });
+  const bCopyTerm = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.studio.copy_terminal') });
+  bCopyTerm.addEventListener('click', () => {
+    const txt = termBody.innerText.trim();
+    if (txt) copierTexte(txt);
+  });
+  const bClearTerm = Object.assign(document.createElement('button'), { type: 'button', className: 'mini-btn', textContent: t('ui.studio.clear_terminal') });
+  bClearTerm.addEventListener('click', () => {
+    const cur = multiStates.get(st.port), r = multiTileEls.get(st.port);
+    if (!cur || !r) return;
+    cur.cmds.length = 0;
+    cur.lastCmd = null;
+    cur.dirtyTerm = true;
+    rendreTerminalTuileMulti(r, cur);
+  });
+  termActs.append(bCopyTerm, bClearTerm);
+  termHead.append(termTitleWrap, termActs);
+  const termBody = document.createElement('div');
+  termBody.className = 'terminal multi-term-body';
+  termBody.dataset.vide = t('ui.studio.terminal_empty');
+  termPane.append(termHead, termBody);
 
   const foot = document.createElement('div');
   foot.className = 'multi-tile-foot';
@@ -3664,8 +4273,21 @@ function creerTuileMulti(st) {
   ondes.className = 'multi-tile-ondes';
   ondes.setAttribute('aria-hidden', 'true');
 
-  root.append(head, accessBox, direct, body, foot, ondes, cursor);
-  const refs = { root, dot, ico, nom, status, bCopy, bFocus, accessBox, direct, tabs, code, codePin, sideTitle, sideFeed, sideTerm, foot, cmdWrap, stats, cursor, ondes, directSig: '', footSig: '' };
+  root.append(head, accessBox, direct, body, termPane, foot, ondes, cursor);
+  const refs = {
+    root, dot, ico, nom, status, bTree, bTerm, bInsp, bCopy, bFocus,
+    accessBox, direct,
+    treePane, treeFilter, treeCount, treeAllBtn, treeModBtn, treeList,
+    tabs, edTitle, edStats, bDiff, bCode, bUndo, bCopyCode, bFollow, code, codePin,
+    sidePane, inspTabs: [tabApercu, tabActivite, tabChg], inspPanes: [paneApercu, paneActivite, paneChg],
+    inspDotApercu, inspActCount, inspChgCount,
+    apercuNom, apercuOpen, apercuEmpty, apercuFrame,
+    sideFeed, chgList,
+    termPane, termDot, termCount, termBody,
+    foot, cmdWrap, stats, cursor, ondes,
+    directSig: '', footSig: ''
+  };
+  appliquerPanneauxTuileMulti(refs, st);
   multiTileEls.set(st.port, refs);
   return refs;
 }
@@ -3709,7 +4331,17 @@ function majPinTuileMulti(refs, st) {
 function rendreCodeTuileMulti(refs, st) {
   const code = refs.code;
   const info = st.selectedFile ? st.files.get(st.selectedFile) : null;
+  if (refs.bDiff) refs.bDiff.setAttribute('aria-pressed', String(st.editorMode !== 'code'));
+  if (refs.bCode) refs.bCode.setAttribute('aria-pressed', String(st.editorMode === 'code'));
+  if (refs.bFollow) {
+    refs.bFollow.setAttribute('aria-pressed', String(st.followLive));
+    refs.bFollow.textContent = st.followLive ? t('ui.studio.follow_live') : t('ui.studio.paused_live');
+  }
   if (!info) {
+    if (refs.edTitle) { refs.edTitle.textContent = t('ui.studio.editor_idle'); refs.edTitle.title = ''; }
+    if (refs.edStats) refs.edStats.hidden = true;
+    if (refs.bUndo) refs.bUndo.hidden = true;
+    if (refs.bCopyCode) refs.bCopyCode.disabled = true;
     code.replaceChildren(refs.codePin, Object.assign(document.createElement('div'), {
       className: 'multi-code-vide',
       textContent: t('ui.studio.multi_waiting')
@@ -3717,11 +4349,24 @@ function rendreCodeTuileMulti(refs, st) {
     majPinTuileMulti(refs, st);
     return;
   }
+  if (refs.edTitle) { refs.edTitle.textContent = info.chemin; refs.edTitle.title = info.chemin; }
+  if (refs.edStats) {
+    if (info.plus || info.moins) {
+      refs.edStats.hidden = false;
+      refs.edStats.innerHTML = `<span class="diff-plus">+${info.plus}</span><span class="diff-moins">−${info.moins}</span>`;
+    } else {
+      refs.edStats.hidden = true;
+    }
+  }
+  if (refs.bUndo) refs.bUndo.hidden = !info.changeId;
+  if (refs.bCopyCode) refs.bCopyCode.disabled = info.avant === null && info.apres === null && !info.ops && !info.lignesHtml && (!info.existe || !!info.raison);
+
   const ext = (info.chemin.split('.').pop() || '').toLowerCase();
   const frag = document.createDocumentFragment();
   let scrollTarget = null;
+  const wantDiff = st.editorMode !== 'code';
 
-  if (Array.isArray(info.ops) && info.ops.length) {
+  if (wantDiff && Array.isArray(info.ops) && info.ops.length) {
     let startIdx = 0;
     if (info.ops.length > MULTI_LINES_MAX) {
       const firstChg = info.ops.findIndex(o => o.type === '+' || o.type === '-');
@@ -3736,9 +4381,18 @@ function rendreCodeTuileMulti(refs, st) {
       } else {
         d.className = 'l' + (o.type === '+' ? ' plus' : o.type === '-' ? ' moins' : '');
         d.dataset.n = o.n || '';
-        d.innerHTML = o.h !== undefined ? o.h : surligner(o.ligne ?? '', ext);
+        d.innerHTML = o.h !== undefined ? o.h : surligner(o.ligne ?? o.t ?? o.x ?? '', ext);
         if (!scrollTarget && (o.type === '+' || o.type === '-')) scrollTarget = d;
       }
+      frag.append(d);
+    }
+  } else if (!wantDiff && Array.isArray(info.ops) && info.ops.length && !info.lignesHtml && info.apres === null) {
+    const cleanOps = info.ops.filter(o => o.type !== '-' && o.type !== 'saut').slice(0, MULTI_LINES_MAX);
+    for (const o of cleanOps) {
+      const d = document.createElement('div');
+      d.className = 'l';
+      d.dataset.n = o.n || '';
+      d.innerHTML = o.h !== undefined ? o.h : surligner(o.ligne ?? o.t ?? o.x ?? '', ext);
       frag.append(d);
     }
   } else if (Array.isArray(info.lignesHtml) && info.lignesHtml.length) {
@@ -3929,10 +4583,20 @@ function majTuileMulti(st, forceAll = false) {
     }));
   }
 
-  // Side activity & terminal panel (auto-visible via @container when tile has space)
-  refs.sideTitle.textContent = t('ui.studio.multi_side_activity');
+  // File tree (left pane)
+  if (st.dirtyTree || forceAll) {
+    st.dirtyTree = false;
+    rendreArbreTuileMulti(refs, st);
+  }
+
+  // 3-tab Inspector (Preview / Activity / Changes)
+  if (st.apercuDirty || (forceAll && st.apercuBase && st.apercuPage && !st.apercuLoadedUrl)) {
+    st.apercuDirty = false;
+    chargerApercuTuileMulti(refs, st, !!st.apercuLoadedUrl);
+  }
   if (st.dirtyFeed || forceAll) {
     st.dirtyFeed = false;
+    if (refs.inspActCount) refs.inspActCount.textContent = String(st.feed.length);
     refs.sideFeed.replaceChildren(...st.feed.map(item => {
       const row = document.createElement('div');
       row.className = 'multi-side-item' + (item.chemin && st.files.has(item.chemin) ? ' cliquable' : '');
@@ -3943,30 +4607,25 @@ function majTuileMulti(st, forceAll = false) {
       const metaS = Object.assign(document.createElement('span'), { className: 'multi-side-meta', textContent: item.meta });
       row.append(icoS, txtS, metaS);
       if (item.chemin && st.files.has(item.chemin)) {
-        row.addEventListener('click', () => {
-          st.selectedFile = item.chemin;
-          st.followLive = st.tabOrder[0] === item.chemin;
-          st.dirtyTabs = true;
-          st.dirtyCode = true;
-          majTuileMulti(st);
-        });
+        row.addEventListener('click', () => ouvrirFichierTuileMulti(st, item.chemin));
       }
       return row;
     }));
-    if (st.lastCmd && (st.lastCmd.sortie || st.lastCmd.commande)) {
-      refs.sideTerm.hidden = false;
-      const tail = st.lastCmd.sortie ? '\n' + st.lastCmd.sortie.split('\n').slice(-4).join('\n') : '';
-      refs.sideTerm.textContent = `$ ${st.lastCmd.commande}${tail}`;
-    } else {
-      refs.sideTerm.hidden = true;
-      refs.sideTerm.textContent = '';
-    }
+    rendreChangementsTuileMulti(refs, st);
   }
+
+  // Bottom Terminal pane
+  const hasLiveCmd = enCours.some(a => categorieOutil(a.outil) === 'cmd');
+  if (st.dirtyTerm || forceAll || hasLiveCmd) {
+    st.dirtyTerm = false;
+    rendreTerminalTuileMulti(refs, st);
+  }
+  appliquerPanneauxTuileMulti(refs, st);
 
   // File tabs
   if (st.dirtyTabs || forceAll) {
     st.dirtyTabs = false;
-    refs.tabs.replaceChildren(...st.tabOrder.slice(0, 5).map(ch => {
+    refs.tabs.replaceChildren(...st.tabOrder.slice(0, 8).map(ch => {
       const info = st.files.get(ch);
       const b = document.createElement('button');
       b.type = 'button';
@@ -4012,7 +4671,7 @@ function majTuileMulti(st, forceAll = false) {
       const lbl = nomCible ? `${a.outil} · ${nomCible}` : a.outil;
       let cibleEl = refs.direct.querySelector('.multi-pill.actif') || refs.direct;
       if (mode === 'edit') cibleEl = refs.code.querySelector('.multi-line-active') || refs.code;
-      else if (mode === 'cmd') cibleEl = (!refs.sideTerm.hidden && refs.sideTerm.offsetHeight > 0) ? refs.sideTerm : refs.foot;
+      else if (mode === 'cmd') cibleEl = (refs.termPane && refs.termPane.offsetHeight > 0) ? refs.termBody : refs.foot;
       else if (mode === 'read') cibleEl = refs.code.querySelector('.ligne-lue, .multi-line-active') || refs.code;
       deplacerCurseurTuile(refs, st, cibleEl, lbl, { mode, vite: true, ratioX: 0.28 });
     }
@@ -4099,7 +4758,7 @@ async function sonderMultiMaintenant() {
         const st = obtenirEtatMulti(inst);
         const [mcpRes, sceneRes] = await Promise.allSettled([
           api(`mcp?port=${inst.port}`),
-          api(`scene?port=${inst.port}&depuis=${st.seq}&pre=1&arbre=0`)
+          api(`scene?port=${inst.port}&depuis=${st.seq}&pre=1&arbre=${st.treeLoaded ? 0 : 1}`)
         ]);
         if (mcpRes.status === 'fulfilled' && mcpRes.value) {
           st.mcp = mcpRes.value;
@@ -5717,6 +6376,62 @@ function afficherServeursMcp() {
     }
   }
 
+  const presetsEl = $('#liste-mcp-presets');
+  const envBadge = $('#mcp-cua-env');
+  if (envBadge && computerUseEnvInfo) {
+    envBadge.hidden = false;
+    if (computerUseEnvInfo.interactiveDesktop) {
+      const ocrLabel = computerUseEnvInfo.ocrEngine || t('ui.settings.mcp_cua_ocr_none');
+      envBadge.textContent = t('ui.settings.mcp_cua_env_ok', { ocr: ocrLabel });
+      envBadge.className = 'badge-mode';
+    } else {
+      envBadge.textContent = t('ui.settings.mcp_cua_env_headless');
+      envBadge.className = 'badge-mode badge-surcharge';
+    }
+  }
+  if (presetsEl) {
+    presetsEl.replaceChildren(...computerUsePresetsListe.map(p => {
+      const card = Object.assign(document.createElement('div'), { className: 'mcp-srv-card' });
+      const top = Object.assign(document.createElement('div'), { className: 'mcp-srv-top' });
+      const ident = Object.assign(document.createElement('div'), { className: 'mcp-srv-ident' });
+      const catKey = p.category === 'desktop' ? 'ui.settings.mcp_preset_cat_desktop' : 'ui.settings.mcp_preset_cat_browser';
+      ident.append(
+        Object.assign(document.createElement('strong'), { textContent: p.id }),
+        Object.assign(document.createElement('span'), { className: 'badge-mode', textContent: t(catKey) }),
+        Object.assign(document.createElement('span'), {
+          className: p.available ? 'badge-herite' : 'badge-surcharge',
+          textContent: p.available ? t('ui.settings.mcp_preset_ready') : t('ui.settings.mcp_preset_missing', { bin: p.requires || '' }),
+          title: p.installHint || ''
+        })
+      );
+      const acts = Object.assign(document.createElement('div'), { className: 'mcp-srv-acts' });
+      if (p.alreadyConfigured) {
+        acts.append(Object.assign(document.createElement('span'), { className: 'badge-mode badge-proj-ov', textContent: t('ui.settings.mcp_imported_badge') }));
+      } else {
+        const bAdd = Object.assign(document.createElement('button'), {
+          type: 'button',
+          className: 'mini-btn principal',
+          textContent: t('ui.settings.mcp_preset_add'),
+          title: p.installHint || ''
+        });
+        bAdd.addEventListener('click', () => avecChargement(bAdd, async () => {
+          const payload = { nom: 'installer-preset-mcp', id: p.id, policy: 'ask' };
+          if (reglagesProjet) payload.project = reglagesProjet;
+          const r = await api('action', payload).catch(e => ({ ok: false, message: e.message }));
+          toast(r.message, !r.ok);
+          if (r.ok) { await chargerConfig(); sonder(); }
+        }));
+        acts.append(bAdd);
+      }
+      top.append(ident, acts);
+      const descEl = Object.assign(document.createElement('p'), { className: 'doux', textContent: t(p.descKey) });
+      const cmdTxt = [p.command, ...(p.args || [])].filter(Boolean).join(' ');
+      const cmdEl = Object.assign(document.createElement('code'), { className: 'mcp-srv-cmd', textContent: cmdTxt });
+      card.append(top, descEl, cmdEl);
+      return card;
+    }));
+  }
+
   if (pillsEl) {
     const harnesses = [...new Set(discoveredMcpListe.map(d => d.harness).filter(Boolean))];
     if (mcpHarnessFiltre && !harnesses.includes(mcpHarnessFiltre)) mcpHarnessFiltre = '';
@@ -6185,6 +6900,8 @@ async function chargerConfig() {
   hostTasksListe = Array.isArray(cfg.hostTasks) ? cfg.hostTasks : [];
   mcpServersListe = Array.isArray(cfg.mcpServers) ? cfg.mcpServers : [];
   discoveredMcpListe = Array.isArray(cfg.discoveredMcpServers) ? cfg.discoveredMcpServers : [];
+  computerUsePresetsListe = Array.isArray(cfg.computerUsePresets) ? cfg.computerUsePresets : [];
+  computerUseEnvInfo = cfg.computerUseEnv || null;
   lspServersListe = Array.isArray(cfg.lspServers) ? cfg.lspServers : [];
   detectedLspListe = Array.isArray(cfg.detectedLspServers) ? cfg.detectedLspServers : [];
 
@@ -6246,6 +6963,7 @@ async function chargerConfig() {
         sh.style.removeProperty('--term-h');
       }
       voirArbre = true; voirTerminal = true; voirFil = true;
+      for (const st of multiStates.values()) st.panes = { tree: null, term: null, insp: null };
       localStorage.setItem('studio_arbre', '1');
       localStorage.setItem('studio_terminal', '1');
       localStorage.setItem('studio_fil', '1');

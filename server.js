@@ -85,16 +85,19 @@ const OAUTH_ENABLED = args.includes('--allow-oauth')
 // or a lightweight WSL2 + bubblewrap sandbox (`wsl-bwrap`, no Docker Desktop).
 // The project folder is mounted there at SANDBOX_DIR. Env only: a positional value would be taken for the project.
 const SANDBOX_ENGINE = (process.env.EASY_MCP_SANDBOX_ENGINE || 'docker').trim().toLowerCase();
-if (!['docker', 'wsl-bwrap'].includes(SANDBOX_ENGINE)) { console.error('Invalid EASY_MCP_SANDBOX_ENGINE (expected docker or wsl-bwrap)'); process.exit(1); }
-const SANDBOX = (process.env.EASY_MCP_SANDBOX || '').trim();
+if (!['docker', 'bwrap', 'wsl-bwrap'].includes(SANDBOX_ENGINE)) { console.error('Invalid EASY_MCP_SANDBOX_ENGINE (expected docker, bwrap, or wsl-bwrap)'); process.exit(1); }
+const SANDBOX = (process.env.EASY_MCP_SANDBOX || (SANDBOX_ENGINE === 'bwrap' ? 'linux' : '')).trim();
 if (SANDBOX && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(SANDBOX)) { console.error('Invalid EASY_MCP_SANDBOX container/distro name'); process.exit(1); }
 const SANDBOX_WSL_NET = (process.env.EASY_MCP_SANDBOX_WSL_NET || 'none').trim().toLowerCase();
 const SANDBOX_TOOLS_DIR = (process.env.EASY_MCP_SANDBOX_TOOLS_DIR || '').trim();
 const SANDBOX_DIR = process.env.EASY_MCP_SANDBOX_DIR || '/travail';
 const DOCKER = process.env.EASY_MCP_DOCKER
   || (process.platform === 'win32' && fs.existsSync('C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe')
-    ? 'C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe' : 'docker');
+    ? 'C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe'
+    : process.platform === 'darwin' && fs.existsSync('/Applications/Docker.app/Contents/Resources/bin/docker')
+      ? '/Applications/Docker.app/Contents/Resources/bin/docker' : 'docker');
 const WSL_BIN = process.env.EASY_MCP_WSL || 'wsl.exe';
+const BWRAP_BIN = process.env.EASY_MCP_BWRAP || 'bwrap';
 function winToWslPath(p) {
   const s = String(p || '').replace(/^\\\\\?\\/, '');
   const m = s.match(/^([A-Za-z]):[\\/]?(.*)$/);
@@ -834,17 +837,27 @@ function resolveInProject(p) {
   return jailIn(projectRoot, p);
 }
 function jailIn(rootDir, p, shown = p) {
-  const abs = path.resolve(rootDir, String(p || '.'));
+  const rawInput = String(p || '.');
+  const abs = path.resolve(rootDir, rawInput);
   p = shown;
   // durci: Windows alternate data streams (file::$DATA) and 8.3 short names (DIR~1).
-  if (/::\$|\$DATA/i.test(abs) || (process.platform === 'win32' && (abs.slice(2).includes(':') || /[\\/][^\\/]*~\d/.test(abs)))) {
+  // Check 8.3 short names on user input / relative path inside the project (never on ancestor
+  // directories like %TEMP% containing RUNNER~1 on Windows CI runners).
+  if (/::\$|\$DATA/i.test(abs) || (process.platform === 'win32' && (abs.slice(2).includes(':') || /(?:^|[\\/])[^\\/]*~\d/.test(rawInput)))) {
     throw new Error(`Path not allowed (stream or short name): ${p}`);
   } // --dangerously-skip-jail: any path on the machine
   const lecture = rootDir !== projectRoot;
   const root = lecture ? rootDir : realpathOrAncestor(projectRoot);
-  const rel = path.relative(root, abs);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+  const relLex = path.relative(rootDir, abs);
+  const relCanon = path.relative(root, abs);
+  const inLex = !relLex.startsWith('..') && !path.isAbsolute(relLex);
+  const inCanon = !relCanon.startsWith('..') && !path.isAbsolute(relCanon);
+  if (!inLex && !inCanon) {
     throw new Error(`Path escapes project folder: ${p}`);
+  }
+  const rel = inLex ? relLex : relCanon;
+  if (process.platform === 'win32' && /(?:^|[\\/])[^\\/]*~\d/.test(rel)) {
+    throw new Error(`Path not allowed (stream or short name): ${p}`);
   }
   // Symlink escape: the real location must also stay inside the project.
   if (lecture) {
@@ -1057,6 +1070,14 @@ function childEnv() {
   return env;
 }
 function shellCommand(command, tag) {
+  if (SANDBOX && SANDBOX_ENGINE === 'bwrap') {
+    const unshareNet = SANDBOX_WSL_NET === 'shared' ? '0' : '1';
+    const script = BWRAP_LAUNCHER.replace('exec bwrap ', 'exec "${6:-bwrap}" ');
+    return {
+      file: '/bin/sh',
+      args: ['-c', script, 'sh', projectRoot, SANDBOX_DIR, SANDBOX_TOOLS_DIR, unshareNet, command, BWRAP_BIN],
+    };
+  }
   if (SANDBOX && SANDBOX_ENGINE === 'wsl-bwrap') {
     const unshareNet = SANDBOX_WSL_NET === 'shared' ? '0' : '1';
     const toolsWsl = SANDBOX_TOOLS_DIR ? winToWslPath(SANDBOX_TOOLS_DIR) : '';
@@ -1077,7 +1098,7 @@ function shellCommand(command, tag) {
 }
 function newTag() { return crypto.randomBytes(8).toString('hex'); }
 function killInSandbox(tag) {
-  if (SANDBOX_ENGINE === 'wsl-bwrap') return; // bwrap --die-with-parent terminates the sandbox tree when wsl.exe exits
+  if (SANDBOX_ENGINE === 'wsl-bwrap' || SANDBOX_ENGINE === 'bwrap') return; // bwrap --die-with-parent terminates the sandbox tree when parent exits
   if (!/^[0-9a-f]{16}$/.test(tag)) return;
   const f = `/tmp/easy-mcp/${tag}`;
   execFile(DOCKER, ['exec', SANDBOX, 'sh', '-c',

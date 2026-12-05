@@ -235,55 +235,147 @@ pub fn copy_to_clipboard(text: &str) -> bool {
     }
 }
 
-/// Returns true if an executable is available on PATH (pure Rust PATH lookup, no subprocess).
-pub fn command_exists(name: &str) -> bool {
+/// Returns true if a graphical display server is available for a native desktop window.
+/// On Linux, headless/SSH environments without `DISPLAY` or `WAYLAND_DISPLAY` return false
+/// so `rebound-mcp` falls back cleanly to headless HTTP UI mode instead of crashing in GTK.
+pub fn has_gui_display() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let has_x11 = std::env::var("DISPLAY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        let has_wayland = std::env::var("WAYLAND_DISPLAY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        has_x11 || has_wayland
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+/// Returns the current Windows session ID (0 = non-interactive service session, >=1 = desktop).
+#[cfg(target_os = "windows")]
+pub fn windows_session_id() -> Option<u32> {
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn ProcessIdToSessionId(dwProcessId: u32, pSessionId: *mut u32) -> i32;
+    }
+    let mut sid: u32 = 0;
+    let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) };
+    if ok != 0 { Some(sid) } else { None }
+}
+
+/// Returns true when the server runs in an interactive desktop session capable of driving GUI
+/// applications or visible browsers (non-Session-0 on Windows, X11/Wayland display on Linux).
+pub fn has_interactive_desktop() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_session_id().map(|sid| sid > 0).unwrap_or(true)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        has_gui_display()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        true
+    }
+}
+
+#[cfg(unix)]
+fn is_executable_file(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.metadata()
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+/// Resolves an executable path across PATH and common OS install locations
+/// (important when launched from a GUI app/shortcut on macOS or Linux with a minimal PATH).
+pub fn resolve_command(name: &str, extra_paths: &[&str]) -> Option<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
     let p = Path::new(trimmed);
     if p.components().count() > 1 {
-        return p.is_file();
+        #[cfg(unix)]
+        return is_executable_file(p).then(|| trimmed.to_string());
+        #[cfg(not(unix))]
+        return p.is_file().then(|| trimmed.to_string());
     }
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    #[cfg(target_os = "windows")]
-    let exts: Vec<String> = {
-        let has_ext = p.extension().is_some();
-        if has_ext {
-            vec![String::new()]
-        } else {
-            std::env::var("PATHEXT")
-                .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
-                .split(';')
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .collect()
-        }
-    };
-    for dir in std::env::split_paths(&path_var) {
+    if let Some(path_var) = std::env::var_os("PATH") {
         #[cfg(target_os = "windows")]
-        {
-            for ext in &exts {
-                let candidate = if ext.is_empty() {
-                    dir.join(trimmed)
-                } else {
-                    dir.join(format!("{trimmed}{ext}"))
-                };
-                if candidate.is_file() {
-                    return true;
+        let exts: Vec<String> = {
+            let has_ext = p.extension().is_some();
+            if has_ext {
+                vec![String::new()]
+            } else {
+                std::env::var("PATHEXT")
+                    .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
+                    .split(';')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .collect()
+            }
+        };
+        for dir in std::env::split_paths(&path_var) {
+            #[cfg(target_os = "windows")]
+            {
+                for ext in &exts {
+                    let candidate = if ext.is_empty() {
+                        dir.join(trimmed)
+                    } else {
+                        dir.join(format!("{trimmed}{ext}"))
+                    };
+                    if candidate.is_file() {
+                        return Some(candidate.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let candidate = dir.join(trimmed);
+                if is_executable_file(&candidate) {
+                    return Some(candidate.to_string_lossy().into_owned());
                 }
             }
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            if dir.join(trimmed).is_file() {
-                return true;
+    }
+    for cand in extra_paths {
+        let cp = Path::new(cand);
+        #[cfg(unix)]
+        if is_executable_file(cp) {
+            return Some((*cand).to_string());
+        }
+        #[cfg(not(unix))]
+        if cp.is_file() {
+            return Some((*cand).to_string());
+        }
+    }
+    #[cfg(unix)]
+    {
+        for dir in [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/snap/bin",
+        ] {
+            let candidate = Path::new(dir).join(trimmed);
+            if is_executable_file(&candidate) {
+                return Some(candidate.to_string_lossy().into_owned());
             }
         }
     }
-    false
+    None
+}
+
+/// Returns true if an executable is available on PATH (or standard OS install paths, no subprocess).
+pub fn command_exists(name: &str) -> bool {
+    resolve_command(name, &[]).is_some()
 }
 
 /// Opens a native OS folder or file picker dialog (Win32 COM IFileOpenDialog on Windows, zero PowerShell).
@@ -385,20 +477,38 @@ pub fn pick_path_native(kind: &str, start_dir: &str, title: &str) -> String {
 
     #[cfg(target_os = "macos")]
     {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let start_clause = if !start_dir.trim().is_empty() {
+            let p = Path::new(start_dir.trim());
+            let dir = if p.is_dir() {
+                Some(p)
+            } else {
+                p.parent().filter(|par| par.is_dir())
+            };
+            dir.map(|d| format!(" default location POSIX file \"{}\"", esc(&d.to_string_lossy())))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let script = if is_folder {
             format!(
-                "POSIX path of (choose folder with prompt \"{}\")",
-                title.replace('"', "\\\"")
+                "POSIX path of (choose folder with prompt \"{}\"{start_clause})",
+                esc(title)
             )
         } else {
             format!(
-                "POSIX path of (choose file with prompt \"{}\")",
-                title.replace('"', "\\\"")
+                "POSIX path of (choose file with prompt \"{}\"{start_clause})",
+                esc(title)
             )
         };
         if let Ok(out) = Command::new("osascript").args(["-e", &script]).output() {
             if out.status.success() {
-                return String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return if is_folder && picked.len() > 1 {
+                    picked.trim_end_matches('/').to_string()
+                } else {
+                    picked
+                };
             }
         }
         return String::new();
@@ -406,11 +516,30 @@ pub fn pick_path_native(kind: &str, start_dir: &str, title: &str) -> String {
 
     #[cfg(target_os = "linux")]
     {
-        let _ = start_dir;
+        let init_dir = if !start_dir.trim().is_empty() {
+            let p = Path::new(start_dir.trim());
+            if p.is_dir() {
+                Some(p.to_string_lossy().into_owned())
+            } else {
+                p.parent()
+                    .filter(|par| par.is_dir())
+                    .map(|par| par.to_string_lossy().into_owned())
+            }
+        } else {
+            None
+        };
         if command_exists("zenity") {
-            let mut args = vec!["--file-selection", "--title", title];
+            let mut args: Vec<String> = vec![
+                "--file-selection".into(),
+                "--title".into(),
+                title.to_string(),
+            ];
             if is_folder {
-                args.push("--directory");
+                args.push("--directory".into());
+            }
+            if let Some(ref d) = init_dir {
+                let with_sep = if d.ends_with('/') { d.clone() } else { format!("{d}/") };
+                args.push(format!("--filename={with_sep}"));
             }
             if let Ok(out) = Command::new("zenity").args(&args).output() {
                 if out.status.success() {
@@ -419,7 +548,26 @@ pub fn pick_path_native(kind: &str, start_dir: &str, title: &str) -> String {
             }
         } else if command_exists("kdialog") {
             let mode = if is_folder { "--getexistingdirectory" } else { "--getopenfilename" };
-            if let Ok(out) = Command::new("kdialog").args([mode, ".", "--title", title]).output() {
+            let start_arg = init_dir.as_deref().unwrap_or(".");
+            if let Ok(out) = Command::new("kdialog").args([mode, start_arg, "--title", title]).output() {
+                if out.status.success() {
+                    return String::from_utf8_lossy(&out.stdout).trim().to_string();
+                }
+            }
+        } else if command_exists("yad") {
+            let mut args: Vec<String> = vec![
+                "--file".into(),
+                "--title".into(),
+                title.to_string(),
+            ];
+            if is_folder {
+                args.push("--directory".into());
+            }
+            if let Some(ref d) = init_dir {
+                let with_sep = if d.ends_with('/') { d.clone() } else { format!("{d}/") };
+                args.push(format!("--filename={with_sep}"));
+            }
+            if let Ok(out) = Command::new("yad").args(&args).output() {
                 if out.status.success() {
                     return String::from_utf8_lossy(&out.stdout).trim().to_string();
                 }
@@ -447,6 +595,27 @@ pub fn detect_system_language() -> &'static str {
         let lang_id = unsafe { win32::GetUserDefaultUILanguage() };
         if (lang_id & 0x03ff) == 0x0c {
             return "fr";
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("defaults")
+            .args(["read", "-g", "AppleLanguages"])
+            .output()
+        {
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                for line in txt.lines() {
+                    let clean = line.trim().trim_matches(|c| matches!(c, '"' | ',' | '(' | ')'));
+                    let low = clean.to_ascii_lowercase();
+                    if low.starts_with("fr") {
+                        return "fr";
+                    }
+                    if low.starts_with("en") {
+                        return "en";
+                    }
+                }
+            }
         }
     }
     "en"
@@ -618,12 +787,62 @@ pub fn listening_pid(port: u16) -> Option<u32> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let out = Command::new("lsof")
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(out) = Command::new("ss")
+                .args(["-H", "-tlnp", &format!("sport = :{port}")])
+                .output()
+            {
+                if out.status.success() {
+                    if let Some(pid) = parse_ss_listener_pid(&String::from_utf8_lossy(&out.stdout)) {
+                        return Some(pid);
+                    }
+                }
+            }
+        }
+        if let Ok(out) = Command::new("lsof")
             .args(["-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
             .output()
-            .ok()?;
-        String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.trim().parse().ok())
+        {
+            if let Some(pid) = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .find_map(|l| l.trim().parse().ok())
+            {
+                return Some(pid);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(out) = Command::new("fuser").arg(format!("{port}/tcp")).output() {
+                if let Some(pid) = String::from_utf8_lossy(&out.stdout)
+                    .split_whitespace()
+                    .find_map(|tok| tok.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok())
+                {
+                    return Some(pid);
+                }
+            }
+        }
+        None
     }
+}
+
+/// Extracts the first `pid=<N>` token from Linux `ss -H -tlnp` output.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_ss_listener_pid(stdout: &str) -> Option<u32> {
+    for line in stdout.lines() {
+        let mut rest = line;
+        while let Some(idx) = rest.find("pid=") {
+            let after = &rest[idx + 4..];
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(pid) = digits.parse::<u32>() {
+                if pid > 0 {
+                    return Some(pid);
+                }
+            }
+            rest = after;
+        }
+    }
+    None
 }
 
 /// Shows a native Yes/No confirmation dialog (No is the default button).
@@ -641,7 +860,57 @@ pub fn confirm_yes_no(title: &str, message: &str) -> bool {
         let res = unsafe { win32::MessageBoxW(0, msg_w.as_ptr(), title_w.as_ptr(), FLAGS) };
         res == IDYES
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "display dialog \"{}\" with title \"{}\" buttons {{\"No\", \"Yes\"}} default button \"No\" with icon caution",
+            esc(message),
+            esc(title)
+        );
+        match Command::new("osascript").args(["-e", &script]).output() {
+            Ok(out) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout).contains("button returned:Yes")
+            }
+            Ok(_) => false,
+            Err(_) => true,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !has_gui_display() {
+            return true;
+        }
+        if command_exists("zenity") {
+            return Command::new("zenity")
+                .args([
+                    "--question",
+                    "--title",
+                    title,
+                    "--text",
+                    message,
+                    "--default-cancel",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
+        if command_exists("kdialog") {
+            return Command::new("kdialog")
+                .args(["--warningyesno", message, "--title", title])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
+        true
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (title, message);
         true
@@ -665,15 +934,65 @@ pub fn kill_process_tree(pid: u32) {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        // Collect all descendant PIDs via sysinfo before killing the root so children
+        // outside the root's process group cannot survive orphaned.
+        let mut sys = System::new();
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+        let mut descendants: Vec<u32> = Vec::new();
+        let mut queue = vec![Pid::from_u32(pid)];
+        while let Some(parent) = queue.pop() {
+            for (child_pid, proc_info) in sys.processes() {
+                if proc_info.parent() == Some(parent) {
+                    let raw = child_pid.as_u32();
+                    if raw != pid && !descendants.contains(&raw) {
+                        descendants.push(raw);
+                        queue.push(*child_pid);
+                    }
+                }
+            }
+        }
+        // Try process group first, then individual descendants (leaves first) and root.
         let _ = Command::new("kill")
             .args(["-TERM", &format!("-{pid}")])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        for &child in descendants.iter().rev() {
+            let _ = Command::new("kill")
+                .args(["-TERM", &child.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(Duration::from_millis(80));
+        for &child in descendants.iter().rev() {
+            let _ = Command::new("kill")
+                .args(["-KILL", &child.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let _ = Command::new("kill")
             .args(["-KILL", &pid.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ss_listener_pid_extracts_pid() {
+        let line = r#"LISTEN 0 128 127.0.0.1:9494 0.0.0.0:* users:(("easy-mcp",pid=42198,fd=12))"#;
+        assert_eq!(parse_ss_listener_pid(line), Some(42198));
+        assert_eq!(parse_ss_listener_pid("LISTEN 0 128 127.0.0.1:9494 0.0.0.0:*"), None);
     }
 }

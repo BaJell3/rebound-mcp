@@ -136,7 +136,9 @@ pub fn resolve_read(
 pub fn jail_in(project_root: &Path, root_dir: &Path, rel_input: &str, shown: &str) -> Result<PathBuf> {
     let abs = normalize_lexical(&root_dir.join(rel_input));
 
-    // Windows ADS (file::$DATA) — block cross-platform for NTFS safety, plus 8.3 short names (DIR~1) on Windows
+    // Windows ADS (file::$DATA) — block cross-platform for NTFS safety, plus 8.3 short names (DIR~1) on Windows.
+    // Check 8.3 short names on user input / relative path inside the project (never on ancestor
+    // directories like %TEMP% containing RUNNER~1 on Windows CI runners).
     {
         // Without the `\\?\` prefix canonicalize adds, or its `C:` would count as a stream colon (same check as server.js).
         let s = crate::config::display_path(&abs);
@@ -150,8 +152,8 @@ pub fn jail_in(project_root: &Path, root_dir: &Path, rel_input: &str, shown: &st
                 bail!("Path not allowed (stream or short name): {shown}");
             }
             static SHORT_RE: OnceLock<Regex> = OnceLock::new();
-            let re = SHORT_RE.get_or_init(|| Regex::new(r"[\\/][^\\/]*~\d").unwrap());
-            if re.is_match(&s) {
+            let re = SHORT_RE.get_or_init(|| Regex::new(r"(?:^|[\\/])[^\\/]*~\d").unwrap());
+            if re.is_match(rel_input) {
                 bail!("Path not allowed (stream or short name): {shown}");
             }
         }
@@ -170,9 +172,23 @@ pub fn jail_in(project_root: &Path, root_dir: &Path, rel_input: &str, shown: &st
         normalize_lexical(&joined)
     };
 
-    let Ok(rel) = abs_for_rel.strip_prefix(&canon_root) else {
+    let rel = if let Ok(r) = abs_for_rel.strip_prefix(&canon_root) {
+        r.to_path_buf()
+    } else if let Ok(r) = abs.strip_prefix(root_dir) {
+        r.to_path_buf()
+    } else {
         bail!("Path escapes project folder: {shown}");
     };
+
+    #[cfg(target_os = "windows")]
+    {
+        static SHORT_RE_REL: OnceLock<Regex> = OnceLock::new();
+        let re = SHORT_RE_REL.get_or_init(|| Regex::new(r"(?:^|[\\/])[^\\/]*~\d").unwrap());
+        let rel_str = rel.to_string_lossy();
+        if re.is_match(&rel_str) {
+            bail!("Path not allowed (stream or short name): {shown}");
+        }
+    }
 
     if is_lecture {
         for comp in rel.components() {
@@ -599,5 +615,19 @@ mod rules_tests {
         assert!(assert_read_allowed(&r, ".env", Path::new("D:/p/.env"), ".env").is_err());
         r.allow_secret_files = true;
         assert!(assert_read_allowed(&r, ".env", Path::new("D:/p/.env"), ".env").is_ok());
+    }
+
+    #[test]
+    fn jail_in_allows_short_name_ancestor_but_blocks_short_name_inside_project() {
+        let root = std::env::temp_dir().join(format!("easy-mcp-RUNNER~1-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        let ok_res = jail_in(&root, &root, "a.txt", "a.txt");
+        assert!(ok_res.is_ok(), "unexpected error: {:?}", ok_res.err());
+        #[cfg(target_os = "windows")]
+        {
+            assert!(jail_in(&root, &root, "GIT~1/config", "GIT~1/config").is_err());
+            assert!(jail_in(&root, &root, "sub/DIR~1/x.txt", "sub/DIR~1/x.txt").is_err());
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

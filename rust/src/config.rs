@@ -12,8 +12,8 @@ use serde_json::{Map, Value};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Returns `~/.easy-mcp` on all platforms. Windows: USERPROFILE first, like Node's os.homedir()
-/// (dirs::home_dir ignores it, which made isolated test homes write into the real profile).
+/// Returns `~/.easy-mcp` on all platforms. Checks `USERPROFILE` first on Windows and `HOME`
+/// first on Unix (matching Node's `os.homedir()`) so isolated test homes never touch the real profile.
 pub fn user_home() -> PathBuf {
     #[cfg(target_os = "windows")]
     let home = std::env::var_os("USERPROFILE")
@@ -21,7 +21,10 @@ pub fn user_home() -> PathBuf {
         .map(PathBuf::from)
         .or_else(dirs::home_dir);
     #[cfg(not(target_os = "windows"))]
-    let home = dirs::home_dir();
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir);
     home.unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -49,6 +52,18 @@ pub fn config_file() -> PathBuf {
     easy_mcp_home().join("config.json")
 }
 
+/// Returns the sandbox configuration file path:
+/// - `<repo>/bac-a-sable/config.json` when running from a source checkout that has `bac-a-sable/`
+/// - `~/.easy-mcp/sandbox.json` otherwise (standalone prebuilt binary on Linux/macOS/Windows)
+pub fn sandbox_config_file() -> PathBuf {
+    let repo_dir = find_repo_root().join("bac-a-sable");
+    let repo_cfg = repo_dir.join("config.json");
+    if repo_cfg.is_file() || repo_dir.is_dir() {
+        return repo_cfg;
+    }
+    easy_mcp_home().join("sandbox.json")
+}
+
 pub fn token_file() -> PathBuf {
     easy_mcp_home().join("token")
 }
@@ -59,6 +74,10 @@ pub fn recent_projects_file() -> PathBuf {
 
 pub fn permanent_instances_file() -> PathBuf {
     easy_mcp_home().join("permanent-instances.json")
+}
+
+pub fn captures_dir() -> PathBuf {
+    easy_mcp_home().join("captures")
 }
 
 pub fn activity_file(port: u16) -> PathBuf {
@@ -873,6 +892,10 @@ pub struct RulesConfig {
     pub auto_discover_mcp: bool,
     #[serde(default)]
     pub mcp_config_files: Vec<String>,
+    #[serde(default = "default_true")]
+    pub ocr_external_images: bool,
+    #[serde(default)]
+    pub pass_external_images: bool,
     #[serde(default)]
     pub extra_instructions: String,
     #[serde(default)]
@@ -899,6 +922,8 @@ impl Default for RulesConfig {
             skill_dirs: Vec::new(),
             auto_discover_mcp: true,
             mcp_config_files: Vec::new(),
+            ocr_external_images: true,
+            pass_external_images: false,
             extra_instructions: String::new(),
             instructions_file: String::new(),
             pre_tool_hook: String::new(),
@@ -1316,7 +1341,7 @@ pub fn display_path(p: &Path) -> String {
 
 pub fn expand_env_vars(input: &str) -> String {
     let mut out = input.to_string();
-    // Expand Windows-style %VAR%
+    // 1. Expand Windows-style %VAR%
     let mut cursor = 0;
     while let Some(rel_start) = out[cursor..].find('%') {
         let start = cursor + rel_start;
@@ -1335,11 +1360,53 @@ pub fn expand_env_vars(input: &str) -> String {
         }
         break;
     }
-    // Expand leading ~
-    if let Some(rest) = out.strip_prefix("~/").or_else(|| out.strip_prefix("~\\")) {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest).to_string_lossy().into_owned();
+    // 2. Expand POSIX-style ${VAR} and $VAR
+    let mut posix = String::with_capacity(out.len());
+    let bytes = out.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'{' {
+                if let Some(rel_close) = out[i + 2..].find('}') {
+                    let var_name = &out[i + 2..i + 2 + rel_close];
+                    if !var_name.is_empty()
+                        && var_name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        if let Ok(val) = std::env::var(var_name) {
+                            posix.push_str(&val);
+                            i = i + 2 + rel_close + 1;
+                            continue;
+                        }
+                    }
+                }
+            } else if bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_' {
+                let mut end = i + 2;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                let var_name = &out[i + 1..end];
+                if let Ok(val) = std::env::var(var_name) {
+                    posix.push_str(&val);
+                    i = end;
+                    continue;
+                }
+            }
         }
+        let ch = out[i..].chars().next().unwrap();
+        posix.push(ch);
+        i += ch.len_utf8();
+    }
+    out = posix;
+    // 3. Expand leading ~, ~/ or ~\ using user_home() (respects HOME/USERPROFILE overrides)
+    if out == "~" {
+        return user_home().to_string_lossy().into_owned();
+    }
+    if let Some(rest) = out.strip_prefix("~/").or_else(|| out.strip_prefix("~\\")) {
+        return user_home().join(rest).to_string_lossy().into_owned();
     }
     out
 }
@@ -1465,5 +1532,21 @@ mod tests {
         assert!(remove_nested_value(&mut obj, "sandbox.worktreeParSeance"));
         assert!(!obj.contains_key("sandbox"));
         assert_eq!(count_project_overrides(&obj), 1);
+    }
+
+    #[test]
+    fn expand_env_vars_supports_posix_windows_and_tilde() {
+        let home_str = user_home().to_string_lossy().into_owned();
+        assert_eq!(expand_env_vars("~"), home_str);
+        assert_eq!(
+            expand_env_vars("~/projects/demo"),
+            user_home().join("projects/demo").to_string_lossy()
+        );
+        // PATH is always set on Windows, Linux, and macOS
+        let path_val = std::env::var("PATH").unwrap_or_default();
+        assert_eq!(expand_env_vars("${PATH}/x"), format!("{path_val}/x"));
+        assert_eq!(expand_env_vars("$PATH/y"), format!("{path_val}/y"));
+        assert_eq!(expand_env_vars("%PATH%/z"), format!("{path_val}/z"));
+        assert_eq!(expand_env_vars("$UNSET_REBOUND_VAR_999/a"), "$UNSET_REBOUND_VAR_999/a");
     }
 }

@@ -56,7 +56,7 @@ fn save_window_geometry(width: u32, height: u32, x: i32, y: i32) {
     let _ = save_config_patch(patch);
 }
 
-fn create_webview(window: &Window, web_context: &mut WebContext, url: &str, port: u16) -> Result<WebView> {
+fn create_webview<'a>(window: &'a Window, web_context: &'a mut WebContext, url: &str, port: u16) -> Result<WebView> {
     let builder = WebViewBuilder::new_with_web_context(web_context)
         .with_url(url)
         .with_clipboard(true)
@@ -81,9 +81,23 @@ fn create_webview(window: &Window, web_context: &mut WebContext, url: &str, port
         "--in-process-gpu --renderer-process-limit=1 --disable-webgl --disable-gpu-shader-disk-cache --disk-cache-size=2097152 --media-cache-size=2097152 --disable-extensions --disable-sync --disable-background-networking --disable-component-update --disable-default-apps --disable-speech-api --disable-breakpad --disable-crash-reporter --disable-metrics --disable-metrics-reporting --no-pings --disable-domain-reliability --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,BackForwardCache,SpareRendererForSitePerProcess --js-flags=--max-old-space-size=256",
     );
 
+    // On Linux, `build_gtk` works on both Wayland and X11 (`build(window)` only supports X11).
+    #[cfg(target_os = "linux")]
+    let wv = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        if let Some(vbox) = window.default_vbox() {
+            builder.build_gtk(vbox)
+        } else {
+            builder.build_gtk(window.gtk_window())
+        }
+        .map_err(|e| anyhow::anyhow!("WebKitGTK init error: {e}"))?
+    };
+
+    #[cfg(not(target_os = "linux"))]
     let wv = builder
         .build(window)
-        .map_err(|e| anyhow::anyhow!("WebView2 init error: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("WebView init error: {e}"))?;
 
     #[cfg(target_os = "windows")]
     {
@@ -99,6 +113,44 @@ fn create_webview(window: &Window, web_context: &mut WebContext, url: &str, port
     }
 
     Ok(wv)
+}
+
+#[cfg(target_os = "macos")]
+fn init_macos_app_menu(is_fr: bool) -> Menu {
+    use tray_icon::menu::{PredefinedMenuItem, Submenu};
+    let app_menu = Menu::new();
+    let app_sub = Submenu::with_items(
+        "rebound-mcp",
+        true,
+        &[
+            &PredefinedMenuItem::hide(Some(if is_fr { "Masquer rebound-mcp" } else { "Hide rebound-mcp" })),
+            &PredefinedMenuItem::hide_others(None),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::close_window(Some(if is_fr { "Fermer la fenetre" } else { "Close Window" })),
+            &PredefinedMenuItem::quit(Some(if is_fr { "Quitter rebound-mcp" } else { "Quit rebound-mcp" })),
+        ],
+    );
+    let edit_sub = Submenu::with_items(
+        if is_fr { "Edition" } else { "Edit" },
+        true,
+        &[
+            &PredefinedMenuItem::undo(None),
+            &PredefinedMenuItem::redo(None),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::cut(None),
+            &PredefinedMenuItem::copy(None),
+            &PredefinedMenuItem::paste(None),
+            &PredefinedMenuItem::select_all(None),
+        ],
+    );
+    if let Ok(sub) = app_sub {
+        let _ = app_menu.append(&sub);
+    }
+    if let Ok(sub) = edit_sub {
+        let _ = app_menu.append(&sub);
+    }
+    app_menu.init_for_nsapp();
+    app_menu
 }
 
 fn detect_ui_lang() -> String {
@@ -168,15 +220,18 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
         .build(&event_loop)
         .map_err(|e| anyhow::anyhow!("Native window error: {e}"))?;
 
-    // Keep WebView2 user data under local_state_dir()/webview2
-    let wv_dir = local_state_dir().join("webview2");
+    // Keep WebView user data under local_state_dir() ("webview2" on Windows for existing state, "webview" elsewhere)
+    let wv_dir = local_state_dir().join(if cfg!(target_os = "windows") { "webview2" } else { "webview" });
     let _ = fs::create_dir_all(&wv_dir);
     let mut web_context = WebContext::new(Some(wv_dir));
 
     let mut webview: Option<WebView> = Some(create_webview(&window, &mut web_context, &url, port)?);
 
-    // Windows System Tray (close hides to tray and unloads WebView2 -> 0 MB browser RAM in background)
+    // System Tray (close hides to tray and unloads WebView -> 0 MB browser RAM in background)
     let is_fr = detect_ui_lang() == "fr";
+    #[cfg(target_os = "macos")]
+    let _macos_menu = init_macos_app_menu(is_fr);
+
     let menu = Menu::new();
     let item_show = MenuItem::new(if is_fr { "Ouvrir rebound-mcp" } else { "Open rebound-mcp" }, true, None);
     let item_browser = MenuItem::new(if is_fr { "Ouvrir dans le navigateur" } else { "Open in browser" }, true, None);
@@ -234,6 +289,19 @@ pub fn run_native_window(rt: tokio::runtime::Handle, port: u16, token: String) -
         *control_flow = ControlFlow::Wait;
 
         match event {
+            Event::Reopen {
+                has_visible_windows: false,
+                ..
+            } => {
+                if webview.is_none() {
+                    if let Ok(wv) = create_webview(&window, &mut web_context, &native_url, port) {
+                        webview = Some(wv);
+                    }
+                }
+                window.set_visible(true);
+                window.set_minimized(false);
+                window.set_focus();
+            }
             Event::UserEvent(UserEvent::ShowWindow) => {
                 if webview.is_none() {
                     if let Ok(wv) = create_webview(&window, &mut web_context, &native_url, port) {

@@ -1,6 +1,6 @@
 # LLM Guide — Installing, Configuring, and Operating `rebound-mcp`
 
-This guide is written for AI agents (Claude Code, Codex, Gemini CLI, Cursor, or any connected web AI) when a user—referred to below as **the owner**—delegates installing, configuring, troubleshooting, or working through **`rebound-mcp`** (v3.10.0, hardened MIT fork of `mrkaylabs/easy-mcp`). See [llms.txt](llms.txt) for a compact index.
+This guide is written for AI agents (Claude Code, Codex, Gemini CLI, Cursor, or any connected web AI) when a user—referred to below as **the owner**—delegates installing, configuring, troubleshooting, or working through **`rebound-mcp`** (v3.11.0, hardened MIT fork of `mrkaylabs/easy-mcp`). See [llms.txt](llms.txt) for a compact index.
 
 Follow setup steps in order. Verify every **Done when** check by reading real command output, never by assumption.
 
@@ -22,7 +22,7 @@ Follow setup steps in order. Verify every **Done when** check by reading real co
 | :--- | :--- | :--- | :--- |
 | Connect a web AI quickly with no tunnel account | **Rust binary + Cloudflare Quick Tunnel** | None (Windows/macOS/Linux) | `easy-mcp` (UI) or `easy-mcp serve <folder> --cloudflare` |
 | Permanent URL + multiple concurrent project folders | **Rust binary + Tailscale Funnel** | Free Tailscale account (Funnel enabled) | `easy-mcp` (UI) or `easy-mcp serve <folder> --funnel --path-slug <slug>` |
-| Let a web AI freely run Linux shell commands safely | **Docker Sandbox (Windows)** | Win 10 22H2 / Win 11 x64, 12–16 GB RAM, virtualization, Docker Desktop, Tailscale, `pwsh` | `INSTALLER.cmd`, then `easy-mcp sandbox start` |
+| Let a web AI freely run Linux shell commands safely | **Native `bwrap` (Linux) / Docker Sandbox (Linux, macOS, Windows) / WSL2+bwrap (Windows)** | Linux: `bubblewrap` or Docker; macOS: Docker Desktop/OrbStack/Colima; Windows: Docker Desktop or WSL2+`bwrap` | `rebound-mcp serve <folder> --sandbox-bwrap` (Linux) or `rebound-mcp sandbox start` |
 | Connect a local MCP client (Cursor, VS Code, tests) | **Local server without tunnel** | Rust binary or Node.js 18+ | `easy-mcp serve <folder> --no-tunnel` |
 | No prebuilt binary or Rust toolchain | **Node.js launcher** | Node.js 18+ | `node easy-mcp.js <folder>` |
 
@@ -43,13 +43,16 @@ Follow setup steps in order. Verify every **Done when** check by reading real co
 
 Pick one:
 
-1. **Prebuilt Windows binary (recommended on Windows):** download `rebound-mcp-windows-x64.exe` and `SHA256SUMS.txt` from the GitHub Releases of `aznan-triks/rebound-mcp` and verify the SHA-256 hash before running.
-2. **Build native Rust binary from source (Windows / macOS / Linux):**
+1. **Prebuilt binary (recommended on Linux, macOS, and Windows):**
+   - **Linux / macOS:** run `curl -fsSL https://raw.githubusercontent.com/aznan-triks/rebound-mcp/main/install.sh | sh` (downloads the matching archive for `linux-x64`, `linux-arm64`, `macos-arm64`, or `macos-x64` and verifies `SHA256SUMS.txt`).
+   - **Windows:** download `rebound-mcp-windows-x64.exe` and `SHA256SUMS.txt` from the GitHub Releases of `aznan-triks/rebound-mcp` and verify the SHA-256 hash before running.
+2. **Build native Rust binary from source (Linux / macOS / Windows):**
+   - On Debian/Ubuntu Linux, first install GUI/tray headers: `sudo apt-get install -y pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev bubblewrap`.
    ```bash
    cd rust
    cargo build --release
    ```
-   The single binary bundles the MCP server, native Studio UI (WebView2 on Windows), local HTML preview server, idle supervisor, and Docker sandbox controller.
+   The single binary bundles the MCP server, native Studio UI (WebKitGTK on Linux Wayland/X11 with headless fallback when no display is set, WKWebView on macOS, WebView2 on Windows), local HTML preview server, idle supervisor, and Docker / bubblewrap sandbox controller.
 3. **Node.js fallback:** requires Node.js 18+ (`node --version`).
 
 **Done when:** `easy-mcp --version` (or `node --version`) responds cleanly.
@@ -232,7 +235,7 @@ When a user delegates work inside a project exposed through `rebound-mcp`, follo
 - **Always pass `idempotency_key`** (unique per logical operation, e.g., `"refactor-auth-1"`) on `write_file`, `write_files`, `edit_file`, `apply_patch`, `move_path`, `delete_path`, `git_commit`, `run_task`, and `ext_call`. Replaying with the same key and arguments returns the cached result without duplicating side effects.
 - **After a client-side timeout:** inspect actual server state with `get_recent_calls`, `list_changes`, `git_status`, or `list_jobs` before retrying.
 
-### 4. Agent Harness Tools (v3.10.0)
+### 4. Agent Harness Tools (v3.11.0)
 - **Persistent plans:** track multi-step work across reconnects with `plan_manage` (`get`, `set`, `update`, `clear`).
 - **Shell-free host tasks:** call `list_tasks` and `run_task` with typed `params` instead of asking to enable the host shell.
 - **Interactive background jobs (shell/sandbox active):** use `start_job`, `interact_job` (`input` / `close_stdin: true`), and `stop_job`.
@@ -259,5 +262,7 @@ When a user delegates work inside a project exposed through `rebound-mcp`, follo
 | `Resolve-DnsName pkgs.tailscale.com` returns `0.0.0.0` | Network DNS filter (Pi-hole, AdGuard, parental control) | Ask the owner to allow `tailscale.com` in their DNS filter. |
 | `edit_file` fails (`old_text not found`) | Line drift or whitespace mismatch | Read the numbered snippet returned by `closest_line_hint` or switch to `apply_patch`. |
 | Tool denied (`readOnlyFiles`, `blockedPaths`, shell off) | Active security rule | Respect the guard, or use `run_task` / `request_access` if the action is legitimately needed. |
+| Computer Use / Browser MCP screenshots not visible to web AI | Web AI strips MCP `image` content blocks | Keep `rules.ocrExternalImages: true` (default) to get saved capture paths + clickable `[x,y]` local OCR lines in the text block; prefer accessibility-tree / DOM snapshots (`cua-driver`, `playwright`, `chrome-devtools`). |
+| GUI/browser window opens invisibly | Server running in Windows Session 0 or headless Linux | Check the interactive desktop badge in **Settings -> External MCP servers** and launch `rebound-mcp` inside the active desktop user session. |
 | Suspected MCP token leak | Link pasted outside connector or exposed in logs | Stop server, rotate key (`easy-mcp sandbox rotate-key`, `--rotate-token`, or **Rotate key** in UI), restart, and replace the URL in the connector. |
 | Windows sandbox installer failure | Missing prerequisite or Docker Desktop not running | Run `INSTALLER.cmd -Verifier` and inspect `%LOCALAPPDATA%\BacASable\installation.log`. |

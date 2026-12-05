@@ -74,11 +74,14 @@ enum Commands {
         /// Isolate each MCP session in its own Git worktree under .rebound-worktrees/
         #[arg(long)]
         worktree_isolation: bool,
-        /// Run shell commands inside a lightweight WSL2 + bubblewrap sandbox distro (no Docker Desktop)
+        /// Run shell commands inside a native Linux bubblewrap sandbox (no Docker or WSL)
+        #[arg(long)]
+        sandbox_bwrap: bool,
+        /// Run shell commands inside a lightweight WSL2 + bubblewrap sandbox distro (Windows, no Docker Desktop)
         #[arg(long)]
         sandbox_wsl: Option<String>,
-        /// Network mode for --sandbox-wsl (none = --unshare-net [default], shared = WSL network)
-        #[arg(long)]
+        /// Network mode for --sandbox-bwrap / --sandbox-wsl (none = --unshare-net [default], shared = host/WSL network)
+        #[arg(long, alias = "sandbox-net")]
         sandbox_wsl_net: Option<String>,
         /// Tool annotation trust mode (standard | undoable | full)
         #[arg(long)]
@@ -116,6 +119,8 @@ enum SandboxAction {
     },
     /// Rotate the persistent MCP token
     RotateKey,
+    /// Check native Linux bubblewrap prerequisites (bwrap installed + unprivileged user namespaces)
+    CheckBwrap,
     /// Check WSL2 + bubblewrap prerequisites (distro, WSL 2, interop disabled, bwrap)
     CheckWsl {
         #[arg(long)]
@@ -144,12 +149,17 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
-    // Native WebView2 window runs on the main OS thread (tao requirement), backed by Tokio in background.
-    let run_native = match &cli.command {
+    // Native WebView window runs on the main OS thread (tao requirement), backed by Tokio in background.
+    // On headless Linux (no DISPLAY / WAYLAND_DISPLAY), fall back cleanly to headless HTTP UI mode.
+    let wants_native = match &cli.command {
         None => true,
         Some(Commands::Ui { no_browser, web }) => !*no_browser && !*web,
         _ => false,
     };
+    let run_native = wants_native && platform::has_gui_display();
+    if wants_native && !run_native {
+        eprintln!("rebound-mcp: no graphical display detected (DISPLAY/WAYLAND_DISPLAY unset); starting headless Studio UI server.");
+    }
     if run_native {
         platform::hide_own_console();
         let (port, token) = rt.block_on(ui::start_ui_backend_bg())?;
@@ -158,12 +168,13 @@ fn main() -> Result<()> {
 
     rt.block_on(async move {
         match cli.command {
-            None => unreachable!(),
+            None => ui::run_ui_server(true).await,
             Some(Commands::Ui { no_browser, web: _ }) => {
-                if !no_browser {
+                let headless = no_browser || !platform::has_gui_display();
+                if !headless {
                     platform::hide_own_console();
                 }
-                ui::run_ui_server(no_browser).await
+                ui::run_ui_server(headless).await
             }
             Some(Commands::Supervisor) => {
                 tokio::spawn(async {
@@ -188,6 +199,14 @@ fn main() -> Result<()> {
                 SandboxAction::RotateKey => {
                     let tok = load_or_create_token(None, true);
                     println!("New MCP token generated ({} chars).", tok.len());
+                    Ok(())
+                }
+                SandboxAction::CheckBwrap => {
+                    let report = sandbox::check_linux_bwrap_sandbox().await?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    if !report.ready {
+                        std::process::exit(1);
+                    }
                     Ok(())
                 }
                 SandboxAction::CheckWsl { distro } => {
@@ -225,6 +244,7 @@ fn main() -> Result<()> {
                 dangerously_skip_jail,
                 allow_private_net,
                 worktree_isolation,
+                sandbox_bwrap,
                 sandbox_wsl,
                 sandbox_wsl_net,
                 trust_mode,
@@ -250,6 +270,7 @@ fn main() -> Result<()> {
                     skip_jail: dangerously_skip_jail,
                     allow_private_network: allow_private_net,
                     worktree_isolation,
+                    sandbox_bwrap,
                     sandbox_wsl,
                     sandbox_wsl_net,
                     trust_mode,

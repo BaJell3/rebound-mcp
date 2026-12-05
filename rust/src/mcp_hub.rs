@@ -17,9 +17,10 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
 use crate::config::{
-    current_mcp_servers_for_project, display_path, expand_env_vars, normalize_project_key,
-    user_home, ExternalMcpServerConfig, APP_VERSION,
+    captures_dir, current_mcp_servers_for_project, display_path, expand_env_vars,
+    normalize_project_key, user_home, ExternalMcpServerConfig, APP_VERSION,
 };
+use crate::platform::resolve_command;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -416,6 +417,400 @@ pub fn effective_tool_policy(
     "ask"
 }
 
+#[derive(Debug, Clone)]
+pub struct ExternalCallOutput {
+    pub text: String,
+    pub images: Vec<(String, String)>,
+}
+
+const MAX_SAVED_CAPTURES: usize = 40;
+const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_OCR_CHARS: usize = 8000;
+#[cfg(any(not(target_os = "windows"), test))]
+const MAX_OCR_LINES: usize = 120;
+
+/// Minimal RFC 4648 base64 decoder (ignores ASCII whitespace; supports standard and URL-safe alphabets).
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for &b in input.as_bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Extracts `(width, height)` from PNG, JPEG, GIF, or WebP headers without external decoders.
+pub fn image_dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + IHDR chunk (width at 16..20, height at 20..24)
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // GIF: GIF87a / GIF89a (little-endian u16 at 6..10)
+    if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // JPEG: scan SOF0..SOF3 markers
+    if bytes.len() >= 4 && bytes[0] == 0xff && bytes[1] == 0xd8 {
+        let mut i = 2usize;
+        while i + 9 < bytes.len() {
+            if bytes[i] != 0xff {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xff {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if matches!(marker, 0xd8 | 0xd9 | 0x01 | 0xd0..=0xd7) {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf)
+                && seg_len >= 7
+            {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            i += seg_len;
+        }
+    }
+    // WebP (VP8X / VP8 / VP8L)
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        if &bytes[12..16] == b"VP8X" {
+            let w = 1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+            let h = 1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+            return Some((w, h));
+        }
+    }
+    None
+}
+
+fn mime_to_ext(mime: &str) -> &'static str {
+    let low = mime.to_ascii_lowercase();
+    if low.contains("jpeg") || low.contains("jpg") {
+        "jpg"
+    } else if low.contains("webp") {
+        "webp"
+    } else if low.contains("gif") {
+        "gif"
+    } else {
+        "png"
+    }
+}
+
+fn sanitize_slug(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(32)
+        .collect();
+    if out.is_empty() {
+        out.push_str("ext");
+    }
+    out
+}
+
+fn save_external_capture(
+    dir: &Path,
+    server_name: &str,
+    tool_name: &str,
+    mime: &str,
+    bytes: &[u8],
+    index: usize,
+) -> Option<PathBuf> {
+    if bytes.is_empty() || bytes.len() > MAX_CAPTURE_BYTES {
+        return None;
+    }
+    fs::create_dir_all(dir).ok()?;
+    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f");
+    let srv = sanitize_slug(server_name);
+    let tl = sanitize_slug(tool_name);
+    let ext = mime_to_ext(mime);
+    let path = dir.join(format!("{ts}-{srv}-{tl}-{index}.{ext}"));
+    fs::write(&path, bytes).ok()?;
+
+    // Keep capture folder bounded (newest MAX_SAVED_CAPTURES files kept)
+    if let Ok(rd) = fs::read_dir(dir) {
+        let mut entries: Vec<(std::time::SystemTime, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.is_file() {
+                    return None;
+                }
+                let mt = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                Some((mt, p))
+            })
+            .collect();
+        if entries.len() > MAX_SAVED_CAPTURES {
+            entries.sort_by_key(|(mt, _)| *mt);
+            let remove_count = entries.len() - MAX_SAVED_CAPTURES;
+            for (_, old_p) in entries.into_iter().take(remove_count) {
+                let _ = fs::remove_file(old_p);
+            }
+        }
+    }
+    Some(path)
+}
+
+/// Reports the name of the local OS OCR engine available on this machine (or empty string if none).
+pub fn local_ocr_engine_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        if resolve_command("powershell.exe", &[]).is_some() {
+            return "Windows WinRT OCR";
+        }
+        if resolve_command("tesseract", &[]).is_some() {
+            return "tesseract";
+        }
+        ""
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if resolve_command("tesseract", &[]).is_some() {
+            return "tesseract";
+        }
+        ""
+    }
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+fn parse_tesseract_tsv(tsv: &str) -> String {
+    let mut lines_map: Vec<((i32, i32, i32, i32), Vec<(i32, i32, String)>)> = Vec::new();
+    for raw_line in tsv.lines().skip(1) {
+        let cols: Vec<&str> = raw_line.split('\t').collect();
+        if cols.len() < 12 {
+            continue;
+        }
+        let text = cols[11].trim();
+        if text.is_empty() {
+            continue;
+        }
+        let page = cols[1].parse::<i32>().unwrap_or(0);
+        let block = cols[2].parse::<i32>().unwrap_or(0);
+        let par = cols[3].parse::<i32>().unwrap_or(0);
+        let line = cols[4].parse::<i32>().unwrap_or(0);
+        let left = cols[6].parse::<i32>().unwrap_or(0);
+        let top = cols[7].parse::<i32>().unwrap_or(0);
+        let width = cols[8].parse::<i32>().unwrap_or(0);
+        let height = cols[9].parse::<i32>().unwrap_or(0);
+        let cx = left + width / 2;
+        let cy = top + height / 2;
+        let key = (page, block, par, line);
+        if let Some((_, words)) = lines_map.iter_mut().find(|(k, _)| *k == key) {
+            words.push((cx, cy, text.to_string()));
+        } else {
+            lines_map.push((key, vec![(cx, cy, text.to_string())]));
+        }
+    }
+    let mut out_lines = Vec::new();
+    for (_, words) in lines_map.into_iter().take(MAX_OCR_LINES) {
+        if let Some((first_x, first_y, _)) = words.first() {
+            let text = words
+                .iter()
+                .map(|(_, _, w)| w.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            out_lines.push(format!("[{first_x},{first_y}] {text}"));
+        }
+    }
+    let mut joined = out_lines.join("\n");
+    if joined.len() > MAX_OCR_CHARS {
+        let cut = joined.floor_char_boundary(MAX_OCR_CHARS);
+        joined.truncate(cut);
+        joined.push_str("\n... [OCR truncated]");
+    }
+    joined
+}
+
+/// Runs fast local OS OCR on a saved capture, returning clickable `[x,y] line` annotations.
+async fn run_local_ocr(image_path: &Path, budget: Duration) -> Option<(&'static str, String)> {
+    let timeout = budget.min(Duration::from_millis(3500));
+    if timeout < Duration::from_millis(300) {
+        return None;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Runtime.WindowsRuntime; $asTask=([System.WindowsRuntimeSystemExtensions].GetMethods()|Where-Object{$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'})[0]; function Await($op,$t){$m=$asTask.MakeGenericMethod($t);$tk=$m.Invoke($null,@($op));$tk.Wait(-1)|Out-Null;$tk.Result}; [Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]|Out-Null; [Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]|Out-Null; [Windows.Media.Ocr.OcrEngine,Windows.Media.Ocr,ContentType=WindowsRuntime]|Out-Null; $f=Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:REBOUND_OCR_PATH)) ([Windows.Storage.StorageFile]); $s=Await ($f.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]); $d=Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($s)) ([Windows.Graphics.Imaging.BitmapDecoder]); $sb=Await ($d.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); $e=[Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); if($null -eq $e){exit 0}; $r=Await ($e.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult]); $n=0; foreach($l in $r.Lines){if($n -ge 120){break}; $w=$l.Words|Select-Object -First 1; if($w){$cx=[int]($w.BoundingRect.X+$w.BoundingRect.Width/2); $cy=[int]($w.BoundingRect.Y+$w.BoundingRect.Height/2); Write-Output ('['+$cx+','+$cy+'] '+$l.Text); $n++}}"#;
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("REBOUND_OCR_PATH", image_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        cmd.creation_flags(0x08000000);
+        if let Ok(Ok(out)) = tokio::time::timeout(timeout, cmd.output()).await {
+            if out.status.success() {
+                let mut txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !txt.is_empty() {
+                    if txt.len() > MAX_OCR_CHARS {
+                        let cut = txt.floor_char_boundary(MAX_OCR_CHARS);
+                        txt.truncate(cut);
+                        txt.push_str("\n... [OCR truncated]");
+                    }
+                    return Some(("Windows WinRT OCR", txt));
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let tess = resolve_command("tesseract", &[])?;
+        let mut cmd = Command::new(tess);
+        cmd.arg(image_path)
+            .args(["stdout", "--psm", "6", "tsv"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Ok(Ok(out)) = tokio::time::timeout(timeout, cmd.output()).await {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                let txt = parse_tesseract_tsv(&raw);
+                if !txt.is_empty() {
+                    return Some(("tesseract", txt));
+                }
+            }
+        }
+        None
+    }
+}
+
+pub async fn process_mcp_call_result(
+    result: &Value,
+    server_name: &str,
+    tool_name: &str,
+    capture_root: &Path,
+    ocr_images: bool,
+    pass_images: bool,
+    budget: Duration,
+) -> Result<ExternalCallOutput> {
+    let is_error = result.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut parts: Vec<String> = Vec::new();
+    let mut images: Vec<(String, String)> = Vec::new();
+    let mut img_idx = 0usize;
+    let started = std::time::Instant::now();
+
+    if let Some(arr) = result.get("content").and_then(|v| v.as_array()) {
+        for item in arr {
+            let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("text");
+            match kind {
+                "text" => {
+                    if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                        parts.push(t.to_string());
+                    }
+                }
+                "image" => {
+                    img_idx += 1;
+                    let mime = item.get("mimeType").and_then(|v| v.as_str()).unwrap_or("image/png");
+                    let data = item.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                    if pass_images && !data.is_empty() {
+                        images.push((mime.to_string(), data.to_string()));
+                    }
+                    if let Some(bytes) = decode_base64(data) {
+                        let dims = image_dimensions_from_bytes(&bytes)
+                            .map(|(w, h)| format!(" {w}x{h}"))
+                            .unwrap_or_default();
+                        if let Some(saved_path) =
+                            save_external_capture(capture_root, server_name, tool_name, mime, &bytes, img_idx)
+                        {
+                            let mut block = format!(
+                                "[image {mime}{dims}, {} bytes, saved: {}]",
+                                bytes.len(),
+                                display_path(&saved_path)
+                            );
+                            if ocr_images && img_idx <= 2 {
+                                let rem = budget.saturating_sub(started.elapsed());
+                                if let Some((engine, ocr_txt)) = run_local_ocr(&saved_path, rem).await {
+                                    block.push_str(&format!(
+                                        "\n[local OCR ({engine}) -- center pixel coordinates (x,y) in image space:]\n{ocr_txt}"
+                                    ));
+                                }
+                            }
+                            parts.push(block);
+                        } else {
+                            parts.push(format!("[image {mime}{dims}, {} bytes]", bytes.len()));
+                        }
+                    } else {
+                        parts.push(format!("[image {mime}, {} base64 chars]", data.len()));
+                    }
+                }
+                "resource" => {
+                    let uri = item
+                        .pointer("/resource/uri")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if let Some(t) = item.pointer("/resource/text").and_then(|v| v.as_str()) {
+                        parts.push(format!("[resource {uri}]\n{t}"));
+                    } else {
+                        parts.push(format!("[resource {uri}]"));
+                    }
+                }
+                _ => {
+                    parts.push(item.to_string());
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        if let Some(sc) = result.get("structuredContent") {
+            parts.push(serde_json::to_string_pretty(sc).unwrap_or_else(|_| sc.to_string()));
+        } else {
+            parts.push(serde_json::to_string_pretty(result).unwrap_or_default());
+        }
+    }
+    let joined = parts.join("\n\n");
+    if is_error {
+        bail!("{joined}");
+    }
+    Ok(ExternalCallOutput { text: joined, images })
+}
+
+#[allow(dead_code)]
 pub fn flatten_mcp_call_result(result: &Value) -> Result<String> {
     let is_error = result.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut parts: Vec<String> = Vec::new();
@@ -761,7 +1156,7 @@ impl ExternalMcpHub {
         Ok(out.trim_end().to_string())
     }
 
-    pub async fn call_tool_with_config(
+    pub async fn call_tool_with_options(
         &self,
         project_root: &Path,
         server_name: &str,
@@ -769,13 +1164,16 @@ impl ExternalMcpHub {
         tool_name: &str,
         arguments: Value,
         budget: Duration,
-    ) -> Result<String> {
+        ocr_images: bool,
+        pass_images: bool,
+    ) -> Result<ExternalCallOutput> {
         if !cfg.enabled {
             bail!("External MCP server '{server_name}' is disabled");
         }
         if !is_tool_allowed_by_config(cfg, tool_name) {
             bail!("External tool '{server_name}/{tool_name}' is blocked by server allow/deny rules");
         }
+        let started = std::time::Instant::now();
         let timeout = Duration::from_millis(cfg.timeout_ms.clamp(1000, 30_000)).min(budget);
         let result = self
             .call_upstream(
@@ -790,7 +1188,41 @@ impl ExternalMcpHub {
                 timeout,
             )
             .await?;
-        flatten_mcp_call_result(&result)
+        let rem = budget.saturating_sub(started.elapsed());
+        process_mcp_call_result(
+            &result,
+            server_name,
+            tool_name,
+            &captures_dir(),
+            ocr_images,
+            pass_images,
+            rem,
+        )
+        .await
+    }
+
+    #[allow(dead_code)]
+    pub async fn call_tool_with_config(
+        &self,
+        project_root: &Path,
+        server_name: &str,
+        cfg: &ExternalMcpServerConfig,
+        tool_name: &str,
+        arguments: Value,
+        budget: Duration,
+    ) -> Result<String> {
+        self.call_tool_with_options(
+            project_root,
+            server_name,
+            cfg,
+            tool_name,
+            arguments,
+            budget,
+            true,
+            false,
+        )
+        .await
+        .map(|o| o.text)
     }
 
     #[allow(dead_code)]
@@ -1173,6 +1605,152 @@ pub fn parse_codex_toml_servers(raw: &str) -> Vec<(String, ExternalMcpServerConf
     out
 }
 
+fn unquote_yaml(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
+        let inner = &t[1..t.len() - 1];
+        if t.starts_with('"') {
+            return inner.replace("\\\"", "\"").replace("\\\\", "\\");
+        }
+        return inner.replace("''", "'");
+    }
+    t.to_string()
+}
+
+/// Lightweight parser for YAML `mcp_servers:` / `mcpServers:` blocks (e.g. Hermes `config.yaml`).
+pub fn parse_yaml_mcp_servers(raw: &str) -> Vec<(String, ExternalMcpServerConfig)> {
+    let mut map: HashMap<String, ExternalMcpServerConfig> = HashMap::new();
+    let mut in_mcp_block = false;
+    let mut mcp_indent = 0usize;
+    let mut cur_server: Option<(String, usize)> = None;
+    let mut cur_field: Option<(String, usize)> = None; // "args" | "env" | "headers"
+
+    for raw_line in raw.lines() {
+        let clean = strip_toml_comment(raw_line);
+        if clean.is_empty() {
+            continue;
+        }
+        let indent = raw_line.chars().take_while(|c| *c == ' ').count();
+        let trimmed = clean.trim();
+
+        if !in_mcp_block {
+            if trimmed == "mcp_servers:" || trimmed == "mcpServers:" {
+                in_mcp_block = true;
+                mcp_indent = indent;
+                cur_server = None;
+                cur_field = None;
+            }
+            continue;
+        }
+
+        if indent <= mcp_indent {
+            in_mcp_block = false;
+            cur_server = None;
+            cur_field = None;
+            if trimmed == "mcp_servers:" || trimmed == "mcpServers:" {
+                in_mcp_block = true;
+                mcp_indent = indent;
+            }
+            continue;
+        }
+
+        if let Some((_, srv_indent)) = &cur_server {
+            if indent <= *srv_indent {
+                cur_server = None;
+                cur_field = None;
+            }
+        }
+        if let Some((_, f_indent)) = &cur_field {
+            if indent <= *f_indent && !trimmed.starts_with("- ") {
+                cur_field = None;
+            }
+        }
+
+        if cur_server.is_none() {
+            if let Some(name_part) = trimmed.strip_suffix(':') {
+                let sname = unquote_yaml(name_part);
+                if is_valid_server_name(&sname) {
+                    map.entry(sname.clone()).or_insert_with(|| ExternalMcpServerConfig {
+                        enabled: true,
+                        command: String::new(),
+                        args: Vec::new(),
+                        env: HashMap::new(),
+                        cwd: String::new(),
+                        url: String::new(),
+                        headers: HashMap::new(),
+                        policy: "ask".to_string(),
+                        allow_tools: Vec::new(),
+                        deny_tools: Vec::new(),
+                        auto_tools: Vec::new(),
+                        timeout_ms: 10_000,
+                    });
+                    cur_server = Some((sname, indent));
+                }
+            }
+            continue;
+        }
+
+        let sname = cur_server.as_ref().unwrap().0.clone();
+        let Some(cfg) = map.get_mut(&sname) else {
+            continue;
+        };
+
+        if let Some((ref fld, _)) = cur_field {
+            if fld == "args" {
+                if let Some(item) = trimmed.strip_prefix("- ") {
+                    cfg.args.push(unquote_yaml(item));
+                    continue;
+                }
+            } else if fld == "env" || fld == "headers" {
+                if let Some((k_raw, v_raw)) = trimmed.split_once(':') {
+                    let k = unquote_yaml(k_raw);
+                    let v = unquote_yaml(v_raw);
+                    if !k.is_empty() {
+                        if fld == "env" {
+                            cfg.env.insert(k, v);
+                        } else {
+                            cfg.headers.insert(k, v);
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if let Some((k_raw, v_raw)) = trimmed.split_once(':') {
+            let k = unquote_yaml(k_raw);
+            let v = v_raw.trim();
+            match k.as_str() {
+                "command" => cfg.command = unquote_yaml(v),
+                "url" => cfg.url = unquote_yaml(v),
+                "cwd" => cfg.cwd = unquote_yaml(v),
+                "enabled" => cfg.enabled = v != "false",
+                "disabled" => cfg.enabled = v != "true",
+                "args" => {
+                    if v.starts_with('[') && v.ends_with(']') {
+                        cfg.args = parse_toml_string_array(v);
+                    } else if v.is_empty() {
+                        cur_field = Some(("args".to_string(), indent));
+                    }
+                }
+                "env" | "headers" if v.is_empty() => {
+                    cur_field = Some((k, indent));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut out: Vec<(String, ExternalMcpServerConfig)> = map
+        .into_iter()
+        .filter(|(name, cfg)| {
+            (!cfg.command.is_empty() || !cfg.url.is_empty()) && !is_self_mcp_server(name, cfg)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 fn scan_config_file(
     path: &Path,
     harness: &str,
@@ -1186,12 +1764,15 @@ fn scan_config_file(
     let Ok(raw) = fs::read_to_string(path) else {
         return;
     };
-    let entries = if path
+    let ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
-    {
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let entries = if ext == "toml" {
         parse_codex_toml_servers(&raw)
+    } else if ext == "yaml" || ext == "yml" {
+        parse_yaml_mcp_servers(&raw)
     } else {
         parse_mcp_json_snippet(&raw).unwrap_or_default()
     };
@@ -1316,6 +1897,8 @@ pub fn discover_machine_mcp_servers(
         (home.join(".cursor").join("mcp.json"), "Cursor"),
         (home.join(".codeium").join("windsurf").join("mcp_config.json"), "Windsurf"),
         (home.join(".gemini").join("settings.json"), "Gemini CLI"),
+        (home.join(".gemini").join("config").join("mcp_config.json"), "Gemini"),
+        (home.join(".config").join("gemini").join("mcp_config.json"), "Gemini"),
         (home.join(".gemini").join("antigravity").join("mcp_config.json"), "Antigravity"),
         (home.join(".codex").join("config.toml"), "Codex"),
         (home.join(".config").join("opencode").join("opencode.json"), "OpenCode"),
@@ -1325,6 +1908,26 @@ pub fn discover_machine_mcp_servers(
         (home.join("Library").join("Application Support").join("Claude").join("claude_desktop_config.json"), "Claude Desktop"),
         (home.join("Library").join("Application Support").join("Code").join("User").join("mcp.json"), "VS Code"),
     ];
+    let mut hermes_roots: Vec<PathBuf> = vec![home.join(".hermes")];
+    if let Ok(hh) = std::env::var("HERMES_HOME") {
+        let trimmed = hh.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if !hermes_roots.contains(&p) {
+                hermes_roots.insert(0, p);
+            }
+        }
+    }
+    for hroot in hermes_roots {
+        global_sources.push((hroot.join("config.yaml"), "Hermes"));
+        if let Ok(rd) = fs::read_dir(hroot.join("profiles")) {
+            let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            dirs.sort();
+            for pdir in dirs {
+                global_sources.push((pdir.join("config.yaml"), "Hermes"));
+            }
+        }
+    }
     if let Some(ad) = appdata {
         global_sources.push((ad.join("Claude").join("claude_desktop_config.json"), "Claude Desktop"));
         global_sources.push((ad.join("Code").join("User").join("mcp.json"), "VS Code"));
@@ -1416,6 +2019,137 @@ pub fn server_ui_summary(cfg: &ExternalMcpServerConfig) -> Value {
         "envKeys": env_keys,
         "headerKeys": header_keys,
     })
+}
+
+#[derive(Debug, Clone)]
+pub struct ComputerUsePreset {
+    pub id: &'static str,
+    pub category: &'static str, // "desktop" | "browser"
+    pub desc_key: &'static str,
+    pub requires: &'static str,
+    pub install_hint: &'static str,
+    pub available: bool,
+    pub config: ExternalMcpServerConfig,
+}
+
+/// Builds the universal, cross-platform Computer Use & Browser MCP preset catalog.
+/// Every preset defaults to `policy: "ask"` so users must explicitly approve sensitive actions.
+pub fn computer_use_presets() -> Vec<ComputerUsePreset> {
+    let has_cua = resolve_command("cua-driver", &[]).is_some();
+    let pw_bin = resolve_command("playwright-mcp", &[]);
+    let has_npx = resolve_command("npx", &[]).is_some();
+    let has_uvx = resolve_command("uvx", &[]).is_some();
+
+    let (pw_cmd, pw_base_args): (String, Vec<String>) = if pw_bin.is_some() {
+        ("playwright-mcp".to_string(), vec![])
+    } else {
+        ("npx".to_string(), vec!["-y".to_string(), "@playwright/mcp@latest".to_string()])
+    };
+    let mut pw_chrome_args = pw_base_args.clone();
+    pw_chrome_args.push("--extension".to_string());
+
+    let mk_cfg = |command: String, args: Vec<String>, timeout_ms: u64| ExternalMcpServerConfig {
+        enabled: true,
+        command,
+        args,
+        env: HashMap::new(),
+        cwd: String::new(),
+        url: String::new(),
+        headers: HashMap::new(),
+        policy: "ask".to_string(),
+        allow_tools: Vec::new(),
+        deny_tools: Vec::new(),
+        auto_tools: Vec::new(),
+        timeout_ms,
+    };
+
+    let mut list = vec![
+        ComputerUsePreset {
+            id: "cua-driver",
+            category: "desktop",
+            desc_key: "ui.settings.mcp_preset_cua_desc",
+            requires: "cua-driver",
+            install_hint: "https://cua.ai/docs/cua-driver",
+            available: has_cua,
+            config: mk_cfg("cua-driver".into(), vec!["mcp".into()], 20_000),
+        },
+        ComputerUsePreset {
+            id: "playwright",
+            category: "browser",
+            desc_key: "ui.settings.mcp_preset_pw_desc",
+            requires: if pw_bin.is_some() { "playwright-mcp" } else { "npx" },
+            install_hint: "npm i -g @playwright/mcp",
+            available: pw_bin.is_some() || has_npx,
+            config: mk_cfg(pw_cmd.clone(), pw_base_args, 20_000),
+        },
+        ComputerUsePreset {
+            id: "playwright-chrome",
+            category: "browser",
+            desc_key: "ui.settings.mcp_preset_pw_chrome_desc",
+            requires: if pw_bin.is_some() { "playwright-mcp" } else { "npx" },
+            install_hint: "Install Playwright MCP Bridge extension in Chrome",
+            available: pw_bin.is_some() || has_npx,
+            config: mk_cfg(pw_cmd, pw_chrome_args, 20_000),
+        },
+        ComputerUsePreset {
+            id: "chrome-devtools",
+            category: "browser",
+            desc_key: "ui.settings.mcp_preset_cdp_desc",
+            requires: "npx",
+            install_hint: "Enable chrome://inspect/#remote-debugging in Chrome 144+",
+            available: has_npx,
+            config: mk_cfg(
+                "npx".into(),
+                vec!["-y".into(), "chrome-devtools-mcp@latest".into(), "--autoConnect".into()],
+                20_000,
+            ),
+        },
+    ];
+
+    #[cfg(target_os = "windows")]
+    list.push(ComputerUsePreset {
+        id: "windows-mcp",
+        category: "desktop",
+        desc_key: "ui.settings.mcp_preset_winmcp_desc",
+        requires: "uvx",
+        install_hint: "https://github.com/CursorTouch/Windows-MCP",
+        available: has_uvx,
+        config: mk_cfg("uvx".into(), vec!["windows-mcp".into()], 20_000),
+    });
+    #[cfg(not(target_os = "windows"))]
+    let _ = has_uvx;
+
+    list
+}
+
+pub fn computer_use_preset_config(id: &str) -> Option<ExternalMcpServerConfig> {
+    computer_use_presets()
+        .into_iter()
+        .find(|p| p.id.eq_ignore_ascii_case(id.trim()))
+        .map(|p| p.config)
+}
+
+pub fn computer_use_presets_ui(configured_names: &HashSet<String>) -> Vec<Value> {
+    computer_use_presets()
+        .into_iter()
+        .map(|p| {
+            let already = configured_names
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(p.id));
+            json!({
+                "id": p.id,
+                "category": p.category,
+                "descKey": p.desc_key,
+                "requires": p.requires,
+                "installHint": p.install_hint,
+                "available": p.available,
+                "alreadyConfigured": already,
+                "command": p.config.command,
+                "args": p.config.args,
+                "policy": p.config.policy,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1514,5 +2248,95 @@ BLENDER_HOST = "127.0.0.1"
         assert_eq!(parsed_cx[0].0, "blender");
         assert_eq!(parsed_cx[0].1.args, vec!["blender-mcp", "--port", "9876"]);
         assert_eq!(parsed_cx[0].1.env.get("BLENDER_HOST").map(String::as_str), Some("127.0.0.1"));
+
+        let hermes_yaml = r#"
+model: gemini
+mcp_servers:
+  bladebro:
+    command: bladebro
+    args:
+      - mcp
+    env:
+      BLADE_NO_UPDATE_CHECK: "1"
+  playwright:
+    command: npx
+    args: ["-y", "@playwright/mcp@latest"]
+  rebound-mcp:
+    url: http://127.0.0.1:9502/mcp/tok
+other_section:
+  foo: bar
+"#;
+        let parsed_hm = parse_yaml_mcp_servers(hermes_yaml);
+        assert_eq!(parsed_hm.len(), 2);
+        assert_eq!(parsed_hm[0].0, "bladebro");
+        assert_eq!(parsed_hm[0].1.args, vec!["mcp"]);
+        assert_eq!(
+            parsed_hm[0].1.env.get("BLADE_NO_UPDATE_CHECK").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(parsed_hm[1].0, "playwright");
+        assert_eq!(parsed_hm[1].1.args, vec!["-y", "@playwright/mcp@latest"]);
+    }
+
+    #[test]
+    fn base64_png_dimensions_capture_and_presets_work() {
+        // Minimal 1x1 PNG
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let decoded = decode_base64(png_b64).unwrap();
+        assert_eq!(image_dimensions_from_bytes(&decoded), Some((1, 1)));
+
+        let tmp = std::env::temp_dir().join(format!("rebound-cap-test-{}", crate::config::random_hex(4)));
+        let res = json!({
+            "content": [
+                { "type": "text", "text": "window snapped" },
+                { "type": "image", "mimeType": "image/png", "data": png_b64 }
+            ],
+            "isError": false
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let out = rt
+            .block_on(process_mcp_call_result(
+                &res,
+                "cua-driver",
+                "get_window_state",
+                &tmp,
+                false,
+                true,
+                Duration::from_secs(2),
+            ))
+            .unwrap();
+        assert!(out.text.contains("window snapped"));
+        assert!(out.text.contains("1x1"));
+        assert!(out.text.contains("saved:"));
+        assert_eq!(out.images.len(), 1);
+        assert_eq!(out.images[0].0, "image/png");
+        let _ = fs::remove_dir_all(&tmp);
+
+        let presets = computer_use_presets();
+        assert!(presets.iter().any(|p| p.id == "cua-driver"));
+        assert!(presets.iter().any(|p| p.id == "playwright"));
+        assert!(presets.iter().any(|p| p.id == "playwright-chrome"));
+        assert!(presets.iter().any(|p| p.id == "chrome-devtools"));
+        assert!(presets.iter().all(|p| p.config.policy == "ask"));
+
+        // Capture folder rotation: stays capped at MAX_SAVED_CAPTURES
+        let rot_dir = std::env::temp_dir().join(format!("rebound-rot-test-{}", crate::config::random_hex(4)));
+        for i in 0..(MAX_SAVED_CAPTURES + 5) {
+            assert!(save_external_capture(&rot_dir, "cua", "snap", "image/png", &decoded, i).is_some());
+        }
+        let kept = fs::read_dir(&rot_dir).unwrap().flatten().filter(|e| e.path().is_file()).count();
+        assert_eq!(kept, MAX_SAVED_CAPTURES);
+        let _ = fs::remove_dir_all(&rot_dir);
+
+        // Tesseract TSV OCR parser: groups words into lines with center [x,y] coordinates
+        let sample_tsv = concat!(
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n",
+            "5\t1\t1\t1\t1\t1\t10\t20\t40\t10\t95\tSign\n",
+            "5\t1\t1\t1\t1\t2\t55\t20\t30\t10\t95\tin\n",
+            "5\t1\t1\t1\t2\t1\t100\t80\t60\t20\t90\tSubmit\n",
+            "4\t1\t1\t1\t2\t0\t0\t0\t0\t0\t-1\t\n"
+        );
+        let parsed_ocr = parse_tesseract_tsv(sample_tsv);
+        assert_eq!(parsed_ocr, "[30,25] Sign in\n[130,90] Submit");
     }
 }

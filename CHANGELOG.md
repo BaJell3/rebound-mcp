@@ -2,6 +2,29 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.11.0] - 2026-12-05
+
+### Added
+
+**Plain words**:
+- Added universal 1-click **Computer Use & Browser** presets (`cua-driver`, `playwright`, `playwright-chrome`, `chrome-devtools`, and `windows-mcp` on Windows) in **Settings -> External MCP servers**, always added in `ask` mode with automatic binary readiness checks and an interactive desktop / OCR status badge.
+- Added automatic screenshot capture saving (`~/.easy-mcp/captures/`, capped at the 40 newest) and local OS OCR (`rules.ocrExternalImages`, Windows WinRT OCR or `tesseract`) that extracts readable text with clickable `[x,y]` coordinates for web AIs that strip raw MCP `image` blocks, plus an optional `rules.passExternalImages` toggle for vision-capable MCP clients.
+- Expanded external MCP discovery to scan Gemini config files (`~/.gemini/config/mcp_config.json`, `~/.config/gemini/mcp_config.json`) and Hermes YAML configs (`$HERMES_HOME` / `~/.hermes` and profiles), and added non-interactive desktop session warnings (Windows Session 0 / headless Linux).
+- Streamlined the test suite (faster active polling, dynamic test ports, isolated test homes, removal of brittle internal-name checks, and fault-injection verification) while adding end-to-end Rust coverage for `batch`/`batch_read`, `ext_call` + `preToolHook`, capture rotation, and OCR TSV parsing.
+
+**Technical**:
+- Extended `rust/src/mcp_hub.rs` with `computer_use_presets`, `computer_use_preset_config`, `computer_use_presets_ui`, `parse_yaml_mcp_servers`, Gemini/Hermes config scanning, pure-Rust base64/image dimension parsing, bounded `~/.easy-mcp/captures/` persistence, and local OS OCR (`run_local_ocr` / `local_ocr_engine_name` / `call_tool_with_options`).
+- Wired `execute_tool_rich` and optional image forwarding in `rust/src/tools.rs` and `rust/src/mcp.rs`, added `has_interactive_desktop` / `windows_session_id` in `rust/src/platform.rs`, and resolved relative `rules.instructionsFile` paths against the active `project_root` in `rust/src/mcp.rs`.
+- Added the `installer-preset-mcp` action, `computerUsePresets`/`computerUseEnv` payloads, and `ocrExternalImages`/`passExternalImages` settings across `rust/src/ui.rs`, `reglages/donnees.ps1`, `interface/index.html`, `interface/app.js`, and `interface/textes.json` (1,128 balanced FR/EN keys).
+
+### Fixed
+
+**Plain words**:
+- Relative `rules.instructionsFile` paths now resolve from the opened project folder instead of the server's working directory.
+
+**Technical**:
+- Updated `server_instructions` in `rust/src/mcp.rs` to check `project_root.join(p)` for relative `rules.instructionsFile` paths before falling back to the process working directory.
+
 ## [3.10.0] - 2026-12-04
 
 ### Added

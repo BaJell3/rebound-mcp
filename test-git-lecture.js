@@ -1,7 +1,8 @@
 // Test of read-only lent folders (@name) and host git (git_commit, git_push, fallback when sandbox is off).
 const { spawn, execFileSync } = require('child_process');
-const fs = require('fs'), os = require('os'), path = require('path');
+const fs = require('fs'), os = require('os'), path = require('path'), net = require('net');
 const SERVER = path.join(__dirname, 'server.js');
+const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); s.on('error', rej); });
 const TOKEN = 'e'.repeat(48);
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-git-'));
 const proj = path.join(tmp, 'project'), home = path.join(tmp, 'home'), prete = path.join(tmp, 'skills'), bare = path.join(tmp, 'remote.git');
@@ -31,10 +32,17 @@ async function rpc(port, method, params) {
   return JSON.parse((await r.text()).match(/\{[\s\S]*\}/)[0]);
 }
 const call = async (port, name, args) => (await rpc(port, 'tools/call', { name, arguments: args })).result.content[0].text;
-const attendre = async p => { for (let i = 0; i < 50 && !p.log.includes('127.0.0.1'); i++) await new Promise(r => setTimeout(r, 100)); await new Promise(r => setTimeout(r, 300)); };
+const attendre = async (p, port) => {
+  const end = Date.now() + 5000;
+  while (Date.now() < end) {
+    try { const r = await fetch(`http://127.0.0.1:${port}/`); if (r.status) return; } catch {}
+    await new Promise(r => setTimeout(r, 40));
+  }
+  throw new Error('server timeout: ' + p.log);
+};
 (async () => {
   const res = []; const ok = (n, c, info = '') => res.push((c ? 'OK   ' : 'FAIL ') + ' ' + n + (c ? '' : '  -> ' + info));
-  const A = 9520, s = lancer(A); await attendre(s);
+  const A = await freePort(), s = lancer(A); await attendre(s, A);
   let t;
   // read-only lent folders
   t = (await rpc(A, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } })).result.instructions;
@@ -81,7 +89,7 @@ const attendre = async p => { for (let i = 0; i < 50 && !p.log.includes('127.0.0
   s.kill();
   // fallback: sandbox configured but container absent (Docker stopped or container gone) -> git_status on host
   const cfg = path.join(proj, '.git', 'config'); fs.writeFileSync(cfg, fs.readFileSync(cfg, 'utf8').replace(/\[filter "x"\]\n\tclean = calc.exe\n/, ''));
-  const B = 9521, s2 = lancer(B, { EASY_MCP_SANDBOX: 'easy-mcp-missing-container', EASY_MCP_SANS_EXTINCTION: '1' }); await attendre(s2);
+  const B = await freePort(), s2 = lancer(B, { EASY_MCP_SANDBOX: 'easy-mcp-missing-container', EASY_MCP_SANS_EXTINCTION: '1' }); await attendre(s2, B);
   t = await call(B, 'git_status', {}); ok('sandbox off: git_status falls back to host', t.includes('sandbox off') && t.includes('e.txt'), t);
   s2.kill();
   console.log(res.join('\n'));

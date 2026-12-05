@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::config::APP_VERSION;
-use crate::tools::{execute_tool, extract_target, tool_definitions, ToolContext};
+use crate::tools::{execute_tool_rich, extract_target, tool_definitions, ToolContext};
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -395,7 +395,8 @@ pub fn server_instructions(
         .filter(|(_, c)| c.enabled)
         .map(|(k, _)| k.clone())
         .collect();
-    if !enabled_ext.is_empty() {
+    let has_enabled_ext = !enabled_ext.is_empty();
+    if has_enabled_ext {
         let mut sorted = enabled_ext;
         sorted.sort();
         lines.push(format!(
@@ -418,10 +419,29 @@ pub fn server_instructions(
             discovered_ext.join(", ")
         ));
     }
+    if (has_enabled_ext || !discovered_ext.is_empty())
+        && !crate::platform::has_interactive_desktop()
+    {
+        lines.push(
+            "Warning: rebound-mcp is running without an interactive desktop session (e.g. Windows Session 0 or headless Linux); GUI/browser automation windows may not be visible."
+                .to_string(),
+        );
+    }
 
     if !rules.instructions_file.is_empty() {
         let expanded = crate::config::expand_env_vars(&rules.instructions_file);
-        if let Ok(txt) = fs::read_to_string(&expanded) {
+        let p = Path::new(&expanded);
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            let in_proj = project_root.join(p);
+            if in_proj.is_file() {
+                in_proj
+            } else {
+                p.to_path_buf()
+            }
+        };
+        if let Ok(txt) = fs::read_to_string(&resolved) {
             let trimmed = txt.trim();
             if !trimmed.is_empty() {
                 lines.push(String::new());
@@ -644,7 +664,7 @@ pub async fn handle_rpc(
             let active_id = hub.lock().unwrap().start_active_call(tool_name, &cible, session_id);
             let t0 = Instant::now();
             let deadline = t0 + Duration::from_millis(tool_ctx.current_budget_ms());
-            let res = execute_tool(tool_ctx, tool_name, tool_args, deadline, session_id).await;
+            let res = execute_tool_rich(tool_ctx, tool_name, tool_args, deadline, session_id).await;
             let ms = t0.elapsed().as_millis() as u64;
             let ok = res.is_ok();
             hub.lock()
@@ -653,10 +673,20 @@ pub async fn handle_rpc(
             write_activity_fn();
 
             match res {
-                Ok(text) => reply(json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "isError": false
-                })),
+                Ok(out) => {
+                    let mut content = vec![json!({ "type": "text", "text": out.text })];
+                    for (mime, data) in out.images {
+                        content.push(json!({
+                            "type": "image",
+                            "mimeType": mime,
+                            "data": data
+                        }));
+                    }
+                    reply(json!({
+                        "content": content,
+                        "isError": false
+                    }))
+                }
                 Err(err) => reply(json!({
                     "content": [{ "type": "text", "text": format!("Error: {err}") }],
                     "isError": true

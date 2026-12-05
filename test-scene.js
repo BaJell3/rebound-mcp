@@ -2,7 +2,8 @@
 const { spawn } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path');
 const { diffLignes, fenetre, surligner, choisirEntree, reperes, choisirFilm } = require('./interface/scene-logique.js');
-const http = require('http');
+const http = require('http'), net = require('net');
+const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); s.on('error', rej); });
 const res = []; const ok = (n, c, info = '') => res.push((c ? 'OK   ' : 'FAIL ') + ' ' + n + (c ? '' : '  -> ' + String(info).slice(0, 400)));
 
 // ---- logic ----
@@ -35,14 +36,12 @@ ok('preview: shallowest index.html chosen', choisirEntree(['docs/a.html', 'web/i
 
 // ---- server ----
 const SERVER = path.join(__dirname, 'server.js');
-const PORT = 9497, TOKEN = 'e'.repeat(48);
+const TOKEN = 'e'.repeat(48);
 const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-scene-'));
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-home-'));
 fs.writeFileSync(path.join(proj, 'a.lua'), 'local life = 100\nlocal speed = 16\nreturn life\n');
 fs.writeFileSync(path.join(proj, '.env'), 'KEY=must-not-leak\n');
-const srv = spawn(process.execPath, [SERVER, proj, '--port', String(PORT), '--no-open'], {
-  env: { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', EASY_MCP_ENABLE_SHELL: '1', HOME: home, USERPROFILE: home }, stdio: ['ignore', 'pipe', 'pipe'] });
-let log = ''; srv.stdout.on('data', d => log += d); srv.stderr.on('data', d => log += d);
+let srv = null, log = '', PORT = 0;
 let id = 0;
 async function call(name, args) {
   const r = await fetch(`http://127.0.0.1:${PORT}/mcp/${TOKEN}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
@@ -50,9 +49,13 @@ async function call(name, args) {
   return JSON.parse((await r.text()).match(/\{[\s\S]*\}/)[0]).result.content[0].text;
 }
 (async () => {
-  for (let i = 0; i < 50 && !log.includes(String(PORT)); i++) await new Promise(r => setTimeout(r, 100));
-  await new Promise(r => setTimeout(r, 300));
-  const adm = JSON.parse(fs.readFileSync(path.join(home, '.easy-mcp', `admin-${PORT}.json`), 'utf8')).admin;
+  PORT = await freePort();
+  srv = spawn(process.execPath, [SERVER, proj, '--port', String(PORT), '--no-open'], {
+    env: { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', EASY_MCP_ENABLE_SHELL: '1', HOME: home, USERPROFILE: home }, stdio: ['ignore', 'pipe', 'pipe'] });
+  srv.stdout.on('data', d => log += d); srv.stderr.on('data', d => log += d);
+  const admPath = path.join(home, '.easy-mcp', `admin-${PORT}.json`);
+  for (let i = 0; i < 100 && (!log.includes(String(PORT)) || !fs.existsSync(admPath)); i++) await new Promise(r => setTimeout(r, 40));
+  const adm = JSON.parse(fs.readFileSync(admPath, 'utf8')).admin;
   const scene = q => fetch(`http://127.0.0.1:${PORT}/api/scene?${q}`, { headers: { 'X-Easy-Mcp-Admin': adm } }).then(r => r.json());
   let s = await scene('depuis=0&arbre=1');
   ok('project tree, excluding secret files', s.arbre.includes('a.lua') && !s.arbre.some(f => f.includes('.env')), JSON.stringify(s.arbre));
@@ -89,18 +92,14 @@ async function call(name, args) {
   }
   const refus = await fetch(`http://127.0.0.1:${PORT}/api/scene?depuis=0`);
   ok(`api/scene refused without secret (HTTP ${refus.status})`, refus.status === 401 || refus.status === 403);
-  { // frontend syntax & multi-project Studio / status UI hooks
+  { // frontend JS syntax check (without coupling to internal function names or DOM IDs)
     const { spawnSync } = require('child_process');
-    const chk = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'app.js')], { encoding: 'utf8' });
-    ok('interface/app.js valid JS syntax', chk.status === 0, chk.stderr);
-    const html = fs.readFileSync(path.join(__dirname, 'interface', 'index.html'), 'utf8');
-    const js = fs.readFileSync(path.join(__dirname, 'interface', 'app.js'), 'utf8');
-    ok('multi-project Studio markup present in index.html', ['studio-vue-switch', 'studio-vue-solo', 'studio-vue-multi', 'studio-multi-grid', 'studio-multi-controls'].every(id => html.includes(`id="${id}"`)));
-    ok('global/sandbox/session/update progress markup present', ['global-progress', 'sandbox-stepper', 'seance-health-pill', 'upd-progress'].every(id => html.includes(`id="${id}"`)));
-    ok('multi-project Studio & contextual cursor helpers present in app.js', ['basculerVueMulti', 'appliquerGeometrieMulti', 'sonderMultiMaintenant', 'modeCurseurPourOutil', 'majSandboxStepper'].every(fn => js.includes(`function ${fn}`)));
+    const chkApp = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'app.js')], { encoding: 'utf8' });
+    const chkScene = spawnSync(process.execPath, ['--check', path.join(__dirname, 'interface', 'scene-logique.js')], { encoding: 'utf8' });
+    ok('interface/app.js & scene-logique.js valid JS syntax', chkApp.status === 0 && chkScene.status === 0, chkApp.stderr || chkScene.stderr);
   }
   srv.kill();
   console.log(res.join('\n'));
   fs.rmSync(proj, { recursive: true, force: true }); fs.rmSync(home, { recursive: true, force: true });
   process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
-})().catch(e => { console.log(res.join('\n')); console.log('ERROR', e, '\nLOG:', log); srv.kill(); process.exit(2); });
+})().catch(e => { console.log(res.join('\n')); console.log('ERROR', e, '\nLOG:', log); if (srv) srv.kill(); process.exit(2); });

@@ -141,16 +141,27 @@ pub struct TunnelState {
     pub funnel_path: Option<String>,
 }
 
-/// Tailscale CLI: the Windows installer path when present (a shortcut can start with a stale PATH), else PATH.
+/// Tailscale CLI: checks standard OS install paths when present (GUI launchers often have a minimal PATH), else PATH.
 pub fn tailscale_bin() -> String {
     #[cfg(target_os = "windows")]
-    {
-        let p = r"C:\Program Files\Tailscale\tailscale.exe";
+    let extra: &[&str] = &[r"C:\Program Files\Tailscale\tailscale.exe"];
+    #[cfg(target_os = "macos")]
+    let extra: &[&str] = &[
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+    ];
+    #[cfg(target_os = "linux")]
+    let extra: &[&str] = &["/usr/bin/tailscale", "/usr/local/bin/tailscale"];
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let extra: &[&str] = &[];
+
+    for p in extra {
         if Path::new(p).is_file() {
-            return p.to_string();
+            return (*p).to_string();
         }
     }
-    "tailscale".to_string()
+    crate::platform::resolve_command("tailscale", extra).unwrap_or_else(|| "tailscale".to_string())
 }
 
 pub fn cloudflared_path() -> PathBuf {
@@ -187,8 +198,54 @@ fn verify_cloudflared(bin: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
-fn verify_cloudflared(_bin: &Path) -> Result<()> {
+#[cfg(target_os = "macos")]
+fn verify_cloudflared(bin: &Path) -> Result<()> {
+    let verify = std::process::Command::new("codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(bin)
+        .output();
+    if let Ok(out) = verify {
+        if !out.status.success() {
+            bail!(
+                "cloudflared rejected: invalid macOS code signature ({}) -- {}",
+                String::from_utf8_lossy(&out.stderr).trim(),
+                bin.display()
+            );
+        }
+    }
+    let info = std::process::Command::new("codesign")
+        .args(["-dvv"])
+        .arg(bin)
+        .output();
+    if let Ok(out) = info {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !combined.to_ascii_lowercase().contains("cloudflare") {
+            bail!(
+                "cloudflared rejected: not signed by Cloudflare -- {}",
+                bin.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn verify_cloudflared(bin: &Path) -> Result<()> {
+    use std::io::Read;
+    let mut f = fs::File::open(bin).context("cannot read cloudflared binary")?;
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic)
+        .context("cloudflared binary is truncated or unreadable")?;
+    if magic != [0x7f, b'E', b'L', b'F'] {
+        bail!(
+            "cloudflared rejected: not a valid Linux ELF binary -- {}",
+            bin.display()
+        );
+    }
     Ok(())
 }
 

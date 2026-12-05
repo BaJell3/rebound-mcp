@@ -41,26 +41,45 @@ async fn release_for(c: &reqwest::Client, repo: &str, version: &str) -> Result<V
     bail!("version {version} not found for {repo}")
 }
 
-/// Linux x86-64 (glibc) archive: skips ARM, musl and "light" variants; prefers names with x86_64/x64/amd64.
-pub fn select_linux_asset(assets: &[Value], ext: &str) -> Result<(String, String)> {
-    let skip = regex::Regex::new(r"aarch64|arm|i686|musl|light").unwrap();
-    let x64 = regex::Regex::new(r"x86_64|x64|amd64").unwrap();
+/// Linux (glibc) archive for `arch` (`"x86_64"` or `"aarch64"`): skips musl/light/wrong-arch variants.
+pub fn select_linux_asset_for(assets: &[Value], ext: &str, arch: &str) -> Result<(String, String)> {
+    let want_arm = arch == "aarch64" || arch == "arm64";
+    let skip_for_x64 = regex::Regex::new(r"aarch64|arm|i686|musl|light").unwrap();
+    let skip_for_arm = regex::Regex::new(r"x86_64|x64|amd64|i686|armv7|armhf|musl|light").unwrap();
+    let pref_x64 = regex::Regex::new(r"x86_64|x64|amd64").unwrap();
+    let pref_arm = regex::Regex::new(r"aarch64|arm64").unwrap();
     let mut c: Vec<(String, String)> = assets
         .iter()
         .filter_map(|a| Some((a["name"].as_str()?.to_string(), a["browser_download_url"].as_str()?.to_string())))
         .filter(|(n, _)| {
             let l = n.to_lowercase();
-            l.contains("linux") && l.ends_with(ext) && !skip.is_match(&l)
+            if !l.contains("linux") || !l.ends_with(ext) {
+                return false;
+            }
+            if want_arm {
+                pref_arm.is_match(&l) && !skip_for_arm.is_match(&l)
+            } else {
+                !skip_for_x64.is_match(&l)
+            }
         })
         .collect();
-    c.sort_by_key(|(n, _)| (!x64.is_match(&n.to_lowercase()), n.len()));
+    if want_arm {
+        c.sort_by_key(|(n, _)| (!pref_arm.is_match(&n.to_lowercase()), n.len()));
+    } else {
+        c.sort_by_key(|(n, _)| (!pref_x64.is_match(&n.to_lowercase()), n.len()));
+    }
     match c.into_iter().next() {
         Some(a) => Ok(a),
         None => {
             let names: Vec<&str> = assets.iter().filter_map(|a| a["name"].as_str()).collect();
-            bail!("no Linux x86-64 archive among: {}", names.join(", "))
+            bail!("no Linux {arch} archive among: {}", names.join(", "))
         }
     }
+}
+
+/// Linux (glibc) archive matching the host CPU architecture (`x86_64` or `aarch64`).
+pub fn select_linux_asset(assets: &[Value], ext: &str) -> Result<(String, String)> {
+    select_linux_asset_for(assets, ext, std::env::consts::ARCH)
 }
 
 async fn save_archive(c: &reqwest::Client, cache: &Path, name: &str, url: &str) -> Result<PathBuf> {
@@ -86,9 +105,19 @@ async fn extract(archive: &Path, dest: &Path) -> Result<()> {
     };
     #[cfg(not(target_os = "windows"))]
     let mut cmd = if archive.extension().is_some_and(|e| e == "zip") {
-        let mut c = Command::new("unzip");
-        c.arg("-q").arg("-o").arg(archive).arg("-d").arg(dest);
-        c
+        if crate::platform::command_exists("unzip") {
+            let mut c = Command::new("unzip");
+            c.arg("-q").arg("-o").arg(archive).arg("-d").arg(dest);
+            c
+        } else if crate::platform::command_exists("bsdtar") {
+            let mut c = Command::new("bsdtar");
+            c.arg("-xf").arg(archive).arg("-C").arg(dest);
+            c
+        } else {
+            let mut c = Command::new("python3");
+            c.args(["-m", "zipfile", "-e"]).arg(archive).arg(dest);
+            c
+        }
     } else {
         let mut c = Command::new("tar");
         c.arg("-xzf").arg(archive).arg("-C").arg(dest);
@@ -206,7 +235,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn picks_glibc_x64_asset() {
+    fn picks_glibc_x64_and_arm64_assets() {
         let assets = vec![
             json!({"name": "tool-linux-aarch64.zip", "browser_download_url": "a"}),
             json!({"name": "tool-linux-musl-x86_64.zip", "browser_download_url": "b"}),
@@ -214,8 +243,10 @@ mod tests {
             json!({"name": "tool-linux-x86_64.zip", "browser_download_url": "d"}),
             json!({"name": "tool-windows-x86_64.zip", "browser_download_url": "e"}),
         ];
-        assert_eq!(select_linux_asset(&assets, ".zip").unwrap().1, "d");
-        assert!(select_linux_asset(&assets[..2], ".zip").is_err());
+        assert_eq!(select_linux_asset_for(&assets, ".zip", "x86_64").unwrap().1, "d");
+        assert!(select_linux_asset_for(&assets[..2], ".zip", "x86_64").is_err());
+        assert_eq!(select_linux_asset_for(&assets, ".zip", "aarch64").unwrap().1, "a");
+        assert!(select_linux_asset_for(&assets[1..], ".zip", "aarch64").is_err());
     }
 
     #[test]

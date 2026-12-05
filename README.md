@@ -32,8 +32,12 @@ Hardened fork of [mrkaylabs/easy-mcp](https://github.com/mrkaylabs/easy-mcp) (MI
 - External read-only folders (`@name/path`) configurable dynamically in Settings without restarting.
 - On connect, the AI receives instructions (read `AGENTS.md`, optional tool registry).
 
-**Sandbox mode** (Windows + Docker Desktop)
-- The AI gets a free Linux shell inside an isolated container: no access to the PC, the local network, or Tailscale. Tray icon, auto-shutdown after 15 min idle, optional Drive sync with rclone. Design notes: `GUIDE-AGENT-bac-a-sable.md`.
+**Sandbox mode** (Linux, macOS, Windows)
+- The AI gets a free Linux shell inside an isolated environment: no access to the PC, the local network, or Tailscale.
+- **Linux**: native lightweight `bubblewrap` (`--sandbox-bwrap` / `moteur: "bwrap"`, zero Docker needed) or Docker + `bas-garde` firewall container.
+- **macOS**: Docker (Docker Desktop / OrbStack / Colima) + `bas-garde` firewall container.
+- **Windows**: Docker Desktop + `bas-garde` firewall container, or lightweight WSL2 + `bubblewrap` (`--sandbox-wsl`, no Docker Desktop).
+- Tray icon, auto-shutdown after 15 min idle, optional Drive sync with `rclone`. Design notes: `GUIDE-AGENT-bac-a-sable.md`.
 
 **rebound-mcp Studio & Dashboard** (`rust/src/ui.rs` / `interface/serveur.ps1`)
 - Top bar (sandbox state, active folder instances, copy MCP link, stop, theme & language selectors) and tabs: **Launch**, **Studio**, **Session**, **Settings**, and **Credits**.
@@ -42,22 +46,36 @@ Hardened fork of [mrkaylabs/easy-mcp](https://github.com/mrkaylabs/easy-mcp) (MI
 - **In-window fullscreen** (`Esc` to leave) and a **Record** button that captures and compresses a video of the Studio.
 - Multiple project folders and multiple concurrent AI sessions (`S1`, `S2`, ...) isolated in parallel.
 
-## Native Rust binary (cross-platform)
+## Native Rust binary (cross-platform: Linux, macOS, Windows)
 
-`rust/` contains a standalone Rust implementation covering the MCP server, Studio UI server (with embedded frontend assets), local preview server, idle supervisor, and Docker sandbox controller:
+`rust/` contains a standalone Rust implementation covering the MCP server, native Studio desktop window (WebKitGTK on Linux Wayland/X11, WKWebView on macOS, WebView2 on Windows, with automatic headless fallback on Linux servers without a display), embedded frontend assets, local preview server, idle supervisor, and Docker / bubblewrap sandbox controller.
 
+**Linux build dependencies (Debian/Ubuntu):**
+```bash
+sudo apt-get install -y pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev bubblewrap
 ```
+
+**Build from source (Linux / macOS / Windows):**
+```bash
 cd rust
 cargo build --release
 ```
 
-Run `easy-mcp ui` (or launch with no arguments) to open the **rebound-mcp** Studio UI, or `easy-mcp serve /path/to/project` for headless MCP.
+Run `rebound-mcp` (or `easy-mcp ui`) to open the **rebound-mcp** Studio UI, or `rebound-mcp serve /path/to/project` for headless MCP (`--sandbox-bwrap` on Linux for native bubblewrap isolation).
 
 ## Quick start
 
-### Option 1 — Prebuilt native desktop app (recommended on Windows)
+### Option 1 — Prebuilt native app (recommended: Linux, macOS, Windows)
 
-Download **`rebound-mcp-windows-x64.exe`** (and `SHA256SUMS.txt`) from the [latest GitHub Release](https://github.com/aznan-triks/rebound-mcp/releases/latest) and run it directly: it opens the full **rebound-mcp** Studio UI (Projects, Studio, Session, Settings, per-project overrides, LSP & external MCP hub, sandbox controller) with no Node.js or Rust install required.
+- **Linux (x64 / arm64) & macOS (Apple Silicon / Intel):**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/aznan-triks/rebound-mcp/main/install.sh | sh
+  ```
+  Downloads the matching release archive (`rebound-mcp-linux-x64.tar.gz`, `rebound-mcp-linux-arm64.tar.gz`, `rebound-mcp-macos-arm64.tar.gz`, or `rebound-mcp-macos-x64.tar.gz`), verifies `SHA256SUMS.txt`, installs `~/.local/bin/rebound-mcp`, and creates a Linux `.desktop` launcher.
+- **Windows (x64):**
+  Download **`rebound-mcp-windows-x64.exe`** (and `SHA256SUMS.txt`) from the [latest GitHub Release](https://github.com/aznan-triks/rebound-mcp/releases/latest) and run it directly.
+
+No Node.js or Rust install required: the binary bundles the full **rebound-mcp** Studio UI (Projects, Studio, Session, Settings, per-project overrides, LSP & external MCP hub, sandbox controller). On headless Linux (SSH / no `DISPLAY` or `WAYLAND_DISPLAY`), it automatically falls back to serving the Studio dashboard over localhost HTTP.
 
 > Note: do **not** run `npx easy-mcp` — that npm package belongs to the upstream `mrkaylabs/easy-mcp` project (older UI and without rebound-mcp hardening).
 
@@ -117,7 +135,8 @@ Add a `"rules"` object to `~/.easy-mcp/config.json` (hot-reloaded without restar
 - **Idempotent retries & crash recovery**: pass optional `idempotency_key` on `write_file`, `write_files`, `edit_file`, `apply_patch`, `move_path`, `delete_path`, `git_commit`, `run_task`, and `ext_call`; inspect server-side history with `get_recent_calls`.
 - **Atomic multi-file patching & session planning**: `apply_patch` applies unified diffs across multiple files in a single undoable entry; `plan_manage` keeps a structured plan across reconnects; `interact_job` sends stdin/EOF to running background jobs.
 - **MCP Resources**: `resources/list` and `resources/read` expose `rebound://project/overview`, `rebound://session/plan`, `rebound://session/recent-calls`, `rebound://session/changes`, and `rebound://jobs/list`.
-- **External MCP servers (`mcpServers`)**: add an `"mcpServers"` map in `~/.easy-mcp/config.json` (stdio or Streamable HTTP, with `policy: "auto" | "ask" | "deny"`, `allowTools`, `denyTools`, `autoTools`, `timeoutMs`). Agents discover and call them progressively through just two tools — `ext_search` and `ext_call` — without bloating `tools/list`.
+- **External MCP servers (`mcpServers`)**: add an `"mcpServers"` map in `~/.easy-mcp/config.json` (stdio or Streamable HTTP, with `policy: "auto" | "ask" | "deny"`, `allowTools`, `denyTools`, `autoTools`, `timeoutMs`), or import existing servers auto-discovered across Claude Code, Cursor, VS Code, Windsurf, Gemini, Antigravity, Codex, OpenCode, Zed, Cline, Roo Code, and Hermes. Agents discover and call them progressively through just two tools — `ext_search` and `ext_call` — without bloating `tools/list`.
+- **Universal Computer Use & Browser automation (1-click presets + local OCR bridge)**: in **Settings -> External MCP servers**, add cross-platform presets (`cua-driver` for background native desktop apps, `playwright` / `playwright-chrome` for browser & logged-in Chrome via extension, `chrome-devtools` for Chrome 144+ `--autoConnect`, and `windows-mcp` on Windows) in `ask` mode by default. Screenshots returned by external tools are automatically saved to `~/.easy-mcp/captures/` (bounded to the 40 newest) and annotated with clickable `[x,y]` pixel coordinates via local OS OCR (`rules.ocrExternalImages`, Windows WinRT OCR or `tesseract`) so web AIs without native MCP image support can still read and click canvas/GUI surfaces (`rules.passExternalImages` optionally forwards raw base64 image blocks for vision-capable MCP clients).
 
 ## Skills & Slash Commands (`/name`)
 

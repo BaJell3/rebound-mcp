@@ -1062,7 +1062,7 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
     };
     let is_project_scope = project_path.is_some();
 
-    let bac_path = state.repo_root.join("bac-a-sable").join("config.json");
+    let bac_path = crate::config::sandbox_config_file();
     let bac_global = load_json_object(&bac_path);
     let mut bac = bac_global.clone();
     if is_project_scope {
@@ -1174,6 +1174,8 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
         field("easy:rules.skillDirs", "cfg.group.rules", "cfg.skill_dirs.label", &state.t("cfg.skill_dirs.help", &[]), "liste", get_val(&easy, "rules.skillDirs"), Some(get_val(&global_easy, "rules.skillDirs")), json!({})),
         field("easy:rules.autoDiscoverMcp", "cfg.group.rules", "cfg.auto_mcp.label", &state.t("cfg.auto_mcp.help", &[]), "oui-non", with_default(get_val(&easy, "rules.autoDiscoverMcp"), "True"), Some(with_default(get_val(&global_easy, "rules.autoDiscoverMcp"), "True")), json!({})),
         field("easy:rules.mcpConfigFiles", "cfg.group.rules", "cfg.mcp_config_files.label", &state.t("cfg.mcp_config_files.help", &[]), "liste", get_val(&easy, "rules.mcpConfigFiles"), Some(get_val(&global_easy, "rules.mcpConfigFiles")), json!({})),
+        field("easy:rules.ocrExternalImages", "cfg.group.rules", "cfg.ocr_ext_images.label", &state.t("cfg.ocr_ext_images.help", &[]), "oui-non", with_default(get_val(&easy, "rules.ocrExternalImages"), "True"), Some(with_default(get_val(&global_easy, "rules.ocrExternalImages"), "True")), json!({})),
+        field("easy:rules.passExternalImages", "cfg.group.rules", "cfg.pass_ext_images.label", &state.t("cfg.pass_ext_images.help", &[]), "oui-non", with_default(get_val(&easy, "rules.passExternalImages"), "False"), Some(with_default(get_val(&global_easy, "rules.passExternalImages"), "False")), json!({})),
         field("easy:rules.blockedPaths", "cfg.group.rules", "cfg.blocked_paths.label", &state.t("cfg.blocked_paths.help", &[]), "liste", get_val(&easy, "rules.blockedPaths"), Some(get_val(&global_easy, "rules.blockedPaths")), json!({})),
         field("easy:rules.readOnlyFiles", "cfg.group.rules", "cfg.readonly_files.label", &state.t("cfg.readonly_files.help", &[]), "liste", get_val(&easy, "rules.readOnlyFiles"), Some(get_val(&global_easy, "rules.readOnlyFiles")), json!({})),
         field("easy:rules.warnOnRead", "cfg.group.rules", "cfg.warn_on_read.label", &state.t("cfg.warn_on_read.help", &[]), "liste", get_val(&easy, "rules.warnOnRead"), Some(get_val(&global_easy, "rules.warnOnRead")), json!({})),
@@ -1183,14 +1185,31 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
         field("easy:rules.instructionsFile", "cfg.group.rules", "cfg.instructions_file.label", &state.t("cfg.instructions_file.help", &[]), "fichier", get_val(&easy, "rules.instructionsFile"), Some(get_val(&global_easy, "rules.instructionsFile")), json!({})),
         field("easy:rules.extraInstructions", "cfg.group.rules", "cfg.extra_instructions.label", &state.t("cfg.extra_instructions.help", &[]), "texte-long", get_val(&easy, "rules.extraInstructions"), Some(get_val(&global_easy, "rules.extraInstructions")), json!({})),
     ];
+    let engine_choices = if cfg!(target_os = "linux") {
+        json!({
+            "choix": [
+                { "v": "docker", "l": state.t("cfg.sandbox_engine.docker", &[]) },
+                { "v": "bwrap", "l": state.t("cfg.sandbox_engine.bwrap", &[]) },
+                { "v": "wsl-bwrap", "l": state.t("cfg.sandbox_engine.wsl_bwrap", &[]) }
+            ]
+        })
+    } else if cfg!(target_os = "windows") {
+        json!({
+            "choix": [
+                { "v": "docker", "l": state.t("cfg.sandbox_engine.docker", &[]) },
+                { "v": "wsl-bwrap", "l": state.t("cfg.sandbox_engine.wsl_bwrap", &[]) }
+            ]
+        })
+    } else {
+        json!({
+            "choix": [
+                { "v": "docker", "l": state.t("cfg.sandbox_engine.docker", &[]) }
+            ]
+        })
+    };
     if is_project_scope {
         champs.extend([
-            field("bac:moteur", "cfg.group.sandbox", "cfg.sandbox_engine.label", &state.t("cfg.sandbox_engine.help", &[]), "choix", with_default(get_val(&bac, "moteur"), "docker"), Some(with_default(get_val(&bac_global, "moteur"), "docker")), json!({
-                "choix": [
-                    { "v": "docker", "l": state.t("cfg.sandbox_engine.docker", &[]) },
-                    { "v": "wsl-bwrap", "l": state.t("cfg.sandbox_engine.wsl_bwrap", &[]) }
-                ]
-            })),
+            field("bac:moteur", "cfg.group.sandbox", "cfg.sandbox_engine.label", &state.t("cfg.sandbox_engine.help", &[]), "choix", with_default(get_val(&bac, "moteur"), "docker"), Some(with_default(get_val(&bac_global, "moteur"), "docker")), engine_choices),
             field("bac:wslDistro", "cfg.group.sandbox", "cfg.sandbox_wsl_distro.label", &state.t("cfg.sandbox_wsl_distro.help", &[]), "texte", with_default(get_val(&bac, "wslDistro"), "rebound-sandbox"), Some(with_default(get_val(&bac_global, "wslDistro"), "rebound-sandbox")), json!({})),
             field("bac:wslReseau", "cfg.group.sandbox", "cfg.sandbox_wsl_net.label", &state.t("cfg.sandbox_wsl_net.help", &[]), "choix", with_default(get_val(&bac, "wslReseau"), "none"), Some(with_default(get_val(&bac_global, "wslReseau"), "none")), json!({
                 "choix": [
@@ -1212,12 +1231,7 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
             field("bac:superviseur.demarrageWindows", "cfg.group.auto", "cfg.win_startup.label", &state.t("cfg.win_startup.help", &[]), "oui-non", with_default(get_val(&bac, "superviseur.demarrageWindows"), "True"), None, json!({})),
             field("easy:ui.trayIcon", "cfg.group.auto", "cfg.tray_icon.label", &state.t("cfg.tray_icon.help", &[]), "oui-non", with_default(get_val(&easy, "ui.trayIcon"), "True"), None, json!({})),
             field("bac:dossierTravail", "cfg.group.sandbox", "cfg.work_dir.label", &state.t("cfg.work_dir.help", &[]), "dossier", get_val(&bac, "dossierTravail"), None, json!({})),
-            field("bac:moteur", "cfg.group.sandbox", "cfg.sandbox_engine.label", &state.t("cfg.sandbox_engine.help", &[]), "choix", with_default(get_val(&bac, "moteur"), "docker"), None, json!({
-                "choix": [
-                    { "v": "docker", "l": state.t("cfg.sandbox_engine.docker", &[]) },
-                    { "v": "wsl-bwrap", "l": state.t("cfg.sandbox_engine.wsl_bwrap", &[]) }
-                ]
-            })),
+            field("bac:moteur", "cfg.group.sandbox", "cfg.sandbox_engine.label", &state.t("cfg.sandbox_engine.help", &[]), "choix", with_default(get_val(&bac, "moteur"), "docker"), None, engine_choices),
             field("bac:wslDistro", "cfg.group.sandbox", "cfg.sandbox_wsl_distro.label", &state.t("cfg.sandbox_wsl_distro.help", &[]), "texte", with_default(get_val(&bac, "wslDistro"), "rebound-sandbox"), None, json!({})),
             field("bac:wslReseau", "cfg.group.sandbox", "cfg.sandbox_wsl_net.label", &state.t("cfg.sandbox_wsl_net.help", &[]), "choix", with_default(get_val(&bac, "wslReseau"), "none"), None, json!({
                 "choix": [
@@ -1422,6 +1436,15 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
         .map(crate::config::canonical_project_display)
         .unwrap_or_default();
 
+    let configured_mcp_set: std::collections::HashSet<String> =
+        effective_mcp.keys().cloned().collect();
+    let computer_use_presets = crate::mcp_hub::computer_use_presets_ui(&configured_mcp_set);
+    let computer_use_env = json!({
+        "interactiveDesktop": crate::platform::has_interactive_desktop(),
+        "ocrEngine": crate::mcp_hub::local_ocr_engine_name(),
+        "os": std::env::consts::OS,
+    });
+
     Json(json!({
         "version": APP_VERSION,
         "scope": if is_project_scope { "project" } else { "global" },
@@ -1441,6 +1464,8 @@ fn handle_ui_config(state: &UiState, query: &HashMap<String, String>) -> Respons
         "hostTasks": host_tasks,
         "mcpServers": mcp_servers,
         "discoveredMcpServers": discovered_mcp_servers,
+        "computerUsePresets": computer_use_presets,
+        "computerUseEnv": computer_use_env,
         "lspServers": lsp_servers,
         "detectedLspServers": detected_lsp_servers,
     }))
@@ -1466,7 +1491,7 @@ fn set_nested(obj: &mut Map<String, Value>, dotted: &str, val: Value) {
 
 async fn sync_live_project_settings(state: &UiState, target_project: Option<&Path>) {
     let target_norm = target_project.map(crate::config::normalize_project_key);
-    let bac_global = load_json_object(&state.repo_root.join("bac-a-sable").join("config.json"));
+    let bac_global = load_json_object(&crate::config::sandbox_config_file());
     let bac_global_wt = bac_global
         .get("worktreeParSeance")
         .and_then(|v| v.as_bool())
@@ -1699,7 +1724,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
 
     let mut easy = load_json_object(&config_file());
     let mut proj_patch_entries: Vec<(String, Value)> = Vec::new();
-    let bac_path = state.repo_root.join("bac-a-sable").join("config.json");
+    let bac_path = crate::config::sandbox_config_file();
     let mut bac = load_json_object(&bac_path);
     let mut touched_easy = false;
     let mut touched_bac = false;
@@ -1866,7 +1891,7 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
                 Some(Value::String(raw.to_string()))
             } else if rest == "moteur" {
                 let raw = s.trim();
-                if !matches!(raw, "docker" | "wsl-bwrap") {
+                if !matches!(raw, "docker" | "bwrap" | "wsl-bwrap") {
                     let lbl = state.t("cfg.sandbox_engine.label", &[]);
                     errors.push(state.t("err.field_unknown_choice", &[("label", lbl), ("val", raw.to_string())]));
                     continue;
@@ -1970,6 +1995,9 @@ async fn handle_ui_save_settings(state: &UiState, body: &Bytes) -> Response {
         }
     }
     if touched_bac {
+        if let Some(parent) = bac_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         if bac_path.is_file() {
             let _ = fs::copy(&bac_path, bac_path.with_extension("json.bak"));
         }
@@ -2458,7 +2486,9 @@ async fn handle_ui_film_upload(
 async fn encode_vfr_h264(dir: &Path) -> Result<String> {
     let source = dir.join("source");
     let output = dir.join("film.mp4");
-    let mut probe_cmd = Command::new("ffprobe");
+    let ffprobe_bin = crate::platform::resolve_command("ffprobe", &[]).unwrap_or_else(|| "ffprobe".to_string());
+    let ffmpeg_bin = crate::platform::resolve_command("ffmpeg", &[]).unwrap_or_else(|| "ffmpeg".to_string());
+    let mut probe_cmd = Command::new(&ffprobe_bin);
     probe_cmd
         .args([
             "-v",
@@ -2500,7 +2530,7 @@ async fn encode_vfr_h264(dir: &Path) -> Result<String> {
 
     let mut last_err = String::new();
     for (enc, opts) in encoders {
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = Command::new(&ffmpeg_bin);
         cmd.args(["-v", "error", "-y", "-fflags", "+genpts", "-i"])
             .arg(&source)
             .args(["-an", "-vf", &vf, "-fps_mode", "vfr", "-c:v", enc])
@@ -3211,6 +3241,53 @@ async fn handle_ui_action(state: &UiState, body: &Bytes) -> Response {
                 "recharger": true,
                 "count": count,
                 "message": state.t("srv.act.mcp_imported", &[("count", count.to_string())])
+            }))
+            .into_response()
+        }
+        "installer-preset-mcp" => {
+            let id = b.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let project = b.get("project").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let policy = match b.get("policy").and_then(|v| v.as_str()).unwrap_or("ask").trim() {
+                "auto" => "auto",
+                "deny" => "deny",
+                _ => "ask",
+            };
+            let Some(mut srv_cfg) = crate::mcp_hub::computer_use_preset_config(&id) else {
+                return Json(json!({ "ok": false, "message": state.t("srv.err.mcp_preset_not_found", &[("name", id)]) })).into_response();
+            };
+            srv_cfg.enabled = true;
+            srv_cfg.policy = policy.to_string();
+            let val = serde_json::to_value(&srv_cfg).unwrap_or_else(|_| json!({}));
+            if let Some(proj) = project {
+                let nm = id.clone();
+                let _ = crate::config::update_project_overrides(Path::new(proj), |m| {
+                    let ms = m.entry("mcpServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
+                    if !ms.is_object() {
+                        *ms = Value::Object(Map::new());
+                    }
+                    if let Some(map) = ms.as_object_mut() {
+                        map.insert(nm, val);
+                    }
+                });
+            } else {
+                let mut cfg = load_config();
+                let ms = cfg.entry("mcpServers".to_string()).or_insert_with(|| Value::Object(Map::new()));
+                if !ms.is_object() {
+                    *ms = Value::Object(Map::new());
+                }
+                if let Some(map) = ms.as_object_mut() {
+                    map.insert(id.clone(), val);
+                }
+                let mut patch = Map::new();
+                if let Some(m) = cfg.get("mcpServers") {
+                    patch.insert("mcpServers".into(), m.clone());
+                }
+                let _ = crate::config::save_config_patch(patch);
+            }
+            Json(json!({
+                "ok": true,
+                "recharger": true,
+                "message": state.t("srv.act.mcp_preset_added", &[("name", id)])
             }))
             .into_response()
         }

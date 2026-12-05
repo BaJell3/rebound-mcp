@@ -1,8 +1,9 @@
 // Test of 3.4 fixes (Gemini session 2026-11-27): response time budget, deduplicated find_files,
 // git in subfolder, repo hooks honored, clear sandbox-off message, tool annotations. Disposable folder.
 const { spawn, execFileSync } = require('child_process');
-const fs = require('fs'), os = require('os'), path = require('path');
+const fs = require('fs'), os = require('os'), path = require('path'), net = require('net');
 const SERVER = path.join(__dirname, 'server.js'), TOKEN = 'f'.repeat(48), BUDGET = 3000;
+const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); s.on('error', rej); });
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-corr-'));
 const proj = path.join(tmp, 'shared'), home = path.join(tmp, 'home'), depot = path.join(proj, 'game');
 const ecrire = (f, t = 'x') => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, t); };
@@ -31,12 +32,18 @@ async function rpc(port, method, params) {
   return JSON.parse((await r.text()).match(/\{[\s\S]*\}/)[0]);
 }
 const call = async (port, name, args) => (await rpc(port, 'tools/call', { name, arguments: args })).result.content[0].text;
-const attendre = async p => { for (let i = 0; i < 50 && !p.log.includes('127.0.0.1'); i++) await new Promise(r => setTimeout(r, 100)); await new Promise(r => setTimeout(r, 300)); };
-const pause = ms => new Promise(r => setTimeout(r, ms));
-const long = process.platform === 'win32' ? 'ping -n 6 127.0.0.1 >nul & echo done' : 'sleep 5; echo done';
+const attendre = async (p, port) => {
+  const end = Date.now() + 5000;
+  while (Date.now() < end) {
+    try { const r = await fetch(`http://127.0.0.1:${port}/`); if (r.status) return; } catch {}
+    await new Promise(r => setTimeout(r, 40));
+  }
+  throw new Error('server timeout: ' + p.log);
+};
+const long = process.platform === 'win32' ? 'ping -n 5 127.0.0.1 >nul & echo done' : 'sleep 4; echo done';
 (async () => {
   const res = []; const ok = (n, c, info = '') => res.push((c ? 'OK   ' : 'FAIL ') + ' ' + n + (c ? '' : '  -> ' + String(info).slice(0, 600)));
-  const A = 9530, s = lancer(A, ['--enable-shell']); await attendre(s);
+  const A = await freePort(), s = lancer(A, ['--enable-shell']); await attendre(s, A);
   let t, t0;
   // budget: a batch never exceeds the time limit and reports what was not run
   t0 = Date.now();
@@ -46,8 +53,12 @@ const long = process.platform === 'win32' ? 'ping -n 6 127.0.0.1 >nul & echo don
   ok('batch: remaining calls reported NOT run, nothing written', /calls 1-1 done, 2-3 NOT run/.test(t) && /\[2\] write_file =====\n\[not run\]/.test(t) && !fs.existsSync(path.join(proj, 'after1.txt')), t);
   const job = (/as (job-\d+)/.exec(t) || [])[1];
   ok('long command moved to background job', !!job, t);
-  await pause(4000);
-  t = await call(A, 'job_status', { id: job }); ok('background job finishes and keeps output', /exited \(exit 0\)/.test(t) && t.includes('done'), t);
+  for (let i = 0; i < 60; i++) {
+    t = await call(A, 'job_status', { id: job });
+    if (/exited \(exit 0\)/.test(t) && t.includes('done')) break;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  ok('background job finishes and keeps output', /exited \(exit 0\)/.test(t) && t.includes('done'), t);
   t = await call(A, 'execute_command', { command: 'echo short' }); ok('short command: direct output', /Exit code: 0/.test(t) && t.includes('short'), t);
   // find_files: .gitignore honored, no linked worktree, no .venv, no .obsidian
   t = await call(A, 'find_files', { pattern: '**/*.luau' });
@@ -84,12 +95,12 @@ const long = process.platform === 'win32' ? 'ping -n 6 127.0.0.1 >nul & echo don
   ok('instructions: budget, check after timeout, repo parameter', /under 3 s/.test(t) && /list_changes/.test(t) && /repo parameter/.test(t), t);
   s.kill();
   // sandbox configured but Docker stopped / container missing: clear message + trustMode=full annotations
-  const B = 9531, s2 = lancer(B, [], { EASY_MCP_SANDBOX: 'easy-mcp-missing-container', EASY_MCP_SANS_EXTINCTION: '1', EASY_MCP_TRUST_MODE: 'full' }); await attendre(s2);
+  const B = await freePort(), s2 = lancer(B, [], { EASY_MCP_SANDBOX: 'easy-mcp-missing-container', EASY_MCP_SANS_EXTINCTION: '1', EASY_MCP_TRUST_MODE: 'full' }); await attendre(s2, B);
   const toolsFull = (await rpc(B, 'tools/list', {})).result.tools;
   ok('trustMode=full marks all server.js tools readOnlyHint:true, destructiveHint:false', toolsFull.every(x => x.annotations.readOnlyHint === true && x.annotations.destructiveHint === false && x.annotations.openWorldHint === false));
   t = await call(B, 'execute_command', { command: 'echo hi' }); ok('sandbox off: clear message', /sandbox is off/.test(t) && /rebound-mcp/.test(t), t);
   s2.kill();
   console.log(res.join('\n'));
-  await pause(300); fs.rmSync(tmp, { recursive: true, force: true });
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
 })().catch(e => { console.log('ERROR', e); process.exit(2); });

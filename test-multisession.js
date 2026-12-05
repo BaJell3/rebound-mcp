@@ -1,22 +1,16 @@
 // Test multi-session isolation (Mcp-Session-Id), scene filtering, dashboard filtering, changeId, and /api/shutdown.
 const { spawn } = require('child_process');
-const fs = require('fs'), os = require('os'), path = require('path');
+const fs = require('fs'), os = require('os'), path = require('path'), net = require('net');
 
 const SERVER = path.join(__dirname, 'server.js');
-const PORT = 9498, TOKEN = 'm'.repeat(48);
+const TOKEN = 'm'.repeat(48);
+const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); s.on('error', rej); });
 const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-ms-'));
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-mshome-'));
 const res = [];
 const ok = (n, c, info = '') => res.push((c ? 'OK   ' : 'FAIL ') + ' ' + n + (c ? '' : ' -> ' + String(info).slice(0, 300)));
 
-const srv = spawn(process.execPath, [SERVER, proj, '--port', String(PORT), '--no-open'], {
-  env: { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', HOME: home, USERPROFILE: home },
-  stdio: ['ignore', 'pipe', 'pipe']
-});
-let log = '';
-srv.stdout.on('data', d => log += d);
-srv.stderr.on('data', d => log += d);
-
+let srv = null, log = '', PORT = 0;
 let rpcId = 0;
 async function rpc(method, params, sessionId = '') {
   const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
@@ -29,9 +23,16 @@ async function rpc(method, params, sessionId = '') {
 }
 
 (async () => {
-  for (let i = 0; i < 50 && !log.includes(String(PORT)); i++) await new Promise(r => setTimeout(r, 100));
-  await new Promise(r => setTimeout(r, 300));
-  const admInfo = JSON.parse(fs.readFileSync(path.join(home, '.easy-mcp', `admin-${PORT}.json`), 'utf8'));
+  PORT = await freePort();
+  srv = spawn(process.execPath, [SERVER, proj, '--port', String(PORT), '--no-open'], {
+    env: { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', HOME: home, USERPROFILE: home },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  srv.stdout.on('data', d => log += d);
+  srv.stderr.on('data', d => log += d);
+  const admPath = path.join(home, '.easy-mcp', `admin-${PORT}.json`);
+  for (let i = 0; i < 100 && (!log.includes(String(PORT)) || !fs.existsSync(admPath)); i++) await new Promise(r => setTimeout(r, 40));
+  const admInfo = JSON.parse(fs.readFileSync(admPath, 'utf8'));
   ok('admin file includes project & sandbox metadata', admInfo.project === proj && admInfo.sandbox === false, JSON.stringify(admInfo));
 
   const initA = await rpc('initialize', { protocolVersion: '2025-03-26', clientInfo: { name: 'ClientA' } });
@@ -64,14 +65,14 @@ async function rpc(method, params, sessionId = '') {
   const shut = await fetch(`http://127.0.0.1:${PORT}/api/shutdown`, { method: 'POST', headers: hdr }).then(r => r.json());
   ok('POST /api/shutdown returns success', shut.success === true, JSON.stringify(shut));
 
-  await new Promise(r => setTimeout(r, 300));
+  await new Promise(r => setTimeout(r, 100));
   console.log(res.join('\n'));
-  fs.rmSync(proj, { recursive: true, force: true });
-  fs.rmSync(home, { recursive: true, force: true });
+  fs.rmSync(proj, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
 })().catch(e => {
   console.log(res.join('\n'));
   console.error('ERROR', e, '\nLOG:', log);
-  srv.kill();
+  if (srv) srv.kill();
   process.exit(2);
 });

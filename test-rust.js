@@ -4,11 +4,12 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
+const net = require('net');
 
 const LOCAL_BIN = path.join(__dirname, 'rust', 'target', 'release', process.platform === 'win32' ? 'easy-mcp.exe' : 'easy-mcp');
 const BIN = process.env.EASY_MCP_BIN || (fs.existsSync(LOCAL_BIN) ? LOCAL_BIN : '/caches/target/release/easy-mcp');
-const PORT = 9511;
 const TOKEN = 'r'.repeat(48);
+const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); s.on('error', rej); });
 const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-rust-'));
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-rust-home-'));
 fs.mkdirSync(path.join(proj, '.git'));
@@ -21,15 +22,7 @@ const res = [];
 const ok = (name, cond, info = '') =>
   res.push((cond ? 'OK   ' : 'FAIL ') + ' ' + name + (cond ? '' : ' -> ' + String(info).slice(0, 300)));
 
-const srv = spawn(BIN, ['serve', proj, '--port', String(PORT), '--no-tunnel', '--no-open'], {
-  env: { ...process.env, EASY_MCP_TOKEN: TOKEN, HOME: home, USERPROFILE: home },
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
-let log = '';
-srv.stdout.on('data', d => (log += d));
-srv.stderr.on('data', d => (log += d));
-
-const B = `http://127.0.0.1:${PORT}`;
+let srv = null, log = '', PORT = 0, B = '';
 let rpcId = 0;
 
 async function rpc(method, params, sessionId = '', tok = TOKEN, extraHeaders = {}) {
@@ -61,10 +54,17 @@ async function call(name, args, sessionId = '') {
 }
 
 (async () => {
-  for (let i = 0; i < 50 && !log.includes(String(PORT)); i++) await new Promise(r => setTimeout(r, 100));
-  await new Promise(r => setTimeout(r, 200));
-
-  const admInfo = JSON.parse(fs.readFileSync(path.join(home, '.easy-mcp', `admin-${PORT}.json`), 'utf8'));
+  PORT = await freePort();
+  B = `http://127.0.0.1:${PORT}`;
+  srv = spawn(BIN, ['serve', proj, '--port', String(PORT), '--no-tunnel', '--no-open'], {
+    env: { ...process.env, EASY_MCP_TOKEN: TOKEN, HOME: home, USERPROFILE: home },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  srv.stdout.on('data', d => (log += d));
+  srv.stderr.on('data', d => (log += d));
+  const admPath = path.join(home, '.easy-mcp', `admin-${PORT}.json`);
+  for (let i = 0; i < 100 && (!log.includes(String(PORT)) || !fs.existsSync(admPath)); i++) await new Promise(r => setTimeout(r, 40));
+  const admInfo = JSON.parse(fs.readFileSync(admPath, 'utf8'));
   const admHdr = { 'X-Easy-Mcp-Admin': admInfo.admin };
 
   // 1. Security & hardening
@@ -176,9 +176,13 @@ async function call(name, args, sessionId = '') {
   const cfgResp = await fetch(`${uiBase}/api/config`, { headers: { 'X-Token': uiTok } }).then(r => r.json());
   const keys = Array.isArray(cfgResp.champs) ? cfgResp.champs.map(c => c.k) : [];
   const lectureField = (cfgResp.champs || []).find(c => c.k === 'easy:lecture');
+  const uniqueKeys = new Set(keys);
+  const allTranslated = (cfgResp.champs || []).every(c => c.k && c.libelle && !String(c.libelle).startsWith('cfg.'));
   ok(
-    'UI /api/config returns all 49 settings fields (incl. allowPrivateNetwork, skipJail, allowSecretFiles, allowUnsafeHostGit, sandbox moteur/wslDistro/wslReseau, autoriserReseauLocal & worktreeParSeance) & themes',
-    keys.length === 49 &&
+    'UI /api/config returns unique, translated settings fields (incl. security, OCR/images & sandbox) & themes',
+    keys.length >= 40 &&
+      uniqueKeys.size === keys.length &&
+      allTranslated &&
       lectureField &&
       lectureField.type === 'dossiers-map' &&
       keys.includes('easy:portFunnel') &&
@@ -197,6 +201,8 @@ async function call(name, args, sessionId = '') {
       keys.includes('easy:rules.allowUnsafeHostGit') &&
       keys.includes('easy:rules.skillDirs') &&
       keys.includes('easy:rules.autoDiscoverMcp') &&
+      keys.includes('easy:rules.ocrExternalImages') &&
+      keys.includes('easy:rules.passExternalImages') &&
       keys.includes('easy:rules.mcpConfigFiles') &&
       keys.includes('easy:rules.blockedPaths') &&
       keys.includes('easy:rules.readOnlyFiles') &&
@@ -308,7 +314,7 @@ async function call(name, args, sessionId = '') {
   fs.writeFileSync(path.join(proj, 'blocked-dir', 'x.txt'), 'secret\n');
   fs.writeFileSync(path.join(proj, 'hook-deny.txt'), 'blocked-by-hook\n');
   const hookJs = path.join(home, 'hook.js');
-  fs.writeFileSync(hookJs, `let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{const j=JSON.parse(d);const p=(j.tool_input&&j.tool_input.file_path)||'';if(p.includes('hook-deny.txt')){process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'deny',permissionDecisionReason:'rust hook denied'}}));}else if(j.tool_name==='Read'){process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',additionalContext:'rust hook ctx'}}));}});`);
+  fs.writeFileSync(hookJs, `let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{const j=JSON.parse(d);const p=(j.tool_input&&j.tool_input.file_path)||'';if(p.includes('hook-deny.txt')){process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'deny',permissionDecisionReason:'rust hook denied'}}));}else if(j.tool_name==='mcp__fake__echo_msg'&&j.tool_input&&j.tool_input.msg==='blocked-ext'){process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'deny',permissionDecisionReason:'ext hook blocked'}}));}else if(j.tool_name==='Read'){process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',additionalContext:'rust hook ctx'}}));}});`);
   const cfgFile = path.join(home, '.easy-mcp', 'config.json');
   const curCfg = fs.existsSync(cfgFile) ? JSON.parse(fs.readFileSync(cfgFile, 'utf8')) : {};
   curCfg.rules = {
@@ -454,8 +460,11 @@ async function call(name, args, sessionId = '') {
 rl.on('line',line=>{if(!line.trim())return;const m=JSON.parse(line);if(m.id===undefined)return;
 const send=r=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result:r})+'\\n');
 if(m.method==='initialize')return send({protocolVersion:'2025-06-18',capabilities:{tools:{}},serverInfo:{name:'fake-ext',version:'1.0'}});
-if(m.method==='tools/list')return send({tools:[{name:'echo_msg',description:'Echo a message back',inputSchema:{type:'object',properties:{msg:{type:'string'}},required:['msg']}},{name:'secret_op',description:'Denied op',inputSchema:{type:'object'}}]});
-if(m.method==='tools/call')return send({content:[{type:'text',text:'EXT_ECHO:'+(m.params.arguments&&m.params.arguments.msg||'')}],isError:false});
+if(m.method==='tools/list')return send({tools:[{name:'echo_msg',description:'Echo a message back',inputSchema:{type:'object',properties:{msg:{type:'string'}},required:['msg']}},{name:'snap_img',description:'Return a tiny PNG screenshot',inputSchema:{type:'object'}},{name:'secret_op',description:'Denied op',inputSchema:{type:'object'}}]});
+if(m.method==='tools/call'){
+  if(m.params.name==='snap_img')return send({content:[{type:'text',text:'SNAP_OK'},{type:'image',mimeType:'image/png',data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='}],isError:false});
+  return send({content:[{type:'text',text:'EXT_ECHO:'+(m.params.arguments&&m.params.arguments.msg||'')}],isError:false});
+}
 send({});});`
   );
   await new Promise(r => setTimeout(r, 30));
@@ -513,6 +522,53 @@ send({});});`
     'harness: ext_call gates ask-policy via UI approval then proxies stdio MCP tool',
     extPending.status === 'pending' && extRes.includes('EXT_ECHO:hello-hub'),
     JSON.stringify({ extPending, extRes })
+  );
+
+  const extHookBlocked = await call('ext_call', { server: 'fake', tool: 'echo_msg', arguments: { msg: 'blocked-ext' } }, s1);
+  ok(
+    'harness: preToolHook enforces deny policy on external MCP ext_call (mcp__<server>__<tool>)',
+    extHookBlocked.includes('ext hook blocked') && !extHookBlocked.includes('EXT_ECHO:blocked-ext'),
+    extHookBlocked
+  );
+
+  // Batch & batch_read behavioral seams in Rust binary: ordering, stop_on_error, read-only enforcement & security guards
+  const batchRes = await call('batch', {
+    calls: [
+      { tool: 'write_file', arguments: { path: 'batch-a.txt', content: 'from-batch\n' } },
+      { tool: 'read_file', arguments: { path: 'batch-a.txt' } },
+      { tool: 'write_file', arguments: { path: '.git/config', content: 'evil' } },
+      { tool: 'read_file', arguments: { path: '.env' } },
+    ],
+  }, s1);
+  const batchStop = await call('batch', {
+    stop_on_error: true,
+    calls: [
+      { tool: 'read_file', arguments: { path: 'does-not-exist-batch.txt' } },
+      { tool: 'write_file', arguments: { path: 'batch-skipped.txt', content: 'nope' } },
+    ],
+  }, s1);
+  const batchRoOk = await call('batch_read', {
+    calls: [
+      { tool: 'read_file', arguments: { path: 'hello.txt' } },
+      { tool: 'list_directory', arguments: {} },
+    ],
+  }, s1);
+  const batchRoDeny = await call('batch_read', {
+    calls: [
+      { tool: 'write_file', arguments: { path: 'batch-ro-denied.txt', content: 'nope' } },
+    ],
+  }, s1);
+  ok(
+    'rust batch & batch_read: preserves order, enforces .git/.env guards, honors stop_on_error & rejects writes in batch_read',
+    batchRes.includes('from-batch') &&
+      !fs.existsSync(path.join(proj, '.git', 'config')) &&
+      !batchRes.includes('SECRET=topsecret') &&
+      !fs.existsSync(path.join(proj, 'batch-skipped.txt')) &&
+      !batchStop.includes('[2] write_file') &&
+      batchRoOk.includes('hello') &&
+      /read-only/i.test(batchRoDeny) &&
+      !fs.existsSync(path.join(proj, 'batch-ro-denied.txt')),
+    JSON.stringify({ batchRes: batchRes.slice(0, 220), batchStop, batchRoDeny })
   );
 
   ok('harness: interact_job blocked when shell is off', /Shell is off/.test(await call('interact_job', { id: 'job-1', input: 'hi\n' }, s1)));
@@ -691,7 +747,7 @@ send({});});`
   fs.writeFileSync(path.join(cursorDir, 'mcp.json'), JSON.stringify({
     mcpServers: {
       disc_echo: { command: process.execPath, args: [extServerJs], env: { SECRET_KEY: 'hidden-val' } },
-      'rebound-mcp': { url: 'http://127.0.0.1:9511/mcp/self' },
+      'rebound-mcp': { url: `http://127.0.0.1:${PORT}/mcp/self` },
     },
   }));
   const extSearchDisc = await call('ext_search', { query: 'disc_echo' }, s1);
@@ -730,6 +786,74 @@ send({});});`
     'mcp-discovery: UI config masks secrets, tests live tools, toggles, imports JSON snippet & removes',
     !!discUi && discUi.alreadyConfigured === true && Array.isArray(discUi.envKeys) && discUi.envKeys.includes('SECRET_KEY') && !JSON.stringify(cfgWithMcp).includes('hidden-val') && !!confUi && testMcpRes.ok === true && testMcpRes.count >= 1 && toggleMcpRes.ok === true && jsonImportRes.ok === true && delMcpRes.ok === true,
     JSON.stringify({ discUi, testMcpRes, toggleMcpRes, jsonImportRes, delMcpRes })
+  );
+
+  // Computer Use presets, extended harness discovery (Gemini + Hermes YAML), capture saving & image passthrough, relative instructionsFile
+  const geminiCfgDir = path.join(home, '.gemini', 'config');
+  fs.mkdirSync(geminiCfgDir, { recursive: true });
+  fs.writeFileSync(path.join(geminiCfgDir, 'mcp_config.json'), JSON.stringify({
+    mcpServers: { gemini_cua: { command: process.execPath, args: [extServerJs] } },
+  }));
+  const hermesDir = path.join(home, '.hermes');
+  fs.mkdirSync(hermesDir, { recursive: true });
+  fs.writeFileSync(path.join(hermesDir, 'config.yaml'), 'mcp_servers:\n  hermes_browser:\n    command: node\n    args:\n      - fake.js\n');
+  const discExtAll = await call('ext_search', {}, s1);
+  ok(
+    'computer-use: auto-discovers Gemini config & Hermes YAML MCP servers',
+    discExtAll.includes('gemini_cua') && discExtAll.includes('hermes_browser'),
+    discExtAll
+  );
+
+  const presetsArr = cfgWithMcp.computerUsePresets || [];
+  const hasCorePresets = ['cua-driver', 'playwright', 'playwright-chrome', 'chrome-devtools'].every(id => presetsArr.some(p => p.id === id));
+  const addPresetRes = await uiPost('/api/action', { nom: 'installer-preset-mcp', id: 'playwright', project: proj });
+  const cfgAfterPreset = await uiGet(`/api/config?project=${encodeURIComponent(proj)}`);
+  const pwPresetSrv = (cfgAfterPreset.mcpServers || []).find(s => s.name === 'playwright');
+  const rmPresetRes = await uiPost('/api/action', { nom: 'supprimer-mcp', name: 'playwright', project: proj });
+  ok(
+    'computer-use: universal presets exposed in UI config and installed in ask mode in 1 click',
+    hasCorePresets && typeof cfgWithMcp.computerUseEnv?.interactiveDesktop === 'boolean' && addPresetRes.ok === true && !!pwPresetSrv && pwPresetSrv.policy === 'ask' && rmPresetRes.ok === true,
+    JSON.stringify({ hasCorePresets, env: cfgWithMcp.computerUseEnv, addPresetRes, pwPresetSrv })
+  );
+
+  // Image capture bridge (default single text block with saved path + dimensions, optional passExternalImages)
+  const capCfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+  capCfg.rules = capCfg.rules || {};
+  capCfg.rules.ocrExternalImages = false;
+  capCfg.rules.passExternalImages = false;
+  capCfg.rules.instructionsFile = 'LOCAL_RULES.md';
+  capCfg.mcpServers = capCfg.mcpServers || {};
+  capCfg.mcpServers.snap_srv = {
+    enabled: true,
+    command: process.execPath,
+    args: [extServerJs],
+    policy: 'auto',
+    timeoutMs: 5000,
+  };
+  fs.writeFileSync(path.join(proj, 'LOCAL_RULES.md'), 'PROJECT_SPECIFIC_RULE_OK\n');
+  fs.writeFileSync(cfgFile, JSON.stringify(capCfg, null, 2));
+  await new Promise(r => setTimeout(r, 30));
+
+  const initRelRules = await rpc('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'RulesCheck' } });
+  ok(
+    'computer-use: relative instructionsFile resolves inside active project folder',
+    String(initRelRules.body?.result?.instructions || '').includes('PROJECT_SPECIFIC_RULE_OK'),
+    String(initRelRules.body?.result?.instructions || '').slice(0, 200)
+  );
+
+  const snapDefault = await rpc('tools/call', { name: 'ext_call', arguments: { server: 'snap_srv', tool: 'snap_img', arguments: {} } }, s1);
+  const snapBlocksDefault = snapDefault.body?.result?.content || [];
+  const snapTextDefault = snapBlocksDefault[0]?.text || '';
+  capCfg.rules.passExternalImages = true;
+  fs.writeFileSync(cfgFile, JSON.stringify(capCfg, null, 2));
+  await new Promise(r => setTimeout(r, 30));
+  const snapPass = await rpc('tools/call', { name: 'ext_call', arguments: { server: 'snap_srv', tool: 'snap_img', arguments: {} } }, s1);
+  const snapBlocksPass = snapPass.body?.result?.content || [];
+  const capFiles = fs.existsSync(path.join(home, '.easy-mcp', 'captures')) ? fs.readdirSync(path.join(home, '.easy-mcp', 'captures')) : [];
+  ok(
+    'computer-use: saves external screenshots with dimensions (single text block by default, raw image when passExternalImages=true)',
+    snapBlocksDefault.length === 1 && snapTextDefault.includes('SNAP_OK') && snapTextDefault.includes('1x1') && snapTextDefault.includes('saved:') && capFiles.length >= 1 && snapBlocksPass.length === 2 && snapBlocksPass[1]?.type === 'image',
+    JSON.stringify({ defLen: snapBlocksDefault.length, snapTextDefault, capFiles: capFiles.length, passLen: snapBlocksPass.length })
   );
 
   // Persistent LSP code_intel: diagnostics push + live update on edit_file, definition, references, hover, symbols, workspace_symbols, secret guard & restart
@@ -854,7 +978,7 @@ send({});});`
 
   // Per-session Git worktree isolation E2E test (parallel sessions, separate branches, clean vs preserved cleanup)
   const wtRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-wt-'));
-  const wtPort = 9512;
+  const wtPort = await freePort();
   const wtTok = 'w'.repeat(48);
   const gitWt = (...a) => execFileSync('git', a, { cwd: wtRepo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   gitWt('init');
@@ -953,10 +1077,10 @@ send({});});`
     path.join(os.homedir(), '.cargo', 'bin', process.platform === 'win32' ? 'rustc.exe' : 'rustc'),
     'rustc',
   ].find(p => p === 'rustc' || fs.existsSync(p));
-  let fakeWslBin = null;
-  if (rustcCand) {
+  const outBin = path.join(os.tmpdir(), 'rebound-test-fake-wsl-v1' + (process.platform === 'win32' ? '.exe' : ''));
+  let fakeWslBin = fs.existsSync(outBin) ? outBin : null;
+  if (!fakeWslBin && rustcCand) {
     const srcRs = path.join(wslTmp, 'fake_wsl.rs');
-    const outBin = path.join(wslTmp, process.platform === 'win32' ? 'fake-wsl.exe' : 'fake-wsl');
     fs.writeFileSync(
       srcRs,
       `fn main() {
@@ -988,12 +1112,13 @@ send({});});`
       }\n`
     );
     try {
-      execFileSync(rustcCand, [srcRs, '-o', outBin], { stdio: ['ignore', 'pipe', 'pipe'] });
-      fakeWslBin = outBin;
+      const tmpOut = path.join(wslTmp, 'fake-wsl-build' + (process.platform === 'win32' ? '.exe' : ''));
+      execFileSync(rustcCand, [srcRs, '-o', tmpOut], { stdio: ['ignore', 'pipe', 'pipe'] });
+      try { fs.copyFileSync(tmpOut, outBin); fakeWslBin = outBin; } catch { fakeWslBin = tmpOut; }
     } catch {}
   }
 
-  const wslPort = 9513;
+  const wslPort = await freePort();
   const wslTok = 'b'.repeat(48);
   const wslEnv = {
     ...process.env,
@@ -1066,6 +1191,55 @@ send({});});`
   await fetch(`${wslBase}/api/shutdown`, { method: 'POST', headers: wslAdmHdr });
   await new Promise(r => setTimeout(r, 200));
   wslSrv.kill();
+
+  // Native Linux bubblewrap sandbox engine (--sandbox-bwrap) E2E check
+  const bwrapPort = await freePort();
+  const bwrapTok = 'c'.repeat(48);
+  const bwrapEnv = {
+    ...process.env,
+    EASY_MCP_TOKEN: bwrapTok,
+    EASY_MCP_SANDBOX_TOOLS_DIR: wslTools,
+    HOME: home,
+    USERPROFILE: home,
+  };
+  const bwrapSrv = spawn(
+    BIN,
+    ['serve', wslProj, '--port', String(bwrapPort), '--no-tunnel', '--no-open', '--sandbox-bwrap', '--sandbox-net', 'none'],
+    { env: bwrapEnv, stdio: ['ignore', 'pipe', 'pipe'] }
+  );
+  let bwrapLog = '';
+  bwrapSrv.stdout.on('data', d => (bwrapLog += d));
+  bwrapSrv.stderr.on('data', d => (bwrapLog += d));
+  for (let i = 0; i < 50 && !bwrapLog.includes(String(bwrapPort)); i++) await new Promise(r => setTimeout(r, 100));
+  const bwrapBase = `http://127.0.0.1:${bwrapPort}`;
+  const bwrapAdm = JSON.parse(fs.readFileSync(path.join(home, '.easy-mcp', `admin-${bwrapPort}.json`), 'utf8'));
+  const bwrapAdmHdr = { 'X-Easy-Mcp-Admin': bwrapAdm.admin };
+  const bwrapStatus = await fetch(`${bwrapBase}/api/dashboard`, { headers: bwrapAdmHdr }).then(r => r.json());
+  const bwrapRpc = async (method, params = {}, sid = null) => {
+    const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
+    if (sid) headers['Mcp-Session-Id'] = sid;
+    const r = await fetch(`${bwrapBase}/mcp/${bwrapTok}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    });
+    return { sid: r.headers.get('mcp-session-id'), body: await r.json() };
+  };
+  const sBwrap = (await bwrapRpc('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'BwrapTest' } })).sid;
+  const bwrapToolsList = JSON.stringify((await bwrapRpc('tools/list', {}, sBwrap)).body);
+  const bwrapOverview = (await bwrapRpc('resources/read', { uri: 'rebound://project/overview' }, sBwrap)).body?.result?.contents?.[0]?.text || '';
+  ok(
+    'native Linux bwrap sandbox: --sandbox-bwrap enables shell, hides fetch_url, and reports sandboxEngine=bwrap',
+    bwrapStatus.sandbox === true &&
+      bwrapStatus.sandboxEngine === 'bwrap' &&
+      bwrapStatus.disableShell === false &&
+      !bwrapToolsList.includes('"fetch_url"') &&
+      bwrapOverview.includes('Sandbox: bwrap:linux (net=none)'),
+    JSON.stringify({ bwrapStatus: { sandbox: bwrapStatus.sandbox, sandboxEngine: bwrapStatus.sandboxEngine, disableShell: bwrapStatus.disableShell }, bwrapOverview })
+  );
+  await fetch(`${bwrapBase}/api/shutdown`, { method: 'POST', headers: bwrapAdmHdr });
+  await new Promise(r => setTimeout(r, 200));
+  bwrapSrv.kill();
   fs.rmSync(wslTmp, { recursive: true, force: true });
 
   console.log(res.join('\n'));

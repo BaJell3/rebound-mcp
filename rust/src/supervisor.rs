@@ -1,7 +1,5 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 
@@ -9,7 +7,7 @@ use chrono::{DateTime, Duration, Local, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    activity_file, expand_env_vars, find_repo_root, load_json_object, sandbox_state_file,
+    activity_file, expand_env_vars, load_json_object, sandbox_config_file, sandbox_state_file,
     supervisor_log_file, supervisor_state_file,
 };
 use crate::platform::is_process_alive;
@@ -79,7 +77,7 @@ pub fn load_supervisor_settings() -> SupervisorSettings {
     static CACHE: OnceLock<Mutex<Option<SupSettingsCache>>> = OnceLock::new();
     let mut guard = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
     let now = Instant::now();
-    let cfg_path = find_repo_root().join("bac-a-sable").join("config.json");
+    let cfg_path = sandbox_config_file();
 
     if let Some(c) = guard.as_ref() {
         if now.duration_since(c.checked_at) < std::time::Duration::from_secs(2) {
@@ -332,27 +330,35 @@ pub fn ensure_startup_entry(enabled: bool) -> &'static str {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(home) = dirs::home_dir() {
-            let plist = home
-                .join("Library")
-                .join("LaunchAgents")
-                .join("com.easymcp.supervisor.plist");
-            if !enabled {
-                if plist.exists() {
-                    let _ = fs::remove_file(&plist);
-                    return "removed";
+        let home = crate::config::user_home();
+        let agents_dir = home.join("Library").join("LaunchAgents");
+        let plist = agents_dir.join("com.reboundmcp.supervisor.plist");
+        let legacy = agents_dir.join("com.easymcp.supervisor.plist");
+        if !enabled {
+            let mut removed = false;
+            for p in [&plist, &legacy] {
+                if p.exists() && fs::remove_file(p).is_ok() {
+                    removed = true;
                 }
-                return "absent";
             }
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = fs::create_dir_all(plist.parent().unwrap_or(Path::new(".")));
-                let content = format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>com.easymcp.supervisor</string>\n<key>ProgramArguments</key><array><string>{}</string><string>supervisor</string></array>\n<key>RunAtLoad</key><true/>\n</dict></plist>\n",
-                    exe.display()
-                );
-                if fs::write(&plist, content).is_ok() {
-                    return "added";
-                }
+            return if removed { "removed" } else { "absent" };
+        }
+        if legacy.exists() {
+            let _ = fs::remove_file(&legacy);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = fs::create_dir_all(&agents_dir);
+            let exe_xml = exe
+                .display()
+                .to_string()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let content = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>com.reboundmcp.supervisor</string>\n<key>ProgramArguments</key><array><string>{exe_xml}</string><string>supervisor</string></array>\n<key>RunAtLoad</key><true/>\n</dict></plist>\n"
+            );
+            if fs::write(&plist, content).is_ok() {
+                return "added";
             }
         }
         return "absent";
@@ -360,19 +366,26 @@ pub fn ensure_startup_entry(enabled: bool) -> &'static str {
     #[cfg(target_os = "linux")]
     {
         if let Some(cfg) = dirs::config_dir() {
-            let desktop = cfg.join("autostart").join("easy-mcp-supervisor.desktop");
+            let auto_dir = cfg.join("autostart");
+            let desktop = auto_dir.join("rebound-mcp-supervisor.desktop");
+            let legacy = auto_dir.join("easy-mcp-supervisor.desktop");
             if !enabled {
-                if desktop.exists() {
-                    let _ = fs::remove_file(&desktop);
-                    return "removed";
+                let mut removed = false;
+                for p in [&desktop, &legacy] {
+                    if p.exists() && fs::remove_file(p).is_ok() {
+                        removed = true;
+                    }
                 }
-                return "absent";
+                return if removed { "removed" } else { "absent" };
+            }
+            if legacy.exists() {
+                let _ = fs::remove_file(&legacy);
             }
             if let Ok(exe) = std::env::current_exe() {
-                let _ = fs::create_dir_all(desktop.parent().unwrap_or(Path::new(".")));
+                let _ = fs::create_dir_all(&auto_dir);
+                let exe_esc = exe.display().to_string().replace('"', "\\\"");
                 let content = format!(
-                    "[Desktop Entry]\nType=Application\nName=rebound-mcp Supervisor\nExec={} supervisor\nHidden=false\nX-GNOME-Autostart-enabled=true\n",
-                    exe.display()
+                    "[Desktop Entry]\nType=Application\nName=rebound-mcp Supervisor\nExec=\"{exe_esc}\" supervisor\nHidden=false\nX-GNOME-Autostart-enabled=true\n"
                 );
                 if fs::write(&desktop, content).is_ok() {
                     return "added";

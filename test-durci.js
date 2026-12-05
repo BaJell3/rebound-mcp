@@ -1,8 +1,17 @@
 // Test of the hardened Easy MCP: local server, no tunnel, disposable project.
 const { spawn } = require('child_process');
-const fs = require('fs'), os = require('os'), path = require('path'), assert = require('assert');
+const fs = require('fs'), os = require('os'), path = require('path'), net = require('net');
 const SERVER = path.join(__dirname, 'server.js');
-const PORT = 9497, TOKEN = 'a'.repeat(48);
+const TOKEN = 'a'.repeat(48);
+const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); s.on('error', rej); });
+async function waitReady(port, ms = 5000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    try { const r = await fetch(`http://127.0.0.1:${port}/`); if (r.status) return; } catch {}
+    await new Promise(r => setTimeout(r, 40));
+  }
+  throw new Error(`server on port ${port} did not become ready`);
+}
 const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'easymcp-test-'));
 fs.mkdirSync(path.join(proj, '.git')); fs.writeFileSync(path.join(proj, 'hello.txt'), 'hello');
 const registre = path.join(proj, 'registre.json');
@@ -10,22 +19,23 @@ fs.writeFileSync(registre, JSON.stringify({ outils: [
   { nom: 'OutilCite', type: 'script', sert_a: 'x', quand: 'y', mots: 'z', appel: 'a' },
   { nom: 'CarnetCite', type: 'carnet', sert_a: 'x', quand: 'y', appel: 'a' },
   { nom: 'OutilInterne', type: 'script', sert_a: 'x', quand: 'y', appel: 'a' }] }));
-const srv = spawn(process.execPath, [SERVER, proj, '--port', String(PORT)], {
-  env: { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', EASY_MCP_REGISTRE: registre, HOME: proj, USERPROFILE: proj }, stdio: ['ignore', 'pipe', 'pipe'] });
-let log = ''; srv.stdout.on('data', d => log += d); srv.stderr.on('data', d => log += d);
-const B = `http://127.0.0.1:${PORT}`;
-let sid = '', id = 0;
-async function rpc(method, params, tok = TOKEN, extra = {}) {
-  const r = await fetch(`${B}/mcp/${tok}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...(sid ? { 'Mcp-Session-Id': sid } : {}), ...extra },
-    body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) });
-  if (r.headers.get('mcp-session-id')) sid = r.headers.get('mcp-session-id');
-  const t = await r.text(); const m = t.match(/\{[\s\S]*\}/);
-  return { status: r.status, body: m ? JSON.parse(m[0]) : t };
-}
-const call = async (name, args) => { const r = await rpc('tools/call', { name, arguments: args }); return JSON.stringify(r.body); };
+let srv = null, log = '';
 (async () => {
-  for (let i = 0; i < 50 && !log.includes(String(PORT)); i++) await new Promise(r => setTimeout(r, 100));
-  await new Promise(r => setTimeout(r, 300));
+  const PORT = await freePort();
+  srv = spawn(process.execPath, [SERVER, proj, '--port', String(PORT)], {
+    env: { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', EASY_MCP_REGISTRE: registre, HOME: proj, USERPROFILE: proj }, stdio: ['ignore', 'pipe', 'pipe'] });
+  srv.stdout.on('data', d => log += d); srv.stderr.on('data', d => log += d);
+  const B = `http://127.0.0.1:${PORT}`;
+  let sid = '', id = 0;
+  async function rpc(method, params, tok = TOKEN, extra = {}) {
+    const r = await fetch(`${B}/mcp/${tok}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...(sid ? { 'Mcp-Session-Id': sid } : {}), ...extra },
+      body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) });
+    if (r.headers.get('mcp-session-id')) sid = r.headers.get('mcp-session-id');
+    const t = await r.text(); const m = t.match(/\{[\s\S]*\}/);
+    return { status: r.status, body: m ? JSON.parse(m[0]) : t };
+  }
+  const call = async (name, args) => { const r = await rpc('tools/call', { name, arguments: args }); return JSON.stringify(r.body); };
+  await waitReady(PORT);
   const res = [];
   const ok = (n, c) => { res.push((c ? 'OK   ' : 'FAIL ') + ' ' + n); };
   // 1. OAuth bypass closed
@@ -46,9 +56,9 @@ const call = async (name, args) => { const r = await rpc('tools/call', { name, a
   ok('folder escape refused', /escapes/.test(await call('read_file', { path: '../x' })));
   ok('.GIT/CONFIG refused', /blocked/i.test(await call('write_file', { path: '.GIT/CONFIG', content: 'x' })));
   ok('.git/commondir refused', /blocked/i.test(await call('write_file', { path: '.git/commondir', content: 'x' })));
-  { const g = await call('write_file', { path: '.gitattributes', content: 'x' }); console.log('GA', g); ok('.gitattributes refused', /blocked/i.test(g)); }
+  { const g = await call('write_file', { path: '.gitattributes', content: 'x' }); ok('.gitattributes refused', /blocked/i.test(g)); }
   ok('ADS stream refused', /not allowed/.test(await call('write_file', { path: 'hello.txt::$DATA', content: 'x' })));
-  { const w = await call('write_file', { path: 'a.txt', content: 'x' }); console.log('W', w); ok('normal write (first project change, no error)', fs.existsSync(path.join(proj, 'a.txt')) && /#1/.test(w) && /"isError":false/.test(w)); }
+  { const w = await call('write_file', { path: 'a.txt', content: 'x' }); ok('normal write (first project change, no error)', fs.existsSync(path.join(proj, 'a.txt')) && /#1/.test(w) && /"isError":false/.test(w)); }
   // 4. shell off by default
   ok('shell off by default', /Shell is off/.test(await call('execute_command', { command: 'echo hi' })));
   // 5. fetch_url private blocked
@@ -59,16 +69,16 @@ const call = async (name, args) => { const r = await rpc('tools/call', { name, a
   ok('dashboard with token + X-Frame-Options', d.status === 200 && d.headers.get('x-frame-options') === 'DENY');
   // 7. bad %-escape no longer crashes
   const bad = await fetch(`${B}/mcp/%ZZ`).catch(e => ({ status: 'err' }));
-  await new Promise(r => setTimeout(r, 300));
-  ok(`%ZZ -> HTTP ${bad.status}, server alive`, bad.status === 400 && srv.exitCode === null);
+  ok(`%ZZ -> HTTP ${bad.status}, server alive`, bad.status === 400 && srv.exitCode === null && (await fetch(`${B}/`)).status === 401);
   // 8. persisted toggle: read-only saved in config -> relaunched in read-only mode
   srv.kill();
   const cfg = path.join(proj, '.easy-mcp', 'config.json');
   fs.mkdirSync(path.dirname(cfg), { recursive: true });
   fs.writeFileSync(cfg, JSON.stringify({ ...(fs.existsSync(cfg) ? JSON.parse(fs.readFileSync(cfg, 'utf8')) : {}), readOnly: true }));
-  const srv2 = spawn(process.execPath, [SERVER, proj, '--port', String(PORT + 1)], { env: { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', HOME: proj, USERPROFILE: proj }, stdio: 'ignore' });
-  await new Promise(r => setTimeout(r, 1500));
-  const B2 = `http://127.0.0.1:${PORT + 1}`;
+  const PORT2 = await freePort();
+  const srv2 = spawn(process.execPath, [SERVER, proj, '--port', String(PORT2)], { env: { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', HOME: proj, USERPROFILE: proj }, stdio: 'ignore' });
+  await waitReady(PORT2);
+  const B2 = `http://127.0.0.1:${PORT2}`;
   const html = await (await fetch(`${B2}/?token=${TOKEN}`)).text();
   const admin = (html.match(/'X-Easy-Mcp-Admin': '([0-9a-f]{64})'/) || html.match(/([0-9a-f]{64})/) || [])[1];
   const s2 = await fetch(`${B2}/api/settings`, { headers: { 'X-Easy-Mcp-Admin': admin, Authorization: `Bearer ${TOKEN}` } }).then(r => r.json()).catch(e => ({ erreur: e.message }));
@@ -83,7 +93,8 @@ const call = async (name, args) => { const r = await rpc('tools/call', { name, a
   const hookJs = path.join(proj, 'hook.js');
   fs.writeFileSync(hookJs, `let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{const j=JSON.parse(d);const p=(j.tool_input&&j.tool_input.file_path)||'';const c=(j.tool_input&&j.tool_input.command)||'';if(p.includes('hook-deny.txt')||c.includes('hook-denied-cmd')){process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'deny',permissionDecisionReason:'hook denied'}}));}else if(j.tool_name==='Read'){process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',additionalContext:'hook ctx'}}));}});`);
   fs.writeFileSync(path.join(proj, 'hook-deny.txt'), 'nope');
-  const srv3 = spawn(process.execPath, [SERVER, proj, '--port', String(PORT + 2), '--enable-shell'], {
+  const PORT3 = await freePort();
+  const srv3 = spawn(process.execPath, [SERVER, proj, '--port', String(PORT3), '--enable-shell'], {
     env: {
       ...process.env,
       EASY_MCP_TOKEN: TOKEN,
@@ -102,8 +113,8 @@ const call = async (name, args) => { const r = await rpc('tools/call', { name, a
     },
     stdio: 'ignore'
   });
-  await new Promise(r => setTimeout(r, 1500));
-  const B3 = `http://127.0.0.1:${PORT + 2}`;
+  await waitReady(PORT3);
+  const B3 = `http://127.0.0.1:${PORT3}`;
   const rpc3 = async (method, params) => {
     const r = await fetch(`${B3}/mcp/${TOKEN}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) });
     const t = await r.text(); const m = t.match(/\{[\s\S]*\}/); return m ? JSON.parse(m[0]) : t;
@@ -137,12 +148,13 @@ const call = async (name, args) => { const r = await rpc('tools/call', { name, a
       skillDirs: [path.join(proj, 'extra-skills')]
     }
   }));
-  const srv4 = spawn(process.execPath, [SERVER, proj, '--port', String(PORT + 3)], {
+  const PORT4 = await freePort();
+  const srv4 = spawn(process.execPath, [SERVER, proj, '--port', String(PORT4)], {
     env: { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', HOME: proj, USERPROFILE: proj, EASY_MCP_READ_ONLY: '1' },
     stdio: 'ignore'
   });
-  await new Promise(r => setTimeout(r, 1500));
-  const B4 = `http://127.0.0.1:${PORT + 3}`;
+  await waitReady(PORT4);
+  const B4 = `http://127.0.0.1:${PORT4}`;
   const rpc4 = async (method, params) => {
     const r = await fetch(`${B4}/mcp/${TOKEN}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) });
     const t = await r.text(); const m = t.match(/\{[\s\S]*\}/); return m ? JSON.parse(m[0]) : t;
@@ -180,7 +192,7 @@ const call = async (name, args) => { const r = await rpc('tools/call', { name, a
       }
     }
   }));
-  const PORT5 = PORT + 24;
+  const PORT5 = await freePort();
   const srv5 = spawn(process.execPath, [SERVER, proj, '--port', String(PORT5)], {
     env: { ...process.env, EASY_MCP_TOKEN: TOKEN, EASY_MCP_TUNNEL: 'none', HOME: proj, USERPROFILE: proj },
     stdio: ['ignore', 'pipe', 'pipe']
@@ -189,7 +201,8 @@ const call = async (name, args) => { const r = await rpc('tools/call', { name, a
   srv5.stdout.on('data', d => (log5 += d));
   srv5.stderr.on('data', d => (log5 += d));
   const adm5Path = path.join(proj, '.easy-mcp', `admin-${PORT5}.json`);
-  for (let i = 0; i < 40 && !fs.existsSync(adm5Path); i++) await new Promise(r => setTimeout(r, 100));
+  await waitReady(PORT5);
+  for (let i = 0; i < 40 && !fs.existsSync(adm5Path); i++) await new Promise(r => setTimeout(r, 40));
   const B5 = `http://127.0.0.1:${PORT5}`;
   const adm5 = JSON.parse(fs.readFileSync(adm5Path, 'utf8'));
   const admHdr5 = { 'X-Easy-Mcp-Admin': adm5.admin, 'Content-Type': 'application/json' };
@@ -220,4 +233,4 @@ const call = async (name, args) => { const r = await rpc('tools/call', { name, a
   console.log(res.join('\n'));
   fs.rmSync(proj, { recursive: true, force: true });
   process.exit(res.some(r => r.startsWith('FAIL')) ? 1 : 0);
-})().catch(e => { console.log('ERROR', e, '\nLOG:', log); srv.kill(); process.exit(2); });
+})().catch(e => { console.log('ERROR', e, '\nLOG:', log); if (srv) srv.kill(); process.exit(2); });

@@ -14,15 +14,18 @@ use serde_json::{json, Value};
 use tokio::process::Command;
 
 use crate::config::{
-    expand_env_vars, find_repo_root, load_or_create_token, sandbox_state_file, write_atomic,
+    expand_env_vars, find_repo_root, load_or_create_token, sandbox_config_file,
+    sandbox_state_file, user_home, write_atomic,
 };
-use crate::jobs::{build_wsl_bwrap_args, wsl_bin};
+use crate::jobs::{build_linux_bwrap_args, build_wsl_bwrap_args, bwrap_bin, wsl_bin};
 use crate::platform::{copy_to_clipboard, kill_process_tree, listening_pid};
 use crate::project_tools::prepare_project_tools;
 use crate::supervisor::{append_supervisor_log, read_box_state};
 use crate::tunnel::tailscale_bin;
 
 const GUARD_IMAGE: &str = "easy-mcp-garde";
+const EMBEDDED_GUARD_DOCKERFILE: &str = include_str!("../../bac-a-sable/garde/Dockerfile");
+const EMBEDDED_GUARD_REGLES: &str = include_str!("../../bac-a-sable/garde/regles.sh");
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SandboxConfig {
@@ -63,7 +66,11 @@ impl SandboxConfig {
         self.moteur.trim().eq_ignore_ascii_case("wsl-bwrap")
     }
 
-    /// Effective network mode for WSL2 + bubblewrap (`"none"` = `--unshare-net`, `"shared"` = WSL network).
+    pub fn is_linux_bwrap(&self) -> bool {
+        self.moteur.trim().eq_ignore_ascii_case("bwrap")
+    }
+
+    /// Effective network mode for bubblewrap (`"none"` = `--unshare-net`, `"shared"` = host/WSL network).
     pub fn effective_wsl_net(&self) -> &'static str {
         if self.allow_local_network || self.wsl_net.trim().eq_ignore_ascii_case("shared") {
             "shared"
@@ -146,11 +153,14 @@ pub fn apply_sandbox_overrides(
 }
 
 pub fn load_sandbox_config_for_project(project_root: Option<&Path>) -> Result<(SandboxConfig, Vec<String>)> {
-    let path = find_repo_root().join("bac-a-sable").join("config.json");
-    let raw = fs::read_to_string(&path)
-        .with_context(|| format!("Cannot read sandbox config: {}", path.display()))?;
-    let mut obj: serde_json::Map<String, Value> =
-        serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
+    let path = sandbox_config_file();
+    let mut obj: serde_json::Map<String, Value> = if path.is_file() {
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("Cannot read sandbox config: {}", path.display()))?;
+        serde_json::from_str(raw.trim_start_matches('\u{feff}'))?
+    } else {
+        serde_json::Map::new()
+    };
     let applied = if let Some(proj) = project_root {
         let ov = crate::config::load_sandbox_overrides_for_project(proj);
         apply_sandbox_overrides(&mut obj, &ov)
@@ -158,6 +168,13 @@ pub fn load_sandbox_config_for_project(project_root: Option<&Path>) -> Result<(S
         Vec::new()
     };
     let mut cfg: SandboxConfig = serde_json::from_value(Value::Object(obj))?;
+    if cfg.work_dir.trim().is_empty() {
+        cfg.work_dir = user_home()
+            .join("rebound-sandbox")
+            .join("work")
+            .to_string_lossy()
+            .into_owned();
+    }
     cfg.work_dir = expand_env_vars(&cfg.work_dir);
     cfg.drive.sauvegardes = expand_env_vars(&cfg.drive.sauvegardes);
     // Linux project tools, mounted read-only at /outils; default: next to dossierTravail.
@@ -188,13 +205,24 @@ pub fn docker_bin() -> String {
         }
     }
     #[cfg(target_os = "windows")]
-    {
-        let p = r"C:\Program Files\Docker\Docker\resources\bin\docker.exe";
+    let extra: &[&str] = &[r"C:\Program Files\Docker\Docker\resources\bin\docker.exe"];
+    #[cfg(target_os = "macos")]
+    let extra: &[&str] = &[
+        "/usr/local/bin/docker",
+        "/opt/homebrew/bin/docker",
+        "/Applications/Docker.app/Contents/Resources/bin/docker",
+    ];
+    #[cfg(target_os = "linux")]
+    let extra: &[&str] = &["/usr/bin/docker", "/usr/local/bin/docker", "/snap/bin/docker"];
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let extra: &[&str] = &[];
+
+    for p in extra {
         if Path::new(p).is_file() {
-            return p.to_string();
+            return (*p).to_string();
         }
     }
-    "docker".to_string()
+    crate::platform::resolve_command("docker", extra).unwrap_or_else(|| "docker".to_string())
 }
 
 async fn run_docker(args: &[&str]) -> Result<String> {
@@ -266,7 +294,20 @@ async fn ensure_docker_engine() -> Result<()> {
             }
             std::process::Command::new(exe).spawn().context("cannot start Docker Desktop")?;
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            if Path::new("/Applications/Docker.app").exists() {
+                std::process::Command::new("open")
+                    .args(["-a", "Docker"])
+                    .spawn()
+                    .context("cannot start Docker Desktop")?;
+            } else {
+                bail!("Docker is not running: start Docker Desktop (or OrbStack/Colima) first.");
+            }
+        }
+        #[cfg(target_os = "linux")]
+        bail!("Docker daemon is not running: start it first (e.g. `sudo systemctl start docker`, or switch sandbox engine to native `bwrap`).");
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         bail!("Docker is not running: start the Docker engine first.");
     }
     step("Starting Docker Desktop (up to 2 minutes; if it asks for an update, respond to it)...");
@@ -314,7 +355,17 @@ async fn start_containers(cfg: &SandboxConfig) -> Result<()> {
     }
 
     // Built every time: Docker's cache makes it instant, and a changed regles.sh is never left stale.
-    let guard_dir = find_repo_root().join("bac-a-sable").join("garde");
+    // Falls back to embedded guard files when running from a standalone binary outside the git repo.
+    let repo_guard_dir = find_repo_root().join("bac-a-sable").join("garde");
+    let guard_dir = if repo_guard_dir.join("Dockerfile").is_file() && repo_guard_dir.join("regles.sh").is_file() {
+        repo_guard_dir
+    } else {
+        let embedded_dir = crate::config::easy_mcp_home().join("guard-build");
+        fs::create_dir_all(&embedded_dir)?;
+        fs::write(embedded_dir.join("Dockerfile"), EMBEDDED_GUARD_DOCKERFILE)?;
+        fs::write(embedded_dir.join("regles.sh"), EMBEDDED_GUARD_REGLES)?;
+        embedded_dir
+    };
     run_docker(&["build", "-q", "-t", GUARD_IMAGE, &guard_dir.to_string_lossy()])
         .await
         .context("network guard image build failed")?;
@@ -821,6 +872,122 @@ async fn test_wsl_isolation(cfg: &SandboxConfig) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxBwrapCheckReport {
+    pub bwrap_bin: String,
+    pub bwrap_installed: bool,
+    pub unprivileged_ns_ok: bool,
+    pub ready: bool,
+    pub issues: Vec<String>,
+}
+
+/// Checks whether native Linux bubblewrap (`bwrap`) is installed and unprivileged user namespaces work.
+pub async fn check_linux_bwrap_sandbox() -> Result<LinuxBwrapCheckReport> {
+    let bin = bwrap_bin();
+    let mut issues = Vec::new();
+    let ver_out = Command::new(&bin).arg("--version").output().await;
+    let bwrap_installed = ver_out.as_ref().is_ok_and(|o| o.status.success());
+    if !bwrap_installed {
+        issues.push(
+            "bubblewrap (bwrap) is not installed (install with `sudo apt install bubblewrap` / `sudo dnf install bubblewrap` / `sudo pacman -S bubblewrap`)."
+                .to_string(),
+        );
+        return Ok(LinuxBwrapCheckReport {
+            bwrap_bin: bin,
+            bwrap_installed: false,
+            unprivileged_ns_ok: false,
+            ready: false,
+            issues,
+        });
+    }
+    let probe = Command::new(&bin)
+        .args(["--ro-bind", "/", "/", "--unshare-pid", "--proc", "/proc", "--", "true"])
+        .output()
+        .await;
+    let unprivileged_ns_ok = probe.as_ref().is_ok_and(|o| o.status.success());
+    if !unprivileged_ns_ok {
+        let err_detail = probe
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "namespace probe failed".to_string());
+        issues.push(format!(
+            "Unprivileged user namespaces failed in bwrap ({err_detail}). On Ubuntu 24.04+, check AppArmor profile or sysctl kernel.apparmor_restrict_unprivileged_userns."
+        ));
+    }
+    let ready = bwrap_installed && unprivileged_ns_ok;
+    Ok(LinuxBwrapCheckReport {
+        bwrap_bin: bin,
+        bwrap_installed,
+        unprivileged_ns_ok,
+        ready,
+        issues,
+    })
+}
+
+async fn ensure_linux_bwrap_ready() -> Result<()> {
+    let report = check_linux_bwrap_sandbox().await?;
+    if !report.ready {
+        bail!(
+            "Native Linux bubblewrap sandbox is not ready:\n- {}",
+            report.issues.join("\n- ")
+        );
+    }
+    step(&format!(
+        "  Native Linux bubblewrap verified ({}).",
+        report.bwrap_bin
+    ));
+    Ok(())
+}
+
+async fn test_linux_bwrap_isolation(cfg: &SandboxConfig) -> Result<()> {
+    fs::create_dir_all(&cfg.work_dir)?;
+    fs::create_dir_all(Path::new(&cfg.outils).join("bin"))?;
+
+    let unshare_net = cfg.effective_wsl_net() == "none";
+    let probe_cmd = concat!(
+        "test -d /travail && echo WORK_OK || echo WORK_FAIL; ",
+        "test \"$HOME\" = \"/home/sandbox\" && echo HOME_OK || echo HOME_LEAK; ",
+        "if timeout 3 sh -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null; then echo NET_OPEN; else echo NET_CLOSED; fi"
+    );
+    let args = build_linux_bwrap_args(
+        Path::new(&cfg.work_dir),
+        "/travail",
+        Some(Path::new(&cfg.outils)),
+        unshare_net,
+        &bwrap_bin(),
+        probe_cmd,
+    );
+    let out = Command::new("sh").args(&args).output().await?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for l in stdout.lines() {
+        step(&format!("  {l}"));
+    }
+    if !out.status.success() {
+        bail!(
+            "bubblewrap isolation probe failed (exit {:?}): {}{}",
+            out.status.code(),
+            stdout.trim(),
+            stderr.trim()
+        );
+    }
+    if !stdout.lines().any(|l| l.trim() == "WORK_OK") {
+        bail!("Sandbox working folder /travail is unreachable inside bubblewrap.");
+    }
+    if stdout.lines().any(|l| l.trim() == "HOME_LEAK") {
+        bail!("Host HOME leaked inside bubblewrap: aborting for safety.");
+    }
+    if unshare_net && stdout.lines().any(|l| l.trim() == "NET_OPEN") {
+        bail!("Network is reachable despite wslReseau=none (--unshare-net): aborting for safety.");
+    }
+    if !unshare_net {
+        step("  bubblewrap network mode is 'shared': outbound network enabled inside sandbox.");
+    }
+    Ok(())
+}
+
 /// Proof on every startup: Internet works, no forbidden target responds (unless local network is explicitly allowed).
 async fn test_isolation(cfg: &SandboxConfig) -> Result<()> {
     let mut script = String::from(
@@ -955,7 +1122,20 @@ async fn start_inner(folder_override: Option<&str>) -> Result<String> {
         Err(e) => step(&format!("  Project tools not prepared: {e:#}")),
     }
     let wsl_mode = cfg.is_wsl_bwrap();
-    if wsl_mode {
+    let linux_bwrap_mode = cfg.is_linux_bwrap();
+    if linux_bwrap_mode {
+        step("== 2/5 Native Linux bubblewrap");
+        ensure_linux_bwrap_ready().await?;
+        step("== 3/5 Workspace & tools check");
+        fs::create_dir_all(&cfg.work_dir)?;
+        fs::create_dir_all(Path::new(&cfg.outils).join("bin"))?;
+        step(&format!(
+            "  Native Linux bubblewrap mode (no Docker, network={}).",
+            cfg.effective_wsl_net()
+        ));
+        step("== 4/5 Isolation proof (bubblewrap)");
+        test_linux_bwrap_isolation(&cfg).await?;
+    } else if wsl_mode {
         step(&format!("== 2/5 WSL2 + bubblewrap ({})", cfg.wsl_distro));
         ensure_wsl_ready(&cfg).await?;
         step("== 3/5 Workspace & tools check");
@@ -987,7 +1167,11 @@ async fn start_inner(folder_override: Option<&str>) -> Result<String> {
     .stdin(Stdio::null())
     .stdout(fs::File::create(tmp.join("easy-mcp-bac.log"))?)
     .stderr(fs::File::create(tmp.join("easy-mcp-bac.err"))?);
-    if wsl_mode {
+    if linux_bwrap_mode {
+        cmd.env("EASY_MCP_SANDBOX_ENGINE", "bwrap")
+            .env("EASY_MCP_SANDBOX_WSL_NET", cfg.effective_wsl_net())
+            .env("EASY_MCP_SANDBOX_TOOLS_DIR", &cfg.outils);
+    } else if wsl_mode {
         cmd.env("EASY_MCP_SANDBOX_ENGINE", "wsl-bwrap")
             .env("EASY_MCP_SANDBOX", &cfg.wsl_distro)
             .env("EASY_MCP_SANDBOX_WSL_NET", cfg.effective_wsl_net())
@@ -1010,7 +1194,7 @@ async fn start_inner(folder_override: Option<&str>) -> Result<String> {
         "allumeLe": Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
         "dossier": cfg.work_dir,
         "synchro": synchro,
-        "moteur": if wsl_mode { "wsl-bwrap" } else { "docker" },
+        "moteur": if linux_bwrap_mode { "bwrap" } else if wsl_mode { "wsl-bwrap" } else { "docker" },
         "wslDistro": if wsl_mode { cfg.wsl_distro.clone() } else { String::new() },
     });
     write_atomic(
@@ -1049,6 +1233,10 @@ pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
         kill_process_tree(pid);
     }
 
+    let running_linux_bwrap = state
+        .as_ref()
+        .map(|s| s.moteur.eq_ignore_ascii_case("bwrap"))
+        .unwrap_or_else(|| cfg.is_linux_bwrap());
     let running_wsl = state
         .as_ref()
         .map(|s| s.moteur.eq_ignore_ascii_case("wsl-bwrap"))
@@ -1060,7 +1248,9 @@ pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
         .unwrap_or(&cfg.wsl_distro);
 
     let mut engine_up = false;
-    if running_wsl {
+    if running_linux_bwrap {
+        step("== 3/5 Native Linux bubblewrap (ephemeral per-command namespaces already exited)");
+    } else if running_wsl {
         step(&format!("== 3/5 Terminate WSL2 sandbox distro ({target_wsl_distro})"));
         let _ = run_wsl(&["--terminate", target_wsl_distro]).await;
     } else {
@@ -1084,12 +1274,14 @@ pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
         }
     }
 
-    let mut keep = keep_docker || running_wsl;
-    if running_wsl {
+    let mut keep = keep_docker || running_wsl || running_linux_bwrap;
+    if running_linux_bwrap {
+        step("== 5/5 Native bubblewrap cleanup (Docker untouched)");
+    } else if running_wsl {
         step("== 5/5 WSL2 cleanup (Docker untouched)");
         step(&format!("  WSL2 distro '{target_wsl_distro}' terminated without touching Docker Desktop."));
     } else {
-        step("== 5/5 Docker Desktop and WSL");
+        step("== 5/5 Docker cleanup");
         if !keep && engine_up {
             let names = run_docker(&["ps", "--format", "{{.Names}}"]).await.unwrap_or_default();
             let others: Vec<&str> = names
@@ -1099,7 +1291,7 @@ pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
                 .collect();
             if !others.is_empty() {
                 keep = true;
-                step(&format!("  Keeping Docker Desktop running: other containers are active ({}).", others.join(", ")));
+                step(&format!("  Keeping Docker running: other containers are active ({}).", others.join(", ")));
             }
         }
         if !keep {
@@ -1114,9 +1306,14 @@ pub async fn stop_sandbox(keep_docker: bool) -> Result<()> {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let _ = Command::new("wsl.exe").arg("--shutdown").stdout(Stdio::null()).stderr(Stdio::null()).status().await;
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             {
                 let _ = Command::new(docker_bin()).args(["desktop", "stop"]).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // On Linux, dockerd is a lightweight system daemon; leave it running.
+                step("  Sandbox containers removed (system dockerd left running).");
             }
         }
     }
@@ -1264,6 +1461,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(wsl_shared.effective_wsl_net(), "shared");
+
+        let bwrap_cfg: SandboxConfig = serde_json::from_str(
+            r#"{"moteur":"bwrap","wslReseau":"none"}"#,
+        )
+        .unwrap();
+        assert!(bwrap_cfg.is_linux_bwrap());
+        assert!(!bwrap_cfg.is_wsl_bwrap());
+        assert_eq!(bwrap_cfg.effective_wsl_net(), "none");
     }
 
     #[test]

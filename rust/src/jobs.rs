@@ -24,7 +24,13 @@ pub enum SandboxSpec {
         container: String,
         docker_bin: String,
     },
-    /// Lightweight WSL2 + bubblewrap backend without Docker Desktop (D-0002 = A).
+    /// Native Linux bubblewrap backend without Docker or WSL (Linux only, lightweight namespaces).
+    LinuxBwrap {
+        bwrap_bin: String,
+        unshare_net: bool,
+        tools_dir: Option<PathBuf>,
+    },
+    /// Lightweight WSL2 + bubblewrap backend without Docker Desktop (D-0002 = A, Windows).
     WslBwrap {
         distro: String,
         wsl_bin: String,
@@ -37,6 +43,7 @@ impl SandboxSpec {
     pub fn engine_name(&self) -> &'static str {
         match self {
             SandboxSpec::Docker { .. } => "docker",
+            SandboxSpec::LinuxBwrap { .. } => "bwrap",
             SandboxSpec::WslBwrap { .. } => "wsl-bwrap",
         }
     }
@@ -44,6 +51,10 @@ impl SandboxSpec {
     pub fn summary(&self) -> String {
         match self {
             SandboxSpec::Docker { container, .. } => format!("docker:{container}"),
+            SandboxSpec::LinuxBwrap { unshare_net, .. } => format!(
+                "bwrap:linux (net={})",
+                if *unshare_net { "none" } else { "shared" }
+            ),
             SandboxSpec::WslBwrap {
                 distro,
                 unshare_net,
@@ -54,6 +65,16 @@ impl SandboxSpec {
             ),
         }
     }
+}
+
+pub fn bwrap_bin() -> String {
+    if let Ok(env_b) = std::env::var("EASY_MCP_BWRAP") {
+        if !env_b.trim().is_empty() {
+            return env_b;
+        }
+    }
+    crate::platform::resolve_command("bwrap", &["/usr/bin/bwrap", "/usr/local/bin/bwrap"])
+        .unwrap_or_else(|| "bwrap".to_string())
 }
 
 pub fn wsl_bin() -> String {
@@ -258,6 +279,34 @@ pub fn build_wsl_bwrap_args(
     ]
 }
 
+/// Builds `sh` arguments for executing `command` inside a native Linux bubblewrap sandbox.
+pub fn build_linux_bwrap_args(
+    base_root: &Path,
+    sandbox_dir: &str,
+    tools_dir: Option<&Path>,
+    unshare_net: bool,
+    bwrap_bin: &str,
+    command: &str,
+) -> Vec<String> {
+    let work = crate::config::display_path(base_root);
+    let tools = tools_dir
+        .map(crate::config::display_path)
+        .unwrap_or_default();
+    let net_flag = if unshare_net { "1" } else { "0" };
+    let script = BWRAP_LAUNCHER_SCRIPT.replace("exec bwrap ", "exec \"${6:-bwrap}\" ");
+    vec![
+        "-c".to_string(),
+        script,
+        "sh".to_string(),
+        work,
+        sandbox_dir.to_string(),
+        tools,
+        net_flag.to_string(),
+        command.to_string(),
+        bwrap_bin.to_string(),
+    ]
+}
+
 pub fn build_shell_command(
     command: &str,
     cwd: &Path,
@@ -277,6 +326,27 @@ pub fn build_shell_command(
                 {
                     cmd.creation_flags(0x0800_0000);
                 }
+                strip_easy_mcp_env(&mut cmd);
+                cmd.stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                return cmd;
+            }
+            SandboxSpec::LinuxBwrap {
+                bwrap_bin,
+                unshare_net,
+                tools_dir,
+            } => {
+                let args = build_linux_bwrap_args(
+                    base_root,
+                    sandbox_dir,
+                    tools_dir.as_deref(),
+                    *unshare_net,
+                    bwrap_bin,
+                    command,
+                );
+                let mut cmd = Command::new("sh");
+                cmd.args(&args);
                 strip_easy_mcp_env(&mut cmd);
                 cmd.stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -745,6 +815,27 @@ mod tests {
         );
         assert_eq!(shared[9], "");
         assert_eq!(shared[10], "0");
+    }
+
+    #[test]
+    fn linux_bwrap_args_isolate_mounts_and_toggle_network() {
+        let args = build_linux_bwrap_args(
+            Path::new("/workspace/proj"),
+            "/travail",
+            Some(Path::new("/workspace/tools")),
+            true,
+            "/usr/bin/bwrap",
+            "ls -la",
+        );
+        assert_eq!(args[0], "-c");
+        assert!(args[1].contains("--unshare-net"));
+        assert!(args[1].contains("${6:-bwrap}"));
+        assert_eq!(args[3], "/workspace/proj");
+        assert_eq!(args[4], "/travail");
+        assert_eq!(args[5], "/workspace/tools");
+        assert_eq!(args[6], "1");
+        assert_eq!(args[7], "ls -la");
+        assert_eq!(args[8], "/usr/bin/bwrap");
     }
 
     #[tokio::test]
